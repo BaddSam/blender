@@ -301,6 +301,7 @@ static const EnumPropertyItem rna_enum_preferences_extension_repo_source_type_it
 
 #  include "ED_asset_library.hh"
 #  include "ED_asset_list.hh"
+#  include "ED_render.hh"
 #  include "ED_screen.hh"
 #  include "ED_userpref.hh"
 
@@ -347,6 +348,17 @@ static void rna_userdef_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *
 {
   WM_main_add_notifier(NC_WINDOW, nullptr);
   USERDEF_TAG_DIRTY;
+}
+
+static void rna_userdef_material_selector_previews_update(Main *bmain,
+                                                          Scene *scene,
+                                                          PointerRNA *ptr)
+{
+  if ((U.uiflag & USER_MATERIAL_SELECTOR_PREVIEWS) == 0 && bmain) {
+    ED_preview_kill_jobs(bmain->wm.first(), bmain);
+  }
+
+  rna_userdef_update(bmain, scene, ptr);
 }
 
 static void rna_userdef_update_compact_tabs(Main *bmain, Scene *scene, PointerRNA *ptr)
@@ -5849,6 +5861,14 @@ static void rna_def_userdef_edit(BlenderRNA *brna)
       prop,
       "Material Link To",
       "Toggle whether the material is linked to object data or the object block");
+
+  prop = RNA_def_property(srna, "use_material_selector_previews", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "uiflag", USER_MATERIAL_SELECTOR_PREVIEWS);
+  RNA_def_property_ui_text(prop,
+                           "Material Selector Previews",
+                           "Render automatic preview images for materials in selector "
+                           "drop-down lists and material preview panels");
+  RNA_def_property_update(prop, 0, "rna_userdef_material_selector_previews_update");
 
   prop = RNA_def_property(srna, "object_align", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_bitflag_sdna(prop, nullptr, "flag");

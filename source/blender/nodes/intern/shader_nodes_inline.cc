@@ -7,10 +7,17 @@
  */
 
 #include <fmt/format.h>
+#include <algorithm>
+#include <functional>
+#include <type_traits>
 #include <variant>
+
+#include "DNA_material_types.h"
 
 #include "BKE_compute_context_cache.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BKE_type_conversions.hh"
 
@@ -27,8 +34,59 @@
 #include "NOD_shader_nodes_inline.hh"
 #include "NOD_shader_nodes_multi_function.hh"
 #include "NOD_socket.hh"
+#include "NOD_shader_glsl_bundle.hh"
 
 namespace blender::nodes {
+
+bNodeSocket *add_shader_portal_conversion(bNodeTree &tree,
+                                         bNode &source,
+                                         bNodeSocket &socket,
+                                         const eNodeSocketDatatype from,
+                                         const eNodeSocketDatatype to,
+                                         const FunctionRef<bNode &(UString)> add_node)
+{
+  if (from == to) {
+    return &socket;
+  }
+  if (!ELEM(from, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR) ||
+      !ELEM(to, SOCK_FLOAT, SOCK_RGBA, SOCK_VECTOR))
+  {
+    return nullptr;
+  }
+  if (to == SOCK_FLOAT) {
+    if (from == SOCK_RGBA) {
+      bNode &convert = add_node("ShaderNodeRGBToBW"_ustr);
+      bke::node_add_link(tree, source, socket, convert, *convert.inputs.first());
+      return convert.outputs.first();
+    }
+    bNode &convert = add_node("ShaderNodeVectorMath"_ustr);
+    convert.custom1 = NODE_VECTOR_MATH_DOT_PRODUCT;
+    convert.typeinfo->updatefunc(&tree, &convert);
+    bNodeSocket &weights = *bke::node_find_socket(convert, SOCK_IN, "Vector_001"_ustr);
+    copy_v3_fl(weights.default_value_typed<bNodeSocketValueVector>()->value, 1.0f / 3.0f);
+    bke::node_add_link(tree, source, socket, convert, *convert.inputs.first());
+    return bke::node_find_socket(convert, SOCK_OUT, "Value"_ustr);
+  }
+
+  bNode *components_node = &source;
+  bNodeSocket *component = &socket;
+  if (from != SOCK_FLOAT) {
+    components_node = &add_node(from == SOCK_RGBA ? "ShaderNodeSeparateColor"_ustr :
+                                                  "ShaderNodeSeparateXYZ"_ustr);
+    bke::node_add_link(tree, source, socket, *components_node, *components_node->inputs.first());
+    component = components_node->outputs.first();
+  }
+  bNode &combine = add_node(to == SOCK_RGBA ? "ShaderNodeCombineColor"_ustr :
+                                             "ShaderNodeCombineXYZ"_ustr);
+  for (bNodeSocket &input : combine.inputs) {
+    bke::node_add_link(tree, *components_node, *component, combine, input);
+    if (from != SOCK_FLOAT) {
+      component = component->next;
+    }
+  }
+  return combine.outputs.first();
+}
+
 namespace {
 
 struct SocketValue;
@@ -36,6 +94,12 @@ struct BundleSocketValue;
 using BundleSocketValuePtr = std::shared_ptr<BundleSocketValue>;
 
 struct FallbackValue {};
+
+/** An authored but invalid Bundle link must not activate optional GLSL defaults. */
+struct InvalidBundleValue {
+  std::string message;
+  bool reported = false;
+};
 
 /** This indicates that the value should be ignored when it is linked to an input socket. */
 struct DanglingValue {};
@@ -45,12 +109,28 @@ struct NodeAndSocket {
   bNodeSocket *socket = nullptr;
 };
 
+struct VectorPrimitiveSocketValue {
+  float3 xyz = float3(0.0f);
+  float w = 0.0f;
+  int dimensions = 3;
+};
+
 struct PrimitiveSocketValue {
-  std::variant<int, float, bool, ColorGeometry4f, float3, MenuValue, std::string> value;
+  std::variant<int, float, bool, ColorGeometry4f, VectorPrimitiveSocketValue, MenuValue, std::string> value;
 
   const void *buffer() const
   {
-    return std::visit([](auto &&value) -> const void * { return &value; }, value);
+    return std::visit(
+        [](auto &&value) -> const void * {
+          using T = std::decay_t<decltype(value)>;
+          if constexpr (std::is_same_v<T, VectorPrimitiveSocketValue>) {
+            return &value.xyz;
+          }
+          else {
+            return &value;
+          }
+        },
+        value);
   }
 
   void *buffer()
@@ -74,7 +154,7 @@ struct PrimitiveSocketValue {
       return {*static_cast<const ColorGeometry4f *>(value.get())};
     }
     if (type.is<float3>()) {
-      return {*static_cast<const float3 *>(value.get())};
+      return {VectorPrimitiveSocketValue{*static_cast<const float3 *>(value.get()), 0.0f, 3}};
     }
     if (type.is<MenuValue>()) {
       return {*static_cast<const MenuValue *>(value.get())};
@@ -95,7 +175,7 @@ struct LinkedSocketValue {
 
 /** References an input socket in the source node tree. */
 struct InputSocketValue {
-  const bNodeSocket *socket = nullptr;
+  SocketInContext socket;
 };
 
 struct ClosureZoneValue {
@@ -114,6 +194,7 @@ struct SocketValue {
    * constant-folded.
    */
   std::variant<FallbackValue,
+               InvalidBundleValue,
                DanglingValue,
                LinkedSocketValue,
                InputSocketValue,
@@ -122,6 +203,9 @@ struct SocketValue {
                BundleSocketValuePtr,
                MultiInputValue>
       value;
+
+  /** Direct source only. CPU calculations deliberately do not propagate this identity. */
+  std::optional<SocketInContext> uniform_source = std::nullopt;
 
   /** Try to get the value as a primitive value. */
   std::optional<PrimitiveSocketValue> to_primitive(const bke::bNodeSocketType &type) const
@@ -146,9 +230,14 @@ struct SocketValue {
         case SOCK_BOOLEAN:
           return PrimitiveSocketValue{
               bool(socket.default_value_typed<bNodeSocketValueBoolean>()->value)};
-        case SOCK_VECTOR:
+        case SOCK_VECTOR: {
+          const bNodeSocketValueVector &value =
+              *socket.default_value_typed<bNodeSocketValueVector>();
           return PrimitiveSocketValue{
-              float3(socket.default_value_typed<bNodeSocketValueVector>()->value)};
+              VectorPrimitiveSocketValue{float3(value.value),
+                                         value.value[3],
+                                         value.dimensions > 0 ? value.dimensions : 3}};
+        }
         case SOCK_RGBA:
           return PrimitiveSocketValue{
               ColorGeometry4f(socket.default_value_typed<bNodeSocketValueRGBA>()->value)};
@@ -186,14 +275,30 @@ struct BundleSocketValue {
     std::string key;
     SocketValue value;
     const bke::bNodeSocketType *socket_type = nullptr;
+    int dimensions = 0;
   };
 
   Vector<Item> items;
+  bool strict = false;
 };
 
 struct PreservedZone {
   bNode *input_node = nullptr;
   bNode *output_node = nullptr;
+};
+
+struct LocalizedClosureZone {
+  enum class Status {
+    Materializing,
+    Complete,
+    Failed,
+  };
+
+  Status status = Status::Materializing;
+  NodeInContext consumer_node;
+  SocketInContext requester_socket;
+  int64_t requester_stack_depth = 0;
+  LinkedSocketValue closure_output;
 };
 
 /**
@@ -227,6 +332,13 @@ class ShaderNodesInliner {
    * again in the end.
    */
   Map<NodeInContext, PreservedZone> copied_zone_by_zone_output_node_;
+  /**
+   * Closure zones connected to typed GLSL Function callbacks have to survive in the
+   * localized
+   * shader tree. The source output node and its creation context uniquely identify
+   * such a zone.
+   */
+  Map<NodeInContext, LocalizedClosureZone> localized_closure_zones_;
   /** Sockets that still have to be evaluated. */
   Stack<SocketInContext> scheduled_sockets_stack_;
   /** Knows how to compute between different data types. */
@@ -270,6 +382,126 @@ class ShaderNodesInliner {
    * already.
    */
   Set<const ComputeContext *> handled_side_effect_contexts_;
+  static uint32_t original_tree_uid(const bNodeTree &tree)
+  {
+    const ID &original = tree.id.orig_id ? *tree.id.orig_id : tree.id;
+    return original.session_uid;
+  }
+
+  static int uniform_socket_components(const bNodeSocket &socket)
+  {
+    if (socket.default_value == nullptr) {
+      return 0;
+    }
+    switch (socket.type) {
+      case SOCK_FLOAT:
+        return 1;
+      case SOCK_RGBA:
+        return 4;
+      case SOCK_VECTOR: {
+        const int dimensions = socket.default_value_typed<bNodeSocketValueVector>()->dimensions;
+        return dimensions == 0 ? 3 : dimensions;
+      }
+      default:
+        return 0;
+    }
+  }
+
+  std::optional<ShaderUniformSource> uniform_source_identity(const SocketInContext &socket)
+  {
+    const int components = uniform_socket_components(*socket);
+    if (components < 1 || components > 4) {
+      return std::nullopt;
+    }
+    ShaderUniformSource source;
+    source.tree_uid = original_tree_uid(socket->owner_tree());
+    source.node_identifier = socket->owner_node().identifier;
+    source.socket_identifier = socket->identifier;
+    source.in_out = eNodeSocketInOut(socket->in_out);
+    source.socket_type = eNodeSocketDatatype(socket->type);
+    source.components = components;
+    uint32_t expected_tree_uid = source.tree_uid;
+    if (source.tree_uid == 0) {
+      params_.r_uniform_tracking->unsupported_context = true;
+      return std::nullopt;
+    }
+    for (const ComputeContext *context = socket.context; context != nullptr;
+         context = context->parent())
+    {
+      const auto *group = dynamic_cast<const bke::GroupNodeComputeContext *>(context);
+      const bNode *group_node = group ? group->node() : nullptr;
+      if (!group || !group->tree() || !group_node || !group_node->id ||
+          GS(group_node->id->name) != ID_NT)
+      {
+        params_.r_uniform_tracking->unsupported_context = true;
+        return std::nullopt;
+      }
+      const uint32_t parent_uid = original_tree_uid(*group->tree());
+      const uint32_t child_uid = original_tree_uid(
+          *reinterpret_cast<const bNodeTree *>(group_node->id));
+      if (parent_uid == 0 || child_uid != expected_tree_uid) {
+        params_.r_uniform_tracking->unsupported_context = true;
+        return std::nullopt;
+      }
+      source.group_path.append({parent_uid, group->node_id(), child_uid});
+      expected_tree_uid = parent_uid;
+    }
+    if (expected_tree_uid != original_tree_uid(src_tree_)) {
+      params_.r_uniform_tracking->unsupported_context = true;
+      return std::nullopt;
+    }
+    std::reverse(source.group_path.begin(), source.group_path.end());
+    return source;
+  }
+
+  void uniform_source_unsafe(const SocketValue &value)
+  {
+    if (!params_.r_uniform_tracking || !value.uniform_source) {
+      return;
+    }
+    if (std::optional<ShaderUniformSource> source = uniform_source_identity(*value.uniform_source)) {
+      if (!params_.r_uniform_tracking->unsafe_sources.contains(*source)) {
+        params_.r_uniform_tracking->unsafe_sources.append(std::move(*source));
+      }
+    }
+  }
+
+  static bool uniform_input_supported(const bNode &node, const bNodeSocket &socket)
+  {
+    if (node.is_type("ShaderNodeEmission"_ustr) || node.is_type("ShaderNodeNormalMap"_ustr)) {
+      return (STREQ(socket.identifier, "Strength") && socket.type == SOCK_FLOAT) ||
+             (STREQ(socket.identifier, "Color") && socket.type == SOCK_RGBA);
+    }
+    return false;
+  }
+
+  static bool uniform_source_matches_target(const SocketValue &value, const bNodeSocket &target)
+  {
+    return value.uniform_source && value.uniform_source->socket->type == target.type &&
+           uniform_socket_components(*value.uniform_source->socket) ==
+               uniform_socket_components(target);
+  }
+
+  void track_uniform_target(const bNode &node, const bNodeSocket &socket, const SocketValue &value)
+  {
+    if (!params_.r_uniform_tracking || !value.uniform_source) {
+      return;
+    }
+    if (!uniform_source_matches_target(value, socket)) {
+      this->uniform_source_unsafe(value);
+      return;
+    }
+    if (std::optional<ShaderUniformSource> source = uniform_source_identity(*value.uniform_source)) {
+      params_.r_uniform_tracking->sources.add_overwrite(
+          &socket,
+          ShaderUniformTarget{std::move(*source),
+                              node.identifier,
+                              node.name,
+                              socket.identifier,
+                              eNodeSocketInOut(socket.in_out),
+                              eNodeSocketDatatype(socket.type)});
+    }
+  }
 
   /**
    * When error messages are first created, they are only "pending". That is because
@@ -299,6 +531,20 @@ class ShaderNodesInliner {
   {
     src_tree_.ensure_topology_cache();
     if (src_tree_.has_available_link_cycle()) {
+      for (const bNode *node : src_tree_.all_nodes()) {
+        if (!node->is_type("ShaderNodeGLSLFunction"_ustr)) {
+          continue;
+        }
+        for (const bNodeSocket *socket : node->input_sockets()) {
+          const StringRef identifier(socket->identifier);
+          if (socket->type == SOCK_CLOSURE && socket->is_directly_linked()) {
+            params_.r_error_messages.append(
+                {node,
+                 fmt::format("GLSL closure callback '{}' is part of a cyclic shader dependency",
+                             identifier)});
+          }
+        }
+      }
       return false;
     }
 
@@ -379,14 +625,22 @@ class ShaderNodesInliner {
     };
 
     Vector<SocketInContext> output_sockets;
+    const bool is_npr_tree = !src_tree_.nodes_by_type("ShaderNodeNPR_Output"_ustr).is_empty();
     auto add_output_type = [&](const UString output_type) {
       for (const TreeInContext &tree : trees) {
-        const bke::bNodeTreeZones &zones = *tree->zones();
+        const bke::bNodeTreeZones *zones = tree->zones();
         for (const bNode *node : tree->nodes_by_type(output_type)) {
           if (!ELEM(get_engine_target(node), SHD_OUTPUT_ALL, params_.target_engine_)) {
             continue;
           }
-          const bke::bNodeTreeZone *zone = zones.get_zone_by_node(node->identifier);
+          /* A muted node may have dangling input values that can't be assigned to a socket. */
+          if (node->is_muted() &&
+              ELEM(output_type, "ShaderNodeOutlineControl"_ustr, "ShaderNodeOutputOutlineShell"_ustr))
+          {
+            continue;
+          }
+          const bke::bNodeTreeZone *zone = zones ? zones->get_zone_by_node(node->identifier) :
+                                                   nullptr;
           if (zone) {
             this->report_error({tree.context, node},
                                TIP_("Output node must not be in zone"),
@@ -400,14 +654,31 @@ class ShaderNodesInliner {
       }
     };
 
+    if (is_npr_tree) {
+      add_output_type("ShaderNodeNPR_Output"_ustr);
+      add_output_type("ShaderNodeOutputAOV"_ustr);
+      add_output_type("ShaderNodeOutlineControl"_ustr);
+      return output_sockets;
+    }
+
     /* owner_id can be null for DefaultSurfaceNodeTree. */
     ID_Type tree_type = src_tree_.owner_id ? src_tree_.owner_id->id_type() : ID_MA;
 
     switch (tree_type) {
       case ID_MA:
-        add_output_type("ShaderNodeOutputMaterial"_ustr);
-        add_output_type("ShaderNodeOutputLight"_ustr);
-        add_output_type("ShaderNodeOutputAOV"_ustr);
+        if (const Material *material = reinterpret_cast<const Material *>(src_tree_.owner_id);
+            material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER)
+        {
+          add_output_type("ShaderNodeOutputFilter"_ustr);
+          add_output_type("ShaderNodeOutputAOV"_ustr);
+        }
+        else {
+          add_output_type("ShaderNodeOutputMaterial"_ustr);
+          add_output_type("ShaderNodeOutputLight"_ustr);
+          add_output_type("ShaderNodeOutputAOV"_ustr);
+          add_output_type("ShaderNodeOutlineControl"_ustr);
+          add_output_type("ShaderNodeOutputOutlineShell"_ustr);
+        }
         break;
       case ID_WO:
         add_output_type("ShaderNodeOutputWorld"_ustr);
@@ -415,6 +686,12 @@ class ShaderNodesInliner {
         break;
       case ID_LA:
         add_output_type("ShaderNodeOutputLight"_ustr);
+        add_output_type("ShaderNodeEeveeLightShaderOutput"_ustr);
+        break;
+      case ID_NT:
+        add_output_type("ShaderNodeNPR_Output"_ustr);
+        add_output_type("ShaderNodeOutputAOV"_ustr);
+        add_output_type("ShaderNodeOutlineControl"_ustr);
         break;
       case ID_LS:
         add_output_type("ShaderNodeOutputLineStyle"_ustr);
@@ -430,13 +707,10 @@ class ShaderNodesInliner {
                                                                   const bNodeTree &tree,
                                                                   Vector<TreeInContext> &r_trees)
   {
-    const bke::bNodeTreeZones *zones = tree.zones();
-    if (!zones) {
-      return;
-    }
     if (tree.has_available_link_cycle()) {
       return;
     }
+    const bke::bNodeTreeZones *zones = tree.zones();
     r_trees.append({context, &tree});
     for (const bNode *group_node : tree.group_nodes()) {
       if (group_node->is_muted()) {
@@ -447,7 +721,8 @@ class ShaderNodesInliner {
         continue;
       }
       group->ensure_topology_cache();
-      const bke::bNodeTreeZone *zone = zones->get_zone_by_node(group_node->identifier);
+      const bke::bNodeTreeZone *zone = zones ? zones->get_zone_by_node(group_node->identifier) :
+                                               nullptr;
       if (zone) {
         /* Node groups in zones are ignored. */
         continue;
@@ -491,6 +766,14 @@ class ShaderNodesInliner {
 
     const bNodeLink *used_link = nullptr;
     for (const bNodeLink *link : socket->directly_linked_links()) {
+      if (socket->type == SOCK_BUNDLE && !(link->flag & NODE_LINK_MUTED) &&
+          (!(link->flag & NODE_LINK_VALID) || !link->fromnode || link->fromnode->is_undefined()))
+      {
+        this->store_socket_value(socket,
+                                 {InvalidBundleValue{"Invalid connection to bundle socket '" +
+                                                     std::string(socket->name) + "'"}});
+        return;
+      }
       if (!this->should_use_link(*link) || link->fromnode == nullptr ||
           link->fromnode->is_undefined())
       {
@@ -504,7 +787,7 @@ class ShaderNodesInliner {
         this->store_socket_value(socket, {DanglingValue{}});
       }
       else {
-        this->store_socket_value(socket, {InputSocketValue{socket.socket}});
+        this->store_socket_value(socket, {InputSocketValue{socket}});
       }
       return;
     }
@@ -518,7 +801,7 @@ class ShaderNodesInliner {
         }
         else {
           /* If the input value is dangling, use the value of the socket itself. */
-          this->store_socket_value(socket, {InputSocketValue{socket.socket}});
+          this->store_socket_value(socket, {InputSocketValue{socket}});
         }
         return;
       }
@@ -576,13 +859,32 @@ class ShaderNodesInliner {
     const bNodeTree &tree = to_socket->owner_tree();
     const bke::bNodeTreeZones *zones = tree.zones();
     if (!zones) {
-      return nullptr;
+      return to_socket.context;
     }
     const bke::bNodeTreeZone *to_zone = zones->get_zone_by_socket(*to_socket);
     const bke::bNodeTreeZone *from_zone = zones->get_zone_by_socket(*link.fromsock);
     const ComputeContext *context = to_socket.context;
-    for (const bke::bNodeTreeZone *zone = to_zone; zone != from_zone; zone = zone->parent_zone) {
-      context = parent_zone_contexts_.lookup(context);
+    for (const bke::bNodeTreeZone *zone = to_zone; zone && zone != from_zone;
+         zone = zone->parent_zone)
+    {
+      const bNode *zone_output_node = zone->output_node();
+      if (!zone_output_node) {
+        break;
+      }
+      if (zone_output_node->is_type("ShaderNodeForeachLightOutput"_ustr) &&
+          this->should_preserve_foreach_light_zone_node(*zone_output_node))
+      {
+        /* Preserved foreach-light zones are embedded into their outer compute context too. */
+        continue;
+      }
+      const ComputeContext **parent_context = parent_zone_contexts_.lookup_ptr(context);
+      if (parent_context == nullptr) {
+        /* Interactive link-dragging can temporarily expose cross-zone links before the tree is
+         * normalized through the zone IO sockets. In that state, keep the current context instead
+         * of crashing on a missing parent mapping. */
+        break;
+      }
+      context = *parent_context;
     }
     return context;
   }
@@ -590,6 +892,22 @@ class ShaderNodesInliner {
   void handle_output_socket(const SocketInContext &socket)
   {
     const NodeInContext node = socket.owner_node();
+    if (params_.r_uniform_tracking &&
+        (node->type_legacy == SH_NODE_PORTAL_OUT ||
+         node->is_type("GeometryNodeRepeatOutput"_ustr) ||
+         node->is_type("GeometryNodeRepeatInput"_ustr) ||
+         node->is_type("ShaderNodeForeachLightOutput"_ustr) ||
+         node->is_type("ShaderNodeForeachLightInput"_ustr) ||
+         node->is_type("NodeClosureOutput"_ustr) || node->is_type("NodeClosureInput"_ustr) ||
+         node->is_type("NodeEvaluateClosure"_ustr) || node->is_type("NodeCombineBundle"_ustr) ||
+         node->is_type("NodeSeparateBundle"_ustr) || node->is_type("NodeJoinBundle"_ustr) ||
+         node->is_type("GeometryNodeMenuSwitch"_ustr) ||
+         node->is_type("FunctionNodeInputMenu"_ustr)))
+    {
+      /* These control/capture paths need separate provenance rules. Keep compiling them exactly
+       * as before, but never claim that their uniforms can be updated independently. */
+      params_.r_uniform_tracking->unsupported_context = true;
+    }
     if (node->is_reroute()) {
       this->handle_output_socket__reroute(socket);
       return;
@@ -599,6 +917,10 @@ class ShaderNodesInliner {
         /* The output socket does not have a corresponding input, so the value is ignored. */
         this->store_socket_value_dangling(socket);
       }
+      return;
+    }
+    if (node->type_legacy == SH_NODE_PORTAL_OUT) {
+      this->handle_output_socket__portal_out(socket);
       return;
     }
     if (node->is_group()) {
@@ -630,6 +952,18 @@ class ShaderNodesInliner {
       }
       this->handle_output_socket__repeat_input(socket);
       return;
+    }
+    if (node->is_type("ShaderNodeForeachLightOutput"_ustr)) {
+      if (this->should_preserve_foreach_light_zone_node(*node)) {
+        this->handle_output_socket__preserved_foreach_light_output(socket);
+        return;
+      }
+    }
+    if (node->is_type("ShaderNodeForeachLightInput"_ustr)) {
+      if (this->should_preserve_foreach_light_zone_node(*node)) {
+        this->handle_output_socket__preserved_foreach_light_input(socket);
+        return;
+      }
     }
     if (node->is_type("NodeClosureOutput"_ustr)) {
       this->handle_output_socket__closure_output(socket);
@@ -750,6 +1084,13 @@ class ShaderNodesInliner {
     }
     group->ensure_interface_cache();
     group->ensure_topology_cache();
+    if (group->has_available_link_cycle()) {
+      this->store_socket_value_fallback(socket);
+      this->report_error(node,
+                         TIP_("Node group contains a cyclic shader dependency"),
+                         NodeWarningType::Error);
+      return;
+    }
     const bNode *group_output_node = group->group_output_node();
     if (!group_output_node) {
       this->store_socket_value_fallback(socket);
@@ -781,6 +1122,52 @@ class ShaderNodesInliner {
       return;
     }
     this->store_socket_value_fallback(socket);
+  }
+
+  void handle_output_socket__portal_out(const SocketInContext &socket)
+  {
+    const NodeInContext node = socket.owner_node();
+    const bNodeSocket *origin_socket = bke::node_tree_runtime::find_shader_portal_origin_socket(
+        node->owner_tree(), *node.node);
+    if (origin_socket == nullptr) {
+      this->store_socket_value_fallback(socket);
+      return;
+    }
+    const SocketInContext origin = {socket.context, origin_socket};
+    if (const SocketValue *value = value_by_socket_.lookup_ptr(origin)) {
+      if (socket->type == origin->type) {
+        this->store_socket_value(socket, *value);
+      }
+      else {
+        this->store_socket_value(
+            socket, this->handle_portal_implicit_conversion(*value, *origin->typeinfo,
+                                                             *socket->typeinfo));
+      }
+      return;
+    }
+    this->schedule_socket(origin);
+  }
+
+  SocketValue handle_portal_implicit_conversion(const SocketValue &src_value,
+                                                const bke::bNodeSocketType &from_socket_type,
+                                                const bke::bNodeSocketType &to_socket_type)
+  {
+    if (const auto *linked = std::get_if<LinkedSocketValue>(&src_value.value)) {
+      bNode *output_node = linked->node;
+      if (bNodeSocket *output = add_shader_portal_conversion(dst_tree_,
+                                                           *linked->node,
+                                                           *linked->socket,
+                                                           from_socket_type.type,
+                                                           to_socket_type.type,
+                                                           [&](const UString type) -> bNode & {
+        output_node = this->add_node(type);
+        return *output_node;
+      }))
+      {
+        return {LinkedSocketValue{output_node, output}};
+      }
+    }
+    return this->handle_implicit_conversion(src_value, from_socket_type, to_socket_type);
   }
 
   /**
@@ -825,6 +1212,14 @@ class ShaderNodesInliner {
       }
     }
     return true;
+  }
+
+  bool should_preserve_foreach_light_zone_node(const bNode &foreach_light_zone_node) const
+  {
+    BLI_assert(foreach_light_zone_node.is_type("ShaderNodeForeachLightOutput"_ustr) ||
+               foreach_light_zone_node.is_type("ShaderNodeForeachLightInput"_ustr));
+    UNUSED_VARS_NDEBUG(foreach_light_zone_node);
+    return params_.allow_preserving_repeat_zones;
   }
 
   bool is_inliner_evaluation_node(const bNode &node) const
@@ -956,6 +1351,52 @@ class ShaderNodesInliner {
     preserved_zone.input_node = &copied_node;
   }
 
+  void handle_output_socket__preserved_foreach_light_output(const SocketInContext &socket)
+  {
+    const bNodeTree &tree = socket->owner_tree();
+    const NodeInContext foreach_light_output_node = socket.owner_node();
+    const bke::bNodeTreeZones &zones = *tree.zones();
+    const bke::bNodeTreeZone &zone = *zones.get_zone_by_node(foreach_light_output_node->identifier);
+    const bNode &foreach_light_input_node = *zone.input_node();
+
+    const EnsureInputsResult ensured_inputs = this->ensure_node_inputs(socket.owner_node());
+    if (ensured_inputs.has_missing_inputs) {
+      /* The node can only be evaluated if all inputs values are known. */
+      return;
+    }
+    const NodeInContext node = socket.owner_node();
+    bNode &copied_node = this->handle_output_socket__eval_copy_node(node);
+    PreservedZone &preserved_zone = copied_zone_by_zone_output_node_.lookup_or_add_default(
+        foreach_light_output_node);
+    preserved_zone.output_node = &copied_node;
+    /* Ensure that the paired input node is created as well. */
+    this->schedule_socket({node.context, &foreach_light_input_node.output_socket(0)});
+  }
+
+  void handle_output_socket__preserved_foreach_light_input(const SocketInContext &socket)
+  {
+    const EnsureInputsResult ensured_inputs = this->ensure_node_inputs(socket.owner_node());
+    if (ensured_inputs.has_missing_inputs) {
+      /* The node can only be evaluated if all inputs values are known. */
+      return;
+    }
+    const bNodeTree &tree = socket->owner_tree();
+    const NodeInContext node = socket.owner_node();
+    bNode &copied_node = this->handle_output_socket__eval_copy_node(node);
+    const auto &storage = *static_cast<const NodeShaderForeachLightInput *>(node->storage);
+    const NodeInContext foreach_light_output_node{
+        node.context, tree.node_by_id(storage.output_node_id)};
+    PreservedZone &preserved_zone = copied_zone_by_zone_output_node_.lookup_or_add_default(
+        foreach_light_output_node);
+    preserved_zone.input_node = &copied_node;
+  }
+
+  void add_dynamic_repeat_zone_iterations_error(const NodeInContext &repeat_input_node)
+  {
+    this->report_error(repeat_input_node,
+                       TIP_("Iterations input has to be a constant value"),
+                       NodeWarningType::Error);
+  }
   void handle_output_socket__repeat_input(const SocketInContext &socket)
   {
     const bNodeTree &tree = socket->owner_tree();
@@ -1015,6 +1456,96 @@ class ShaderNodesInliner {
     this->store_socket_value(socket, {ClosureZoneValue{zone, socket.context}});
   }
 
+  void handle_output_socket__evaluate_image(const SocketInContext &socket, const bNode &image_node)
+  {
+    const NodeInContext evaluate_node = socket.owner_node();
+    const auto &storage = *static_cast<const NodeEvaluateClosure *>(evaluate_node->storage);
+    std::optional<SocketInContext> uv_socket;
+    /* Only the native image adapter accepts the old coordinate key. The canonical key wins
+     * regardless of item order or which input is linked, including when UV is invalid. */
+    for (const char *key : {"UV", "Vector"}) {
+      for (const int i : IndexRange(storage.input_items.items_num)) {
+        if (STREQ(storage.input_items.items[i].name, key)) {
+          uv_socket = evaluate_node.input_socket(i + 1);
+          break;
+        }
+      }
+      if (uv_socket) {
+        break;
+      }
+    }
+
+    std::string coordinate_error;
+    if (!uv_socket) {
+      coordinate_error =
+          "Image closure coordinates require a 'UV' vector input (legacy 'Vector' "
+          "is also accepted); synchronize the Evaluate Closure interface";
+    }
+    else {
+      const bNodeSocket &uv = **uv_socket;
+      const auto shape = storage.input_items.items[uv.index() - 1].structure_type;
+      const int dimensions = uv.type == SOCK_VECTOR ?
+                                 uv.default_value_typed<bNodeSocketValueVector>()->dimensions :
+                                 0;
+      if (uv.type != SOCK_VECTOR || !ELEM(dimensions, 0, 3) ||
+          !ELEM(shape,
+                NodeSocketInterfaceStructureType::Auto,
+                NodeSocketInterfaceStructureType::Single))
+      {
+        coordinate_error = fmt::format(
+            "Image closure coordinates '{}' must be a single 3D vector; synchronize the "
+            "Evaluate Closure interface",
+            uv.name);
+      }
+    }
+    if (!coordinate_error.empty()) {
+      params_.r_error_messages.append({evaluate_node.node, std::move(coordinate_error), NodeWarningType::Error, true});
+      for (const int i : IndexRange(storage.output_items.items_num)) {
+        this->store_socket_value_fallback(evaluate_node.output_socket(i));
+      }
+      return;
+    }
+    if (!value_by_socket_.contains(*uv_socket)) {
+      this->schedule_socket(*uv_socket);
+      return;
+    }
+
+    bNode &sample_node = *this->add_node("ShaderNodeImageClosureSample"_ustr);
+    MEM_delete(static_cast<NodeShaderImageToClosure *>(sample_node.storage));
+    sample_node.storage = MEM_new<NodeShaderImageToClosure>(
+        __func__,
+        dna::shallow_copy(*static_cast<const NodeShaderImageToClosure *>(image_node.storage)));
+    sample_node.id = image_node.id;
+    if (!(this->node_copy_flag() & LIB_ID_CREATE_NO_USER_REFCOUNT)) {
+      id_us_plus(sample_node.id);
+    }
+    /* The destination tree's topology cache is not built while nodes are being inserted. */
+    bNodeSocket &sample_input = *sample_node.inputs.first();
+    const SocketValue uv = this->handle_implicit_conversion(
+        value_by_socket_.lookup(*uv_socket), *(*uv_socket)->typeinfo, *sample_input.typeinfo);
+    this->set_input_socket_value(evaluate_node, sample_node, sample_input, uv);
+
+    for (const int i : IndexRange(storage.output_items.items_num)) {
+      const SocketInContext output = evaluate_node.output_socket(i);
+      if (value_by_socket_.contains(output)) {
+        continue;
+      }
+      const StringRef name = storage.output_items.items[i].name;
+      const int sample_index = name == "Color" ? 0 : name == "Alpha" ? 1 : -1;
+      if (sample_index == -1) {
+        this->store_socket_value_fallback(output);
+        continue;
+      }
+      bNodeSocket &sample_output = *static_cast<bNodeSocket *>(
+          BLI_findlink(&sample_node.outputs, sample_index));
+      this->store_socket_value(
+          output,
+          this->handle_implicit_conversion({LinkedSocketValue{&sample_node, &sample_output}},
+                                           *sample_output.typeinfo,
+                                           *output->typeinfo));
+    }
+  }
+
   void handle_output_socket__evaluate_closure(const SocketInContext &socket)
   {
     const NodeInContext evaluate_closure_node = socket.owner_node();
@@ -1025,6 +1556,12 @@ class ShaderNodesInliner {
        * evaluated. */
       this->schedule_socket(closure_input_socket);
       return;
+    }
+    if (const auto *image = std::get_if<LinkedSocketValue>(&closure_input_value->value)) {
+      if (image->node->is_type("ShaderNodeImageToClosure"_ustr)) {
+        this->handle_output_socket__evaluate_image(socket, *image->node);
+        return;
+      }
     }
     const ClosureZoneValue *closure_zone_value = std::get_if<ClosureZoneValue>(
         &closure_input_value->value);
@@ -1139,7 +1676,11 @@ class ShaderNodesInliner {
       const NodeCombineBundleItem &item = storage.items[i];
       const StringRef key = item.name;
       const auto &socket_value = value_by_socket_.lookup(input_socket);
-      bundle_value->items.append({key, socket_value, input_socket->typeinfo});
+      const int dimensions =
+          input_socket->type == SOCK_VECTOR ?
+              input_socket->default_value_typed<bNodeSocketValueVector>()->dimensions :
+              0;
+      bundle_value->items.append({key, socket_value, input_socket->typeinfo, dimensions});
     }
     this->store_socket_value(socket, {bundle_value});
   }
@@ -1158,6 +1699,11 @@ class ShaderNodesInliner {
     }
     const auto *bundle_value_ptr = std::get_if<BundleSocketValuePtr>(&socket_value->value);
     if (!bundle_value_ptr) {
+      if (const auto *invalid = std::get_if<InvalidBundleValue>(&socket_value->value);
+          invalid && !invalid->reported)
+      {
+        params_.r_error_messages.append({node.node, invalid->message, NodeWarningType::Error, true});
+      }
       /* The bundle is empty. Use the fallback value. */
       this->store_socket_value_fallback(socket);
       return;
@@ -1169,13 +1715,45 @@ class ShaderNodesInliner {
       if (key != item.key) {
         continue;
       }
+      if (bundle_value.strict) {
+        const int dimensions =
+            socket->type == SOCK_VECTOR ?
+                socket->default_value_typed<bNodeSocketValueVector>()->dimensions :
+                0;
+        const bool color_alias = (item.socket_type->type == SOCK_RGBA &&
+                                  socket->type == SOCK_VECTOR && ELEM(dimensions, 3, 4)) ||
+                                 (item.socket_type->type == SOCK_VECTOR &&
+                                  socket->type == SOCK_RGBA && ELEM(item.dimensions, 3, 4));
+        const bool same = item.socket_type->type == socket->type &&
+                          (socket->type != SOCK_VECTOR ||
+                           (item.dimensions == 0 ? 3 : item.dimensions) ==
+                               (dimensions == 0 ? 3 : dimensions));
+        if (!same && !color_alias) {
+          params_.r_error_messages.append(
+              {node.node,
+               fmt::format("GLSL bundle field '{}' has an incompatible Separate Bundle type or "
+                           "dimension; synchronize its interface",
+                           key),
+               NodeWarningType::Error, true});
+          this->store_socket_value_fallback(socket);
+          return;
+        }
+      }
       /* Extract the value from the bundle. */
       const SocketValue converted_value = this->handle_implicit_conversion(
           item.value, *item.socket_type, *socket->typeinfo);
       this->store_socket_value(socket, converted_value);
       return;
     }
-    /* The bundle does not contain the requested key, so use the fallback value. */
+    if (bundle_value.strict) {
+      params_.r_error_messages.append(
+          {node.node,
+           fmt::format(
+               "GLSL bundle field '{}' is no longer present; synchronize this Separate Bundle",
+               key),
+           NodeWarningType::Error, true});
+    }
+    /* Legacy, untyped bundles retain their existing missing-key behavior. */
     this->store_socket_value_fallback(socket);
   }
 
@@ -1199,11 +1777,16 @@ class ShaderNodesInliner {
     Set<StringRef> existing_keys;
     auto joined_bundle = std::make_shared<BundleSocketValue>();
     for (const SocketValue &value : multi_input_value.values) {
+      if (std::holds_alternative<InvalidBundleValue>(value.value)) {
+        this->store_socket_value(socket, value);
+        return;
+      }
       const auto *bundle_value = std::get_if<BundleSocketValuePtr>(&value.value);
       if (!bundle_value || !*bundle_value) {
         /* Ignore invalid values. */
         continue;
       }
+      joined_bundle->strict |= (*bundle_value)->strict;
       for (const BundleSocketValue::Item &item : (*bundle_value)->items) {
         if (existing_keys.add(item.key)) {
           joined_bundle->items.append(item);
@@ -1541,6 +2124,7 @@ class ShaderNodesInliner {
       this->schedule_socket(input_socket);
       return;
     }
+    this->uniform_source_unsafe(*socket_value);
     const SocketValue converted_value = this->handle_implicit_conversion(
         *socket_value, *socket->typeinfo, *socket->typeinfo);
     this->store_socket_value(socket, converted_value);
@@ -1689,6 +2273,19 @@ class ShaderNodesInliner {
     if (ensured_inputs.has_missing_inputs) {
       /* The node can only be evaluated if all inputs values are known. */
       return;
+    }
+    if (node->is_type("ShaderNodeGLSLFunction"_ustr)) {
+      bool has_bundle = false;
+      for (const bNodeSocket *input : node->input_sockets()) {
+        has_bundle |= input->type == SOCK_BUNDLE;
+      }
+      for (const bNodeSocket *output : node->output_sockets()) {
+        has_bundle |= output->type == SOCK_BUNDLE;
+      }
+      if (has_bundle) {
+        this->handle_glsl_bundle_node(node);
+        return;
+      }
     }
     const bke::bNodeType &node_type = *node->typeinfo;
     if (node_type.build_multi_function && ensured_inputs.all_inputs_primitive) {
@@ -1935,7 +2532,7 @@ class ShaderNodesInliner {
         const std::optional<float3> a = this->try_get_input<float3>(node, "Vector"_ustr);
         const std::optional<float3> b = this->try_get_input<float3>(node, "Vector_001"_ustr);
         if (a == float3(0.0f) || b == float3(0.0f)) {
-          this->store_socket_value_primitive(output_socket("Vector"_ustr), float3(0.0f));
+          this->store_socket_value_primitive(output_socket("Vector"_ustr), VectorPrimitiveSocketValue{});
           return true;
         }
         break;
@@ -1953,7 +2550,7 @@ class ShaderNodesInliner {
         const std::optional<float3> a = this->try_get_input<float3>(node, "Vector"_ustr);
         const std::optional<float> scale = this->try_get_input<float>(node, "Scale"_ustr);
         if (a == float3(0.0f) || scale == 0.0f) {
-          this->store_socket_value_primitive(output_socket("Vector"_ustr), float3(0.0f));
+          this->store_socket_value_primitive(output_socket("Vector"_ustr), VectorPrimitiveSocketValue{});
           return true;
         }
         break;
@@ -1986,7 +2583,12 @@ class ShaderNodesInliner {
     const SocketValue &value = this->get_input_value(node, socket);
     if (const std::optional<PrimitiveSocketValue> primitive = value.to_primitive(*socket.typeinfo))
     {
-      return std::get<T>(primitive->value);
+      if constexpr (std::is_same_v<T, float3>) {
+        return std::get<VectorPrimitiveSocketValue>(primitive->value).xyz;
+      }
+      else {
+        return std::get<T>(primitive->value);
+      }
     }
     return std::nullopt;
   }
@@ -2031,16 +2633,387 @@ class ShaderNodesInliner {
     this->report_error(node, message, NodeWarningType::Error);
   }
 
+  static bNodeSocket *bundle_socket_by_identifier(bNode &node,
+                                                  const eNodeSocketInOut direction,
+                                                  StringRef identifier)
+  {
+    for (bNodeSocket *socket : direction == SOCK_IN ? node.input_sockets() : node.output_sockets())
+    {
+      if (identifier == socket->identifier) {
+        return socket;
+      }
+    }
+    return nullptr;
+  }
+
+  void handle_glsl_bundle_node(const NodeInContext &node)
+  {
+    GLSLBundleInterface interface;
+    std::string error;
+    bool upstream_error_reported = false;
+    auto fail = [&]() {
+      std::string location = node->name;
+      for (const ComputeContext *context = node.context; context; context = context->parent()) {
+        if (const auto *group = dynamic_cast<const bke::GroupNodeComputeContext *>(context)) {
+          if (group->node()) {
+            location = std::string(group->node()->name) + " / " + location;
+          }
+        }
+      }
+      const std::string message = "GLSL Function '" + location + "': " + error;
+      if (!upstream_error_reported) {
+        params_.r_error_messages.append({node.node, message, NodeWarningType::Error, true});
+      }
+      for (const bNodeSocket *socket : node->output_sockets()) {
+        if (socket->type == SOCK_BUNDLE) {
+          this->store_socket_value({node.context, socket}, {InvalidBundleValue{message, true}});
+        }
+        else {
+          this->store_socket_value_fallback({node.context, socket});
+        }
+      }
+    };
+    if (!shader_glsl_bundle_interface(*node, interface, error)) {
+      fail();
+      return;
+    }
+    auto lowering = std::make_shared<GLSLBundleLowering>();
+    struct Binding {
+      std::string identifier;
+      SocketValue value;
+      const bke::bNodeSocketType *source_type = nullptr;
+    };
+    Vector<Binding> bindings;
+    std::function<bool(const GLSLBundleField &,
+                       StringRef,
+                       const std::string &,
+                       const SocketValue *,
+                       const bke::bNodeSocketType *,
+                       int)>
+        bind;
+    bind = [&](const GLSLBundleField &field,
+               StringRef root,
+               const std::string &path,
+               const SocketValue *value,
+               const bke::bNodeSocketType *actual_type,
+               int dimensions) {
+      if (value) {
+        if (const auto *invalid = std::get_if<InvalidBundleValue>(&value->value)) {
+          upstream_error_reported = invalid->reported;
+          error = "Bundle field '" + path + "': " + invalid->message;
+          return false;
+        }
+      }
+      const int expected_dimensions = field.dimensions;
+      const eNodeSocketDatatype actual = actual_type ? actual_type->type : field.socket_type;
+      bool compatible = actual == field.socket_type;
+      if (ELEM(field.socket_type, SOCK_VECTOR, SOCK_RGBA)) {
+        compatible = (actual == SOCK_VECTOR &&
+                      (dimensions == 0 ? 3 : dimensions) == expected_dimensions) ||
+                     (actual == SOCK_RGBA && ELEM(expected_dimensions, 3, 4));
+      }
+      if (value && !compatible) {
+        error = "Bundle field '" + path + "' expects " + field.type_name + ", got " +
+                (actual_type ? std::string(actual_type->idname.c_str()) : "unknown") +
+                (actual == SOCK_VECTOR ?
+                     " (" + std::to_string(dimensions == 0 ? 3 : dimensions) + "D)" :
+                     "");
+        return false;
+      }
+      const auto *input_value = value ? std::get_if<InputSocketValue>(&value->value) : nullptr;
+      const bool missing = value == nullptr ||
+                           (field.socket_type == SOCK_BUNDLE &&
+                            (std::get_if<FallbackValue>(&value->value) ||
+                             (input_value && input_value->socket->type == SOCK_BUNDLE)));
+      if (missing && field.default_expression) {
+        lowering->default_fields.add(path);
+        std::function<void(const GLSLBundleField &, const std::string &)> empty;
+        empty = [&](const GLSLBundleField &f, const std::string &p) {
+          if (f.members.is_empty()) {
+            bindings.append({shader_glsl_bundle_leaf_identifier(root, p), {FallbackValue{}}});
+          }
+          else {
+            for (const auto &child : f.members) {
+              empty(child, p + "." + child.name);
+            }
+          }
+        };
+        empty(field, path);
+        return true;
+      }
+      if (field.socket_type == SOCK_BUNDLE) {
+        const BundleSocketValue *bundle = nullptr;
+        if (!missing) {
+          const auto *ptr = std::get_if<BundleSocketValuePtr>(&value->value);
+          if (!ptr || !*ptr || (actual_type && actual_type->type != SOCK_BUNDLE)) {
+            error = "Field '" + path + "' expects " + field.type_name + " (Bundle)";
+            return false;
+          }
+          bundle = ptr->get();
+        }
+        for (const GLSLBundleField &member : field.members) {
+          const BundleSocketValue::Item *item = nullptr;
+          if (bundle) {
+            for (const auto &candidate : bundle->items) {
+              if (candidate.key == member.name) {
+                item = &candidate;
+                break;
+              }
+            }
+          }
+          if (!bind(member,
+                    root,
+                    path + "." + member.name,
+                    item ? &item->value : nullptr,
+                    item ? item->socket_type : nullptr,
+                    item ? item->dimensions : 0))
+          {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (missing) {
+        error = "Missing required bundle field '" + path + "' (" + field.type_name + ")";
+        return false;
+      }
+      bindings.append({shader_glsl_bundle_leaf_identifier(root, path), *value, actual_type});
+      return true;
+    };
+    for (const GLSLBundleSocket &socket : interface.sockets) {
+      if (socket.in_out != SOCK_IN) {
+        continue;
+      }
+      bNodeSocket *source = bundle_socket_by_identifier(
+          *const_cast<bNode *>(node.node), SOCK_IN, socket.identifier);
+      if (!source) {
+        error = "Stale bundle interface '" + socket.identifier + "'; refresh the source";
+        fail();
+        return;
+      }
+      const SocketValue &value = value_by_socket_.lookup({node.context, source});
+      if (!bind(socket.field, socket.identifier, socket.field.name, &value, source->typeinfo, 0)) {
+        fail();
+        return;
+      }
+    }
+
+    Map<const bNodeSocket *, bNodeSocket *> unused_socket_map;
+    const int identifier = this->get_next_node_identifier();
+    const std::string name = fmt::format("{}_{}", identifier, node->name);
+    bNode &copy = *bke::node_copy_with_mapping(
+        &dst_tree_,
+        *node,
+        this->node_copy_flag(),
+        name.size() < sizeof(bNode::name) ? std::make_optional<StringRefNull>(name) : std::nullopt,
+        identifier,
+        unused_socket_map);
+    copy.parent = nullptr;
+    copy.runtime->original = node->runtime->original ? node->runtime->original :
+                                                       const_cast<bNode *>(node.node);
+    shader_glsl_bundle_lower_node(dst_tree_, copy, std::move(lowering));
+    dst_tree_.ensure_topology_cache();
+    for (const bNodeSocket *source : node->input_sockets()) {
+      if (source->type == SOCK_BUNDLE || !source->is_available()) {
+        continue;
+      }
+      if (bNodeSocket *target = bundle_socket_by_identifier(copy, SOCK_IN, source->identifier)) {
+        this->set_input_socket_value(
+            node, copy, *target, value_by_socket_.lookup({node.context, source}));
+      }
+    }
+    for (const Binding &binding : bindings) {
+      bNodeSocket *target = bundle_socket_by_identifier(copy, SOCK_IN, binding.identifier);
+      if (!target) {
+        error = "Could not materialize bundle leaf '" + binding.identifier + "'";
+        fail();
+        return;
+      }
+      const SocketValue converted = binding.source_type ?
+                                        this->handle_implicit_conversion(binding.value,
+                                                                         *binding.source_type,
+                                                                         *target->typeinfo) :
+                                        binding.value;
+      this->set_input_socket_value(node, copy, *target, converted);
+    }
+
+    std::function<SocketValue(const GLSLBundleField &, StringRef, const std::string &)>
+        output_value;
+    output_value =
+        [&](const GLSLBundleField &field, StringRef root, const std::string &path) -> SocketValue {
+      if (field.members.is_empty()) {
+        bNodeSocket *socket = bundle_socket_by_identifier(
+            copy, SOCK_OUT, shader_glsl_bundle_leaf_identifier(root, path));
+        if (!socket) {
+          error = "Could not materialize output bundle field '" + path + "'";
+          return {FallbackValue{}};
+        }
+        return {LinkedSocketValue{&copy, socket}};
+      }
+      auto bundle = std::make_shared<BundleSocketValue>();
+      bundle->strict = true;
+      for (const GLSLBundleField &member : field.members) {
+        bundle->items.append({member.name,
+                              output_value(member, root, path + "." + member.name),
+                              bke::node_socket_type_find_static(member.socket_type),
+                              member.dimensions});
+      }
+      return {bundle};
+    };
+    for (const bNodeSocket *source : node->output_sockets()) {
+      if (!source->is_available()) {
+        continue;
+      }
+      if (source->type == SOCK_BUNDLE) {
+        bool found = false;
+        for (const GLSLBundleSocket &schema : interface.sockets) {
+          if (schema.in_out == SOCK_OUT && schema.identifier == source->identifier) {
+            this->store_socket_value(
+                {node.context, source},
+                output_value(schema.field, schema.identifier, schema.field.name));
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          error = "Stale output bundle interface";
+          fail();
+          return;
+        }
+      }
+      else if (bNodeSocket *target = bundle_socket_by_identifier(
+                   copy, SOCK_OUT, source->identifier))
+      {
+        this->store_socket_value({node.context, source}, {LinkedSocketValue{&copy, target}});
+      }
+    }
+    if (!error.empty()) {
+      fail();
+    }
+  }
+
   struct EnsureInputsResult {
     bool has_missing_inputs = false;
     bool all_inputs_primitive = false;
   };
+
+  static bool is_glsl_closure_callback_input(const NodeInContext &node, const bNodeSocket &socket)
+  {
+    /* Sampler closures also capture values from their creation context. Preserving their raw
+     * source zone loses group instance inputs when the GPU helper is compiled later. */
+    return node->is_type("ShaderNodeGLSLFunction"_ustr) && socket.type == SOCK_CLOSURE;
+  }
+
+  std::optional<SocketValue> ensure_glsl_closure_callback_localized(
+      const NodeInContext &consumer_node,
+      const bNodeSocket &callback_socket,
+      const ClosureZoneValue closure_zone_value)
+  {
+    const StringRef socket_identifier(callback_socket.identifier);
+    const StringRef helper_name = socket_identifier.startswith("closure.") ?
+                                      socket_identifier.drop_prefix(8) :
+                                      socket_identifier;
+
+    const bke::bNodeTreeZone *zone = closure_zone_value.zone;
+    const bNode *closure_input_node = zone ? zone->input_node() : nullptr;
+    const bNode *closure_output_node = zone ? zone->output_node() : nullptr;
+    if (!closure_input_node || !closure_output_node) {
+      params_.r_error_messages.append(
+          {consumer_node.node,
+           fmt::format("GLSL closure callback '{}' has no valid Closure Input/Output zone",
+                       helper_name)});
+      return SocketValue{FallbackValue{}};
+    }
+
+    const NodeInContext closure_output_node_ctx{closure_zone_value.closure_creation_context,
+                                                closure_output_node};
+    BLI_assert(!scheduled_sockets_stack_.is_empty());
+    const SocketInContext requester_socket = scheduled_sockets_stack_.peek();
+    LocalizedClosureZone *localization = localized_closure_zones_.lookup_ptr(
+        closure_output_node_ctx);
+    if (localization) {
+      if (localization->status == LocalizedClosureZone::Status::Complete) {
+        return SocketValue{localization->closure_output};
+      }
+      if (localization->status == LocalizedClosureZone::Status::Failed) {
+        return SocketValue{FallbackValue{}};
+      }
+      const bool is_normal_resume = localization->consumer_node == consumer_node &&
+                                    localization->requester_socket == requester_socket &&
+                                    localization->requester_stack_depth ==
+                                        scheduled_sockets_stack_.size();
+      if (!is_normal_resume) {
+        localization->status = LocalizedClosureZone::Status::Failed;
+        params_.r_error_messages.append(
+            {consumer_node.node,
+             fmt::format("Recursive GLSL closure callback '{}' is not supported", helper_name)});
+        return SocketValue{FallbackValue{}};
+      }
+    }
+    else {
+      localized_closure_zones_.add_new(
+          closure_output_node_ctx,
+          LocalizedClosureZone{LocalizedClosureZone::Status::Materializing,
+                               consumer_node,
+                               requester_socket,
+                               scheduled_sockets_stack_.size(),
+                               {}});
+      localization = localized_closure_zones_.lookup_ptr(closure_output_node_ctx);
+
+      const NodeInContext closure_input_node_ctx{closure_zone_value.closure_creation_context,
+                                                 closure_input_node};
+      Map<const bNodeSocket *, bNodeSocket *> socket_map;
+      bNode &copied_input_node = this->copy_node_with_input_values(closure_input_node_ctx,
+                                                                   socket_map);
+      for (const bNodeSocket *src_output_socket : closure_input_node->output_sockets()) {
+        if (!src_output_socket->is_available()) {
+          continue;
+        }
+        bNodeSocket *copied_output_socket = socket_map.lookup(src_output_socket);
+        value_by_socket_.add_overwrite(
+            {closure_zone_value.closure_creation_context, src_output_socket},
+            {LinkedSocketValue{&copied_input_node, copied_output_socket}});
+      }
+      PreservedZone &preserved_zone = copied_zone_by_zone_output_node_.lookup_or_add_default(
+          closure_output_node_ctx);
+      preserved_zone.input_node = &copied_input_node;
+    }
+
+    const EnsureInputsResult ensured_inputs = this->ensure_node_inputs(closure_output_node_ctx);
+    if (ensured_inputs.has_missing_inputs) {
+      return std::nullopt;
+    }
+    /* Nested callback localization may have grown the map, so don't retain the old map pointer. */
+    localization = localized_closure_zones_.lookup_ptr(closure_output_node_ctx);
+    BLI_assert(localization != nullptr);
+    if (localization->status == LocalizedClosureZone::Status::Failed) {
+      return SocketValue{FallbackValue{}};
+    }
+    if (localization->status == LocalizedClosureZone::Status::Complete) {
+      return SocketValue{localization->closure_output};
+    }
+
+    Map<const bNodeSocket *, bNodeSocket *> socket_map;
+    bNode &copied_output_node = this->copy_node_with_input_values(closure_output_node_ctx,
+                                                                  socket_map);
+    bNodeSocket *copied_closure_socket = socket_map.lookup(&closure_output_node->output_socket(0));
+    localization->closure_output = {&copied_output_node, copied_closure_socket};
+    localization->status = LocalizedClosureZone::Status::Complete;
+
+    PreservedZone &preserved_zone = copied_zone_by_zone_output_node_.lookup_or_add_default(
+        closure_output_node_ctx);
+    preserved_zone.output_node = &copied_output_node;
+    return SocketValue{localization->closure_output};
+  }
 
   EnsureInputsResult ensure_node_inputs(const NodeInContext &node)
   {
     EnsureInputsResult result;
     result.has_missing_inputs = false;
     result.all_inputs_primitive = true;
+
+    /* Resolve ordinary inputs first so callback materialization always records the stable socket
+     * and stack depth of the node evaluation, not a sibling dependency scheduled earlier here. */
     for (const bNodeSocket *input_socket : node->input_sockets()) {
       if (this->socket_is_ignored(*input_socket)) {
         continue;
@@ -2050,7 +3023,33 @@ class ShaderNodesInliner {
       if (!value) {
         this->schedule_socket(input_socket_ctx);
         result.has_missing_inputs = true;
+      }
+    }
+    if (result.has_missing_inputs) {
+      result.all_inputs_primitive = false;
+      return result;
+    }
+
+    for (const bNodeSocket *input_socket : node->input_sockets()) {
+      if (this->socket_is_ignored(*input_socket)) {
         continue;
+      }
+      const SocketInContext input_socket_ctx = {node.context, input_socket};
+      const SocketValue *value = value_by_socket_.lookup_ptr(input_socket_ctx);
+      BLI_assert(value != nullptr);
+      if (is_glsl_closure_callback_input(node, *input_socket)) {
+        if (const auto *closure_zone_value = std::get_if<ClosureZoneValue>(&value->value)) {
+          const std::optional<SocketValue> localized_value =
+              this->ensure_glsl_closure_callback_localized(
+                  node, *input_socket, *closure_zone_value);
+          if (!localized_value) {
+            result.has_missing_inputs = true;
+            result.all_inputs_primitive = false;
+            return result;
+          }
+          value_by_socket_.add_overwrite(input_socket_ctx, *localized_value);
+          value = value_by_socket_.lookup_ptr(input_socket_ctx);
+        }
       }
       if (!value->to_primitive(*input_socket->typeinfo)) {
         result.all_inputs_primitive = false;
@@ -2076,8 +3075,9 @@ class ShaderNodesInliner {
         continue;
       }
       const SocketInContext input_socket_ctx = {node.context, input_socket};
-      const PrimitiveSocketValue value =
-          *value_by_socket_.lookup(input_socket_ctx).to_primitive(*input_socket->typeinfo);
+      const SocketValue &input_value = value_by_socket_.lookup(input_socket_ctx);
+      this->uniform_source_unsafe(input_value);
+      const PrimitiveSocketValue value = *input_value.to_primitive(*input_socket->typeinfo);
       params.add_readonly_single_input(
           GVArray::from_single(*input_socket->typeinfo->base_cpp_type, 1, value.buffer()));
     }
@@ -2103,9 +3103,16 @@ class ShaderNodesInliner {
         continue;
       }
       const void *value = output_values[current_output_i++];
-      this->store_socket_value(
-          {node.context, output_socket},
-          {PrimitiveSocketValue::from_value({output_socket->typeinfo->base_cpp_type, value})});
+      SocketValue output_value{
+          PrimitiveSocketValue::from_value({output_socket->typeinfo->base_cpp_type, value})};
+      if (params_.r_uniform_tracking && node->is_type("ShaderNodeValue"_ustr) &&
+          output_socket == node->outputs.first() && output_socket->type == SOCK_FLOAT)
+      {
+        /* Value's multi-function only copies this socket default. All other CPU-folded outputs
+         * intentionally lose direct provenance, even when numerically equal to an input. */
+        output_value.uniform_source = SocketInContext{node.context, output_socket};
+      }
+      this->store_socket_value({node.context, output_socket}, std::move(output_value));
     }
 
     for (const NodeWarning &warning : user_data.warnings) {
@@ -2113,12 +3120,12 @@ class ShaderNodesInliner {
     }
   }
 
-  bNode &handle_output_socket__eval_copy_node(const bNode &node,
-                                              const ComputeContext *in_context,
-                                              const ComputeContext *out_context)
+  bNode &copy_node_with_input_values(const bNode &node,
+                                     const ComputeContext *in_context,
+                                     Map<const bNodeSocket *, bNodeSocket *> &r_socket_map)
   {
-    Map<const bNodeSocket *, bNodeSocket *> socket_map;
-    /* We generate our own identifier and name here to get unique values without having to scan all
+    /* We generate our own identifier and name here to get unique values without having to scan
+     * all
      * already existing nodes. */
     const int identifier = this->get_next_node_identifier();
     const std::string unique_name = fmt::format("{}_{}", identifier, node.name);
@@ -2129,29 +3136,58 @@ class ShaderNodesInliner {
         unique_name.size() < sizeof(bNode::name) ? std::make_optional<StringRefNull>(unique_name) :
                                                    std::nullopt,
         identifier,
-        socket_map);
+        r_socket_map);
 
     /* Clear the parent frame pointer, because it does not exist in the destination tree. */
     copied_node.parent = nullptr;
+    copied_node.runtime->original = node.runtime->original ?
+                                        const_cast<bNode *>(node.runtime->original) :
+                                        const_cast<bNode *>(&node);
 
     /* Setup input sockets for the copied node. */
     for (const bNodeSocket *src_input_socket : node.input_sockets()) {
       if (this->socket_is_ignored(*src_input_socket)) {
         continue;
       }
-      bNodeSocket &dst_input_socket = *socket_map.lookup(src_input_socket);
+      bNodeSocket &dst_input_socket = *r_socket_map.lookup(src_input_socket);
       const SocketInContext input_socket_ctx = {in_context, src_input_socket};
       const SocketValue &value = value_by_socket_.lookup(input_socket_ctx);
       this->set_input_socket_value({in_context, &node}, copied_node, dst_input_socket, value);
     }
+    return copied_node;
+  }
+
+  bNode &copy_node_with_input_values(const NodeInContext &node,
+                                     Map<const bNodeSocket *, bNodeSocket *> &r_socket_map)
+  {
+    return this->copy_node_with_input_values(*node.node, node.context, r_socket_map);
+  }
+
+  bNode &handle_output_socket__eval_copy_node(const NodeInContext &node)
+  {
+    return this->handle_output_socket__eval_copy_node(*node.node, node.context, node.context);
+  }
+
+  bNode &handle_output_socket__eval_copy_node(const bNode &node,
+                                             const ComputeContext *in_context,
+                                             const ComputeContext *out_context)
+  {
+    Map<const bNodeSocket *, bNodeSocket *> socket_map;
+    bNode &copied_node = this->copy_node_with_input_values(node, in_context, socket_map);
     for (const bNodeSocket *src_output_socket : node.output_sockets()) {
       if (this->socket_is_ignored(*src_output_socket)) {
         continue;
       }
       bNodeSocket &dst_output_socket = *socket_map.lookup(src_output_socket);
       const SocketInContext output_socket_ctx = {out_context, src_output_socket};
-      this->store_socket_value(output_socket_ctx,
-                               {LinkedSocketValue{&copied_node, &dst_output_socket}});
+      SocketValue output_value{LinkedSocketValue{&copied_node, &dst_output_socket}};
+      if (params_.r_uniform_tracking && node.is_type("ShaderNodeRGB"_ustr) &&
+          src_output_socket == node.outputs.first() && src_output_socket->type == SOCK_RGBA)
+      {
+        output_value.uniform_source = output_socket_ctx;
+        this->track_uniform_target(copied_node, dst_output_socket, output_value);
+      }
+      this->store_socket_value(output_socket_ctx, std::move(output_value));
     }
     return copied_node;
   }
@@ -2164,6 +3200,7 @@ class ShaderNodesInliner {
     if (from_socket_type.type == to_socket_type.type) {
       return src_value;
     }
+    this->uniform_source_unsafe(src_value);
     if (std::get_if<LinkedSocketValue>(&src_value.value)) {
       if (to_socket_type.type == SOCK_BOOLEAN) {
         if (ELEM(from_socket_type.type, SOCK_FLOAT, SOCK_INT, SOCK_RGBA)) {
@@ -2182,6 +3219,27 @@ class ShaderNodesInliner {
     const std::optional<PrimitiveSocketValue> src_primitive_value = src_value.to_primitive(
         from_socket_type);
     if (src_primitive_value && to_socket_type.base_cpp_type) {
+      if (from_socket_type.type == SOCK_RGBA && to_socket_type.type == SOCK_VECTOR &&
+          to_socket_type.idname == "NodeSocketVector4D")
+      {
+        if (const ColorGeometry4f *color =
+                std::get_if<ColorGeometry4f>(&src_primitive_value->value))
+        {
+          return {PrimitiveSocketValue{
+              VectorPrimitiveSocketValue{float3(color->r, color->g, color->b), color->a, 4}}};
+        }
+      }
+      if (from_socket_type.type == SOCK_VECTOR && to_socket_type.type == SOCK_RGBA) {
+        if (const auto *vector = std::get_if<VectorPrimitiveSocketValue>(
+                &src_primitive_value->value))
+        {
+          return {
+              PrimitiveSocketValue{ColorGeometry4f(vector->xyz.x,
+                                                   vector->xyz.y,
+                                                   vector->xyz.z,
+                                                   vector->dimensions == 4 ? vector->w : 1.0f)}};
+        }
+      }
       if (data_type_conversions_.is_convertible(*from_socket_type.base_cpp_type,
                                                 *to_socket_type.base_cpp_type))
       {
@@ -2209,8 +3267,7 @@ class ShaderNodesInliner {
             from_cpp_type, to_cpp_type, src_buffer, &color);
         bNodeSocket *output_socket = color_node->outputs.first();
         auto *socket_storage = static_cast<bNodeSocketValueRGBA *>(output_socket->default_value);
-        copy_v3_v3(socket_storage->value, color);
-        socket_storage->value[3] = 1.0f;
+        copy_v4_v4(socket_storage->value, color);
         return {LinkedSocketValue{color_node, output_socket}};
       }
     }
@@ -2254,6 +3311,15 @@ class ShaderNodesInliner {
                               const SocketValue &value)
   {
     BLI_assert(dst_socket.is_input());
+    const bool track_direct_input = params_.r_uniform_tracking && value.uniform_source &&
+                                    uniform_input_supported(dst_node, dst_socket) &&
+                                    !(dst_socket.flag & SOCK_HIDE_VALUE) &&
+                                    uniform_source_matches_target(value, dst_socket);
+    if (params_.r_uniform_tracking && value.uniform_source && !track_direct_input) {
+      /* A second, untracked consumer (for example Mix factor pruning) invalidates the source,
+       * even if a different consumer already produced a valid uniform binding. */
+      this->uniform_source_unsafe(value);
+    }
     if (dst_socket.flag & SOCK_HIDE_VALUE) {
       if (const auto *input_socket_value = std::get_if<InputSocketValue>(&value.value)) {
         if (input_socket_value->socket->flag & SOCK_HIDE_VALUE) {
@@ -2283,6 +3349,9 @@ class ShaderNodesInliner {
       }
       else {
         this->set_primitive_value_on_socket(dst_socket, *primitive_value);
+        if (track_direct_input) {
+          this->track_uniform_target(dst_node, dst_socket, value);
+        }
       }
       return;
     }
@@ -2317,6 +3386,13 @@ class ShaderNodesInliner {
       return;
     }
     if (std::get_if<ClosureZoneValue>(&value.value)) {
+      if ((original_node->is_type("ShaderNodeGLSLFunction"_ustr) ||
+           original_node->is_type("ShaderNodeParallax"_ustr)) &&
+          dst_socket.type == SOCK_CLOSURE)
+      {
+        /* Closure sources are validated later by the consuming shader-node compiler path. */
+        return;
+      }
       /* This type can't be assigned to a socket. One has to evaluate a closure. */
       BLI_assert_unreachable();
       return;
@@ -2358,19 +3434,21 @@ class ShaderNodesInliner {
       storage.boolean = int(*value_bool);
       return {node, node->outputs.first()};
     }
-    if (const float3 *value_float3 = std::get_if<float3>(&value.value)) {
+    if (const VectorPrimitiveSocketValue *value_vector =
+            std::get_if<VectorPrimitiveSocketValue>(&value.value))
+    {
       bNode *node = this->add_node("FunctionNodeInputVector"_ustr);
       auto &storage = *static_cast<NodeInputVector *>(node->storage);
-      copy_v3_v3(storage.vector, *value_float3);
-      storage.dimensions = 3;
+      copy_v3_v3(storage.vector, value_vector->xyz);
+      storage.vector[3] = value_vector->w;
+      storage.dimensions = value_vector->dimensions;
       return {node, node->outputs.first()};
     }
     if (const ColorGeometry4f *value_color = std::get_if<ColorGeometry4f>(&value.value)) {
       bNode *node = this->add_node("ShaderNodeRGB"_ustr);
       bNodeSocket *output_socket = node->outputs.first();
       auto *socket_storage = static_cast<bNodeSocketValueRGBA *>(output_socket->default_value);
-      copy_v3_v3(socket_storage->value, *value_color);
-      socket_storage->value[3] = 1.0f;
+      copy_v4_v4(socket_storage->value, *value_color);
       return {node, output_socket};
     }
     if (std::get_if<std::string>(&value.value) || std::get_if<MenuValue>(&value.value)) {
@@ -2407,8 +3485,14 @@ class ShaderNodesInliner {
         break;
       }
       case SOCK_VECTOR: {
-        copy_v3_v3(socket.default_value_typed<bNodeSocketValueVector>()->value,
-                   std::get<float3>(value.value));
+        const VectorPrimitiveSocketValue &vector_value = std::get<VectorPrimitiveSocketValue>(
+            value.value);
+        bNodeSocketValueVector *socket_value = socket.default_value_typed<bNodeSocketValueVector>();
+        copy_v3_v3(socket_value->value, vector_value.xyz);
+        socket_value->value[3] = vector_value.w;
+        if (socket_value->dimensions == 0) {
+          socket_value->dimensions = vector_value.dimensions;
+        }
         break;
       }
       case SOCK_RGBA: {
@@ -2498,6 +3582,11 @@ class ShaderNodesInliner {
 
   void store_socket_value(const SocketInContext &socket, SocketValue value)
   {
+    if (params_.r_uniform_tracking && !value.uniform_source) {
+      if (const auto *input = std::get_if<InputSocketValue>(&value.value)) {
+        value.uniform_source = input->socket;
+      }
+    }
     value_by_socket_.add_new(socket, std::move(value));
   }
 

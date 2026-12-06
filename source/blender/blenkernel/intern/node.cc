@@ -406,6 +406,31 @@ void node_node_foreach_id(bNode *node, LibraryForeachIDData *data)
 {
   BKE_LIB_FOREACHID_PROCESS_ID(data, node->id, IDWALK_CB_USER);
 
+  if (node->type_legacy == SH_NODE_NPR_LIGHT_INFO && node->storage != nullptr) {
+    auto *storage = static_cast<NodeShaderLightInfo *>(node->storage);
+    const Light *source_light = storage->source_light;
+    BKE_LIB_FOREACHID_PROCESS_ID(data, reinterpret_cast<ID *&>(storage->source_light), IDWALK_CB_NOP);
+    const auto flags = BKE_lib_query_foreachid_process_flags_get(data);
+    if (source_light != storage->source_light &&
+        (flags & IDWALK_NO_ORIG_POINTERS_ACCESS) == 0)
+    {
+      /* Parameter identifiers are only unique within one Light. A remapped pointer no longer
+       * proves that the stored bindings belong to the selected Light. File linking only resolves
+       * serialized addresses, so preserve the source identity in that case. */
+      storage->source_light = nullptr;
+      if (node->runtime && node->runtime->owner_tree) {
+        BKE_ntree_update_tag_node_property(node->runtime->owner_tree, node);
+      }
+    }
+  }
+
+  if (node->type_legacy == SH_NODE_FILTER_OBJECT_MASK && node->storage != nullptr) {
+    NodeFilterMask *storage = static_cast<NodeFilterMask *>(node->storage);
+    for (NodeFilterMaskItem &item : MutableSpan(storage->items, storage->items_num)) {
+      BKE_LIB_FOREACHID_PROCESS_ID(data, reinterpret_cast<ID *&>(item.object), IDWALK_CB_USER);
+    }
+  }
+
   BKE_LIB_FOREACHID_PROCESS_FUNCTION_CALL(
       data, IDP_foreach_property(node->prop, IDP_TYPE_FILTER_ID, [&](IDProperty *prop) {
         BKE_lib_query_idpropertiesForeachIDLink_callback(prop, data);
@@ -455,6 +480,21 @@ static void node_foreach_path(ID *id, BPathForeachPathData *bpath_data)
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(id);
 
   switch (ntree->type) {
+    case NTREE_COMPOSIT: {
+      for (bNode *node : ntree->all_nodes()) {
+        if (node->type_legacy == CMP_NODE_LUT) {
+          auto &settings = *static_cast<NodeCompositorLUT *>(node->storage);
+          if (settings.packed_file && (bpath_data->flag & BKE_BPATH_FOREACH_PATH_SKIP_PACKED) != 0)
+          {
+            continue;
+          }
+          if (settings.filepath[0]) {
+            BKE_bpath_foreach_path_fixed_process(bpath_data, settings.filepath);
+          }
+        }
+      }
+      break;
+    }
     case NTREE_SHADER: {
       for (bNode *node : ntree->all_nodes()) {
         if (node->type_legacy == SH_NODE_SCRIPT) {
@@ -547,7 +587,9 @@ static void node_foreach_working_space_color(ID *id, const IDTypeForeachColorFun
       NodeInputColor *input_color_storage = static_cast<NodeInputColor *>(node->storage);
       fn.single(input_color_storage->color);
     }
-    else if (ELEM(node->type_legacy, TEX_NODE_VALTORGB, SH_NODE_VALTORGB)) {
+    else if (ELEM(
+                 node->type_legacy, TEX_NODE_VALTORGB, SH_NODE_VALTORGB, SH_NODE_OKLAB_COLOR_RAMP))
+    {
       ColorBand *coba = static_cast<ColorBand *>(node->storage);
       BKE_colorband_foreach_working_space_color(coba, fn);
     }
@@ -2043,31 +2085,41 @@ static void node_blend_read_data_storage(BlendDataReader *reader, bNodeTree *ntr
     }
     case SH_NODE_TEX_IMAGE: {
       NodeTexImage *tex = static_cast<NodeTexImage *>(node->storage);
-      tex->iuser.scene = nullptr;
+      if (tex != nullptr) {
+        tex->iuser.scene = nullptr;
+      }
       break;
     }
     case SH_NODE_TEX_ENVIRONMENT: {
       NodeTexEnvironment *tex = static_cast<NodeTexEnvironment *>(node->storage);
-      tex->iuser.scene = nullptr;
+      if (tex != nullptr) {
+        tex->iuser.scene = nullptr;
+      }
       break;
     }
     case CMP_NODE_IMAGE:
     case CMP_NODE_VIEWER: {
       ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-      iuser->scene = nullptr;
+      if (iuser != nullptr) {
+        iuser->scene = nullptr;
+      }
       break;
     }
     case CMP_NODE_CRYPTOMATTE_LEGACY:
     case CMP_NODE_CRYPTOMATTE: {
       NodeCryptomatte *nc = static_cast<NodeCryptomatte *>(node->storage);
-      BLO_read_string(reader, &nc->matte_id);
-      BLO_read_struct_list(reader, CryptomatteEntry, &nc->entries);
-      nc->runtime.layers.clear_no_delete();
+      if (nc != nullptr) {
+        BLO_read_string(reader, &nc->matte_id);
+        BLO_read_struct_list(reader, CryptomatteEntry, &nc->entries);
+        nc->runtime.layers.clear_no_delete();
+      }
       break;
     }
     case TEX_NODE_IMAGE: {
       ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-      iuser->scene = nullptr;
+      if (iuser != nullptr) {
+        iuser->scene = nullptr;
+      }
       break;
     }
     default:
@@ -2113,6 +2165,12 @@ void node_tree_blend_read_data(BlendDataReader *reader, bNodeTree *ntree)
 
   for (const auto [i, node] : ntree->nodes.enumerate()) {
     node_update_idname_from_experimental(node);
+    if (BLO_read_fileversion_get(reader) < 503 && STREQ(node.idname, "ShaderNodeLightInfo")) {
+      /* The official 5.3 node reused the old NPR idname. Select the NPR storage reader
+       * before reading its binding list; ordinary versioning runs too late for that. */
+      STRNCPY(node.idname, "ShaderNodeNPRLightInfo");
+      node.type_legacy = SH_NODE_NPR_LIGHT_INFO;
+    }
     node.runtime = MEM_new<bNodeRuntime>(__func__);
     node.typeinfo = nullptr;
     node.runtime->index_in_tree = i;
@@ -2647,11 +2705,42 @@ static void ntree_set_typeinfo(bNodeTree *ntree, bNodeTreeType *typeinfo)
   BKE_ntree_update_tag_all(ntree);
 }
 
+static bool node_ensure_legacy_filter_output_storage(bNode &node)
+{
+  const bool has_filter_output_idname = STREQ(node.idname, "ShaderNodeOutputFilter");
+  const bool has_undefined_filter_output_idname = STREQ(node.idname,
+                                                        "Undefined[ShaderNodeOutputFilter]");
+  if (!has_undefined_filter_output_idname && !(has_filter_output_idname && node.storage == nullptr))
+  {
+    return false;
+  }
+
+  STRNCPY(node.idname, "ShaderNodeOutputFilter");
+  node.type_legacy = SH_NODE_OUTPUT_FILTER;
+  if (node.storage != nullptr) {
+    return true;
+  }
+
+  NodeShaderFilterOutput *data = MEM_new<NodeShaderFilterOutput>(__func__);
+  data->items = MEM_new_array<NodeEeveeFilterGraphSocketItem>(1, __func__);
+  data->items[0].name = BLI_strdup(DATA_("Image"));
+  data->items[0].identifier = 0;
+  data->items_num = 1;
+  data->active_index = 0;
+  data->next_identifier = 1;
+  node.storage = data;
+  return true;
+}
+
 static void node_set_typeinfo(const bContext *C,
                               bNodeTree *ntree,
                               bNode *node,
                               bNodeType *typeinfo)
 {
+  if (node_ensure_legacy_filter_output_storage(*node) && typeinfo == nullptr) {
+    typeinfo = node_type_find(UString(node->idname));
+  }
+
   /* for nodes saved in older versions storage can get lost, make undefined then */
   if (node->flag & NODE_INIT) {
     if (typeinfo && typeinfo->storagename[0] && !node->storage) {
@@ -3385,6 +3474,7 @@ void node_modify_socket_type(bNodeTree &ntree,
        * isn't removed. This assumes that the default value is stored in the same format for all
        * socket types with the same #eNodeSocketDatatype. */
       node_socket_free_default_value(&sock, true);
+      sock.default_value = nullptr;
     }
     else {
       /* Update the socket subtype when the storage isn't freed and recreated. */
@@ -4334,6 +4424,7 @@ bNode *node_copy_with_mapping(bNodeTree *dst_tree,
 {
   bNode *node_dst = MEM_new<bNode>(__func__, node_src);
   node_dst->runtime = MEM_new<bNodeRuntime>(__func__);
+  node_dst->runtime->glsl_bundle_lowering = node_src.runtime->glsl_bundle_lowering;
   if (dst_unique_name) {
     BLI_assert(dst_unique_name->size() < sizeof(node_dst->name));
     STRNCPY_UTF8(node_dst->name, dst_unique_name->c_str());
@@ -4396,6 +4487,18 @@ bNode *node_copy_with_mapping(bNodeTree *dst_tree,
 
   if (node_src.typeinfo->copyfunc) {
     node_src.typeinfo->copyfunc(dst_tree, node_dst, &node_src);
+  }
+
+  /* Storage copying must not change users for evaluated/localized copies, or for whole-tree
+   * copies whose ID users are handled by the generic ID copy code. Standalone node copies
+   * still own one user per mask item, just like #node_remove_node. */
+  if ((flag & LIB_ID_CREATE_NO_USER_REFCOUNT) == 0 &&
+      node_dst->type_legacy == SH_NODE_FILTER_OBJECT_MASK && node_dst->storage != nullptr)
+  {
+    const auto &storage = *static_cast<const NodeFilterMask *>(node_dst->storage);
+    for (const NodeFilterMaskItem &item : Span(storage.items, storage.items_num)) {
+      id_us_plus(reinterpret_cast<ID *>(item.object));
+    }
   }
 
   if (dst_tree) {
@@ -5174,6 +5277,17 @@ void node_remove_node(
       id_us_min(node.id);
     }
 
+    /* Socket items with ID user references declared in #node_node_foreach_id must be
+     * decremented here: the per-node storage destruction path (#node_free_storage)
+     * must never touch user counts, because it also runs for evaluated
+     * copies whose ID pointers may already be released. */
+    if (node.type_legacy == SH_NODE_FILTER_OBJECT_MASK && node.storage != nullptr) {
+      NodeFilterMask *mask_storage = static_cast<NodeFilterMask *>(node.storage);
+      for (NodeFilterMaskItem &item : MutableSpan(mask_storage->items, mask_storage->items_num)) {
+        id_us_min(reinterpret_cast<ID *>(item.object));
+      }
+    }
+
     for (bNodeSocket &sock : node.inputs) {
       socket_value_id_user_decrement(eNodeSocketDatatype(sock.type), sock.default_value);
     }
@@ -5696,6 +5810,11 @@ void node_tree_update_all_new(Main &main)
    * replaced in those late versioning steps. */
   FOREACH_NODETREE_BEGIN (&main, ntree, owner_id) {
     for (bNode *node : ntree->all_nodes()) {
+      if (node_ensure_legacy_filter_output_storage(*node)) {
+        if (bNodeType *typeinfo = node_type_find(UString(node->idname))) {
+          node_set_typeinfo(nullptr, ntree, node, typeinfo);
+        }
+      }
       /* If the node type is built-in but unknown, the node cannot be read. */
       if (!can_read_node_type(*node)) {
         node_set_undefined_type(*node);

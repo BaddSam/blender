@@ -114,6 +114,7 @@ struct Scatter {
   [[resource_table]] draw::View views_;
   [[resource_table]] LightRenderData light_data;
   [[resource_table]] ShadowRenderData shadow_data;
+  [[resource_table, condition(use_volume_light)]] LightShaderEvalData light_shader_data;
   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
 
   [[sampler(0)]] sampler3D scattering_history_tx;
@@ -143,9 +144,11 @@ struct LightEvalCtx {
   float3 radiance;
   float3 P;
   float3 V;
+  int3 froxel;
   float anisotropy;
 
-  float3 light_eval_single(Scatter &srt, LightData light, const bool is_directional)
+  float3 light_eval_single(Scatter &srt, uint l_idx,
+                           LightData light, const bool is_directional)
   {
     ShadowRenderData &srd = srt.shadow_data;
     const Uniform &uni = srt.uniforms;
@@ -159,6 +162,35 @@ struct LightEvalCtx {
     LightVector lv = LightVector::get_shape_closest(light, is_directional, P);
 
     float attenuation = light_attenuation_volume(light, is_directional, lv);
+    bool use_light_shader_no_distance = false;
+    if (srt.constants.use_volume_light) [[static_branch]] {
+      [[resource_table]] const LightShaderEvalData &light_shader_data = srt.light_shader_data;
+      int light_shader_index = light_shader_data.light_shader_index_buf[l_idx];
+      int light_shader_uniform_index = (light_shader_index < -1) ? -light_shader_index - 2 : -1;
+      if (light_shader_uniform_index >= 0) {
+        float4 light_shader = light_shader_data.light_shader_uniform_buf[light_shader_uniform_index];
+        light.color = light_shader.rgb;
+        attenuation = light_attenuation_common(light, is_directional, lv.L) * light_shader.a;
+        use_light_shader_no_distance = true;
+        if (!is_directional) {
+          attenuation *= light_influence_cutoff(lv.dist,
+                                                light.local.local.influence_radius_invsqr_volume);
+        }
+      }
+      else if (light_shader_index >= 0) {
+        int layer = light_shader_index * uni.uniform_buf.volumes.tex_size.z + froxel.z;
+        float4 light_shader = texelFetch(light_shader_data.light_shader_tx,
+                                         int3(froxel.xy, layer),
+                                         0);
+        light.color = light_shader.rgb;
+        attenuation = light_attenuation_common(light, is_directional, lv.L) * light_shader.a;
+        use_light_shader_no_distance = true;
+        if (!is_directional) {
+          attenuation *= light_influence_cutoff(lv.dist,
+                                                light.local.local.influence_radius_invsqr_volume);
+        }
+      }
+    }
     if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
       return float3(0);
     }
@@ -175,7 +207,9 @@ struct LightEvalCtx {
       return float3(0);
     }
 
-    float3 Li = volume_light(light, is_directional, lv) * visibility;
+    float3 Li = use_light_shader_no_distance ?
+                    (light.color * eevee::light::power_get(light, LIGHT_VOLUME) * visibility) :
+                    (volume_light(light, is_directional, lv) * visibility);
 
     if (srt.constants.use_volume_light) [[static_branch]] {
       if (light.tilemap_index != LIGHT_NO_SHADOW) {
@@ -186,14 +220,14 @@ struct LightEvalCtx {
     return Li;
   }
 
-  void eval_directional(Scatter &srd, uint /*l_idx*/, LightData light)
+  void eval_directional(Scatter &srd, uint l_idx, LightData light)
   {
-    radiance += light_eval_single(srd, light, true);
+    radiance += light_eval_single(srd, l_idx, light, true);
   }
 
-  void eval_local(Scatter &srd, uint /*l_idx*/, LightData light)
+  void eval_local(Scatter &srd, uint l_idx, LightData light)
   {
-    radiance += light_eval_single(srd, light, false);
+    radiance += light_eval_single(srd, l_idx, light, false);
   }
 };
 
@@ -252,6 +286,7 @@ void scatter_main([[resource_table]] Scatter &srt,
           .radiance = float3(0.0f),
           .P = P,
           .V = V,
+          .froxel = froxel,
           .anisotropy = s_anisotropy,
       };
 
@@ -434,6 +469,50 @@ void resolve_frag([[resource_table]] const Uniform &uni,
   render_passes.store_color(
       int2(frag_co.xy), uni.uniform_buf.render_pass.volume_light_id, float4(vol.scattering, 1.0f));
 }
+
+/** Fog is applied once to newly shaded layer coverage; inverse is used around pre-fog filters. */
+struct LayerResolve {
+  [[sampler(0)]] sampler2D layer_color_tx;
+  [[sampler(1)]] usampler2D layer_coverage_tx;
+  [[push_constant]] int operation;
+};
+struct LayerResolveOut {
+  [[frag_color(0)]] float4 color;
+};
+[[fragment]]
+void layer_resolve_frag([[resource_table]] const LayerResolve &srt,
+                        [[resource_table]] const Uniform &uni,
+                        [[resource_table]] const UnifiedVolumeData &volumes,
+                        [[resource_table]] const HiZ &hiz,
+                        [[frag_coord]] const float4 frag_co,
+                        [[out]] LayerResolveOut &result)
+{
+  int2 texel = int2(frag_co.xy);
+  float4 color = texelFetch(srt.layer_color_tx, texel, 0);
+  if (srt.operation == 0 && texelFetch(srt.layer_coverage_tx, texel, 0).r == 0u) {
+    result.color = color;
+    return;
+  }
+  float2 uv = frag_co.xy * uni.uniform_buf.volumes.main_view_extent_inv;
+  float depth = texelFetch(hiz.hiz_tx, texel, 0).r;
+  VolumeResolveSample vol = volumes.resolve(float3(uv, depth));
+  float alpha_t = saturate(average(vol.transmittance));
+  if (srt.operation == 1) {
+    const float epsilon = 1.0e-4f;
+    color.rgb = mix(float3(0.0f),
+                    (color.rgb - vol.scattering) / max(vol.transmittance, float3(epsilon)),
+                    greaterThan(vol.transmittance, float3(epsilon)));
+    color.a = alpha_t > epsilon ? saturate(color.a / alpha_t) : 0.0f;
+  }
+  else {
+    color.rgb = color.rgb * vol.transmittance + vol.scattering;
+    color.a *= alpha_t;
+  }
+  result.color = color;
+}
+PipelineGraphic layer_resolve(resolve_vert, layer_resolve_frag,
+                             LightEvalConstants{.light_closure_count_reflect = 1,
+                                                .light_closure_count_transmit = 1});
 
 PipelineCompute scatter(scatter_main,
                         ScatterConstants{.use_volume_light = false},

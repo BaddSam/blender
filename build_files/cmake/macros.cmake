@@ -1657,6 +1657,14 @@ function(compile_sources_as_cpp
       get_filename_component(_glsl_file_name "${glsl_file}" NAME)
       cmake_path(APPEND _glsl_file_dir "${library}_${_glsl_file_name}.cc" OUTPUT_VARIABLE _glsl_file_cc)
 
+      # CMake cannot shorten a single long filename for MSVC's object output.
+      # Keep wrappers unique across shader stages without exceeding MAX_PATH.
+      string(LENGTH "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${library}.dir/${_glsl_file_cc}.obj" _object_path_length)
+      if(_object_path_length GREATER 240)
+        string(SHA1 _glsl_file_hash "${library}/${glsl_file}")
+        set(_glsl_file_cc "${_glsl_file_hash}.cc")
+      endif()
+
       cmake_path(SET _file_from NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/${glsl_file}")
       cmake_path(SET _file_to   NORMALIZE "${CMAKE_CURRENT_BINARY_DIR}/${_glsl_file_cc}")
       file(GENERATE OUTPUT "${_file_to}" CONTENT "#include \"${_file_from}\"\n")

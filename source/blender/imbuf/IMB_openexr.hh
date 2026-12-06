@@ -31,6 +31,10 @@ namespace blender {
 struct StampData;
 struct ExrReadHandle;
 struct ExrWriteHandle;
+namespace ocio {
+class ColorSpace;
+}
+using ColorSpace = ocio::ColorSpace;
 
 /* -------------------------------------------------------------------- */
 /** \name Write
@@ -149,7 +153,8 @@ Vector<StringRefNull> IMB_exr_get_views(ExrReadHandle *handle);
 void IMB_exr_read_passes(ExrReadHandle *handle,
                          MutableSpan<ExrPassInfo> entries,
                          const char *src_colorspace = nullptr,
-                         bool predivide = false);
+                         bool predivide = false,
+                         bool use_part_colorspaces = false);
 
 /** \} */
 

@@ -35,6 +35,12 @@ void node_operatortypes()
   WM_operatortype_append(NODE_OT_select_same_type_step);
 
   WM_operatortype_append(NODE_OT_find_node);
+  WM_operatortype_append(NODE_OT_jump_to_shader_portal_in);
+  WM_operatortype_append(NODE_OT_shader_portal_bind);
+  WM_operatortype_append(NODE_OT_shader_portal_rename);
+  WM_operatortype_append(NODE_OT_shader_portal_jump_to_output);
+  WM_operatortype_append(NODE_OT_shader_portal_from_link);
+  WM_operatortype_append(NODE_OT_shader_portal_to_links);
 
   WM_operatortype_append(NODE_OT_view_all);
   WM_operatortype_append(NODE_OT_view_selected);
@@ -69,6 +75,8 @@ void node_operatortypes()
   WM_operatortype_append(NODE_OT_group_separate);
   WM_operatortype_append(NODE_OT_group_edit);
   WM_operatortype_append(NODE_OT_group_enter_exit);
+  WM_operatortype_append(NODE_OT_filter_pass_edit_material);
+  WM_operatortype_append(NODE_OT_filter_graph_return);
 
   WM_operatortype_append(NODE_OT_default_group_width_set);
 
@@ -112,6 +120,12 @@ void node_operatortypes()
   WM_operatortype_append(NODE_OT_clipboard_paste);
 
   WM_operatortype_append(NODE_OT_shader_script_update);
+  WM_operatortype_append(NODE_OT_glsl_function_refresh);
+  WM_operatortype_append(NODE_OT_glsl_function_new_text);
+  WM_operatortype_append(NODE_OT_glsl_function_reset_defaults);
+  WM_operatortype_append(NODE_OT_glsl_bundle_input);
+  WM_operatortype_append(NODE_OT_glsl_function_toggle_code_mode);
+  WM_operatortype_append(NODE_OT_glsl_function_make_internal);
 
   WM_operatortype_append(NODE_OT_viewer_border);
   WM_operatortype_append(NODE_OT_clear_viewer_border);

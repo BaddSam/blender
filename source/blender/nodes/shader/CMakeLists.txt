@@ -7,6 +7,7 @@ set(INC
   ..
   PUBLIC include
   PRIVATE ../intern
+  PRIVATE ../../blenloader
   PRIVATE ../../editors/include
   PRIVATE ../../makesrna
   PRIVATE ../../../../intern/sky/include
@@ -18,6 +19,9 @@ set(INC_SYS
 )
 
 set(SRC
+  node_filter_graph_tree.cc
+  node_npr_line_tree.cc
+  nodes/node_filter_graph_nodes.cc
   nodes/node_shader_add_shader.cc
   nodes/node_shader_ambient_occlusion.cc
   nodes/node_shader_attribute.cc
@@ -33,6 +37,11 @@ set(SRC
   nodes/node_shader_bsdf_metallic.cc
   nodes/node_shader_bsdf_open_pbr.cc
   nodes/node_shader_bsdf_principled.cc
+  nodes/node_shader_principled_npr.cc
+  nodes/node_shader_npr_surface_diffusion.cc
+  nodes/node_shader_npr_rim.cc
+  nodes/node_shader_principled_npr_v2.cc
+  nodes/node_shader_principled_npr_v2.hh
   nodes/node_shader_bsdf_ray_portal.cc
   nodes/node_shader_bsdf_refraction.cc
   nodes/node_shader_bsdf_sheen.cc
@@ -45,18 +54,29 @@ set(SRC
   nodes/node_shader_color_ramp.cc
   nodes/node_shader_common.cc
   nodes/node_shader_curves.cc
+  nodes/node_shader_curvature.cc
   nodes/node_shader_displacement.cc
+  nodes/node_shader_eevee_light_shader_info.cc
+  nodes/node_shader_eevee_light_shader_output.cc
   nodes/node_shader_eevee_specular.cc
   nodes/node_shader_emission.cc
   nodes/node_shader_fresnel.cc
+  nodes/node_shader_foreach_light.cc
+  nodes/node_shader_filter_graph_input.cc
+  nodes/node_shader_filter_object_mask.cc
+  nodes/node_shader_filter_object_info.cc
   nodes/node_shader_gamma.cc
   nodes/node_shader_geometry.cc
+  nodes/node_shader_glsl_function.cc
+  nodes/node_shader_image_to_closure.cc
   nodes/node_shader_hair_info.cc
   nodes/node_shader_holdout.cc
   nodes/node_shader_hueSatVal.cc
   nodes/node_shader_ies_light.cc
+  nodes/node_shader_input_aov.cc
   nodes/node_shader_invert.cc
   nodes/node_shader_layer_weight.cc
+  nodes/node_shader_npr_light_info.cc
   nodes/node_shader_light_accumulation.cc
   nodes/node_shader_light_evaluation.cc
   nodes/node_shader_light_falloff.cc
@@ -71,19 +91,46 @@ set(SRC
   nodes/node_shader_mix_shader.cc
   nodes/node_shader_normal.cc
   nodes/node_shader_normal_map.cc
+  nodes/node_shader_oklab_color_ramp.cc
+  nodes/node_shader_npr_image_sample.cc
+  nodes/node_shader_npr_input.cc
+  nodes/node_shader_npr_output.cc
+  nodes/node_shader_npr_refraction.cc
+  nodes/node_shader_outline_control.cc
+  nodes/node_shader_output_filter.cc
+  nodes/node_shader_portal_in.cc
+  nodes/node_shader_portal_out.cc
+  nodes/node_shader_render_texture.cc
+  nodes/node_shader_render_info.cc
+  nodes/node_shader_stencil_value.cc
+  nodes/node_shader_world_environment.cc
+  nodes/node_shader_light_probe_color.cc
+  nodes/node_shader_planar_probe.cc
+  nodes/node_shader_world_to_tangent.cc
+  nodes/node_shader_basis_transform.cc
+  nodes/node_shader_sdf_primitive.cc
+  nodes/node_shader_sdf_op.cc
+  nodes/node_shader_sdf_vector_op.cc
+  nodes/node_shader_shader_info.cc
+  nodes/node_shader_screenspace_info.cc
+  nodes/node_shader_scene_color.cc
   nodes/node_shader_object_info.cc
+  nodes/node_shader_output_outline_shell.cc
   nodes/node_shader_output_aov.cc
   nodes/node_shader_output_light.cc
   nodes/node_shader_output_linestyle.cc
   nodes/node_shader_output_material.cc
   nodes/node_shader_output_world.cc
+  nodes/node_shader_parallax.cc
   nodes/node_shader_particle_info.cc
   nodes/node_shader_point_info.cc
   nodes/node_shader_radial_tiling.cc
   nodes/node_shader_raycast.cc
   nodes/node_shader_rgb.cc
   nodes/node_shader_rgb_to_bw.cc
+  nodes/node_shader_screen_derivative.cc
   nodes/node_shader_script.cc
+  nodes/node_shader_script_expression.cc
   nodes/node_shader_sepcomb_color.cc
   nodes/node_shader_sepcomb_xyz.cc
   nodes/node_shader_shader_to_rgb.cc
@@ -91,12 +138,16 @@ set(SRC
   nodes/node_shader_squeeze.cc
   nodes/node_shader_subsurface_scattering.cc
   nodes/node_shader_tangent.cc
+  nodes/node_shader_tessellation_control.cc
+  nodes/node_shader_twirl.cc
+  nodes/node_shader_water_ripples.cc
   nodes/node_shader_tex_brick.cc
   nodes/node_shader_tex_checker.cc
   nodes/node_shader_tex_coord.cc
   nodes/node_shader_tex_environment.cc
   nodes/node_shader_tex_gabor.cc
   nodes/node_shader_tex_gradient.cc
+  nodes/node_shader_tex_hexagon.cc
   nodes/node_shader_tex_image.cc
   nodes/node_shader_tex_magic.cc
   nodes/node_shader_tex_noise.cc
@@ -124,9 +175,13 @@ set(SRC
   node_shader_tree.cc
   node_shader_util.cc
 
+  # Preserve existing Unity batches when adding the new node.
+  nodes/node_shader_draw_info.cc
+
   node_shader_register.hh
   node_shader_util.hh
-
+  include/NOD_filter_graph.hh
+  include/NOD_sh_script_expression.hh
   include/NOD_shader_raycast.hh
 )
 
@@ -174,6 +229,8 @@ endif()
 blender_add_lib(bf_nodes_shader "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::nodes::shader ALIAS bf_nodes_shader)
 
+set_source_files_properties(node_npr_line_tree.cc nodes/node_shader_npr_surface_diffusion.cc nodes/node_shader_npr_rim.cc
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 blender_set_target_unity_build(bf_nodes_shader 10)
 
 # RNA_prototypes.hh

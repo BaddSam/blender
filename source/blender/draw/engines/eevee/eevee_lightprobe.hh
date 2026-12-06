@@ -22,6 +22,7 @@
 #include "eevee_defines.hh"
 #include "eevee_lightprobe_shared.hh"
 #include "eevee_sync.hh"
+#include "eevee_telemetry.hh"
 
 namespace blender::eevee {
 
@@ -154,6 +155,7 @@ struct VolumeProbe : public LightProbe, VolumeProbeData {
 };
 
 struct SphereProbe : public LightProbe, SphereProbeData {
+  std::string profile_name;
   /** Used to sort the probes by priority. */
   float volume;
   /** True if the area in the atlas needs to be updated. */
@@ -167,6 +169,8 @@ struct SphereProbe : public LightProbe, SphereProbeData {
 };
 
 struct PlanarProbe : public LightProbe, PlanarProbeData {
+  std::string profile_name;
+  ObjectKey selection_key;
   /* Copy of object matrices. */
   float4x4 plane_to_world;
   float4x4 world_to_plane;
@@ -228,6 +232,7 @@ class LightProbeModule {
   bool auto_bake_enabled_;
 
   eLightProbeResolution sphere_object_resolution_ = LIGHT_PROBE_RESOLUTION_128;
+  Vector<TelemetryProbeCost> probe_costs_;
 
  public:
   LightProbeModule(Instance &inst);
@@ -239,6 +244,39 @@ class LightProbeModule {
   void sync_probe(const ObjectRef &ob_ref);
   void sync_world(const blender::World *world, bool has_update);
   void end_sync();
+
+  int probe_count() const
+  {
+    return int(volume_map_.size() + sphere_map_.size() + planar_map_.size());
+  }
+
+  int volume_probe_count() const
+  {
+    return int(volume_map_.size());
+  }
+
+  int sphere_probe_count() const
+  {
+    return int(sphere_map_.size());
+  }
+
+  int planar_probe_count() const
+  {
+    return int(planar_map_.size());
+  }
+
+  void probe_costs_reset();
+  void probe_cost_accumulate(const char *name,
+                             const char *type,
+                             int updated,
+                             int total,
+                             int rendered_views,
+                             int resolution,
+                             double estimated_work);
+  Span<const TelemetryProbeCost> probe_costs() const
+  {
+    return Span<const TelemetryProbeCost>(probe_costs_.data(), probe_costs_.size());
+  }
 
  private:
   void sync_sphere(const ObjectRef &ob_ref);

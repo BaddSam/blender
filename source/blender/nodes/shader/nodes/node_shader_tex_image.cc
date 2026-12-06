@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <string>
+
 /** \file
  * \ingroup shdnodes
  */
@@ -48,20 +50,22 @@ static int node_shader_gpu_tex_image(GPUMaterial *mat,
   Image *ima = id_cast<Image *>(node->id);
   NodeTexImage *tex = static_cast<NodeTexImage *>(node->storage);
 
-  /* We get the image user from the original node, since GPU image keeps
-   * a pointer to it and the dependency refreshes the original. */
-  bNode *node_original = node->runtime->original ? node->runtime->original : node;
-  NodeTexImage *tex_original = static_cast<NodeTexImage *>(node_original->storage);
-  ImageUser *iuser = &tex_original->iuser;
-
-  if (!ima) {
+  NodeTexImage *user_storage = static_cast<NodeTexImage *>(
+      node_shader_gpu_image_user_storage(mat, *node));
+  if (!ima || !user_storage) {
     return GPU_stack_link(mat, node, "node_tex_image_empty", in, out);
   }
+  ImageUser *iuser = &user_storage->iuser;
 
   GPUNodeLink **texco = &in[0].link;
   if (!*texco) {
-    *texco = GPU_attribute(mat, CD_AUTO_FROM_NAME, "");
-    node_shader_gpu_bump_tex_coord(mat, node, texco);
+    if (GPU_material_is_world(mat)) {
+      GPU_link(mat, "node_tex_coord_screen", GPU_kernel_globals(), GPU_shading_data(), texco);
+    }
+    else {
+      *texco = GPU_attribute(mat, CD_AUTO_FROM_NAME, "");
+      node_shader_gpu_bump_tex_coord(mat, node, texco);
+    }
   }
 
   node_shader_gpu_tex_mapping(mat, node, in, out);
@@ -98,6 +102,12 @@ static int node_shader_gpu_tex_image(GPUMaterial *mat,
                               GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP;
   }
   const bool use_cubic = ELEM(tex->interpolation, SHD_INTERP_CUBIC, SHD_INTERP_SMART);
+  StringRefNull closure_uv_dx_source;
+  StringRefNull closure_uv_dy_source;
+  GPU_material_closure_uv_gradient_source_get(
+      mat, closure_uv_dx_source, closure_uv_dy_source);
+  const bool use_closure_uv_gradients = !use_cubic && !closure_uv_dx_source.is_empty() &&
+                                        !closure_uv_dy_source.is_empty();
 
   /* Only use UDIM tiles if projection is flat.
    * Otherwise treat the first tile as a single image. (See #141776). */
@@ -115,7 +125,20 @@ static int node_shader_gpu_tex_image(GPUMaterial *mat,
     switch (tex->projection) {
       case SHD_PROJ_FLAT: {
         GPUNodeLink *gpu_image = GPU_image(mat, ima, iuser, sampler_state);
-        GPU_stack_link(mat, node, gpu_node_name, in, out, gpu_image, GPU_kernel_globals());
+        if (use_closure_uv_gradients) {
+          const std::string dx_expr = "$OUT = " + std::string(closure_uv_dx_source);
+          const std::string dy_expr = "$OUT = " + std::string(closure_uv_dy_source);
+          GPUNodeLink *uv_dx_link = GPU_function_call(dx_expr.c_str());
+          GPUNodeLink *uv_dy_link = GPU_function_call(dy_expr.c_str());
+          if (!GPU_stack_link(
+                  mat, node, "node_tex_image_linear_grad", in, out, uv_dx_link, uv_dy_link, gpu_image))
+          {
+            GPU_stack_link(mat, node, gpu_node_name, in, out, gpu_image, GPU_kernel_globals());
+          }
+        }
+        else {
+          GPU_stack_link(mat, node, gpu_node_name, in, out, gpu_image, GPU_kernel_globals());
+        }
         break;
       }
       case SHD_PROJ_BOX: {

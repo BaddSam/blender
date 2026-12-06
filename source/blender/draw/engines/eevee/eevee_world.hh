@@ -55,6 +55,8 @@ class World {
   bool has_volume_scatter_ = false;
   /* Is true if the surface shader is compiled and ready. */
   bool is_ready_ = false;
+  /* Is true if any active world pass reads the current scene time. */
+  bool uses_scene_time_ = false;
 
   LookdevWorld lookdev_world_;
 
@@ -83,6 +85,11 @@ class World {
   bool is_ready() const
   {
     return is_ready_;
+  }
+
+  bool uses_scene_time() const
+  {
+    return uses_scene_time_;
   }
 
   float sun_threshold();
@@ -118,6 +125,8 @@ class World {
   }
 
  private:
+  void sunlight_clear();
+
   void sync_volume(const WorldHandle &world_handle, bool wait_ready);
 
   /* Returns a dummy black world for when a valid world isn't present or when we want to suppress

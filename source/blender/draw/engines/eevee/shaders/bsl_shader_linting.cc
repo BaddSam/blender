@@ -23,6 +23,7 @@
 #include "eevee_deferred_eval.bsl.hh"                /* IWYU pragma: export */
 #include "eevee_deferred_thickness_amend.bsl.hh"     /* IWYU pragma: export */
 #include "eevee_deferred_tile_classify.bsl.hh"       /* IWYU pragma: export */
+#include "eevee_dlss5.bsl.hh"                        /* IWYU pragma: export */
 #include "eevee_depth_of_field_accumulator.bsl.hh"   /* IWYU pragma: export */
 #include "eevee_depth_of_field_bokeh_lut.bsl.hh"     /* IWYU pragma: export */
 #include "eevee_depth_of_field_filter.bsl.hh"        /* IWYU pragma: export */
@@ -83,6 +84,7 @@
 #include "eevee_ray_denoise.bsl.hh"                  /* IWYU pragma: export */
 #include "eevee_ray_generate.bsl.hh"                 /* IWYU pragma: export */
 #include "eevee_ray_tile.bsl.hh"                     /* IWYU pragma: export */
+#include "eevee_ray_hit_eval.bsl.hh"                 /* IWYU pragma: export */
 #include "eevee_ray_trace.bsl.hh"                    /* IWYU pragma: export */
 #include "eevee_ray_trace_screen_lib.bsl.hh"         /* IWYU pragma: export */
 #include "eevee_ray_types_lib.bsl.hh"                /* IWYU pragma: export */
@@ -99,6 +101,7 @@
 #include "eevee_shadow_page_ops.bsl.hh"              /* IWYU pragma: export */
 #include "eevee_shadow_tag_update.bsl.hh"            /* IWYU pragma: export */
 #include "eevee_shadow_tag_usage.bsl.hh"             /* IWYU pragma: export */
+#include "eevee_shadow_tag_usage_bounds.bsl.hh"      /* IWYU pragma: export */
 #include "eevee_shadow_tag_usage_transparent.bsl.hh" /* IWYU pragma: export */
 #include "eevee_shadow_tilemap_amend.bsl.hh"         /* IWYU pragma: export */
 #include "eevee_shadow_tilemap_bounds.bsl.hh"        /* IWYU pragma: export */

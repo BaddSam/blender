@@ -207,6 +207,7 @@ enum eSpaceOutliner_Filter : int {
   SO_FILTER_NO_ARMATURE_BONE_COLLECTION = (1 << 28),
   SO_FILTER_NO_GREASE_PENCIL_EFFECTS = (1 << 29),
   SO_FILTER_NO_POSE_BONES = (1 << 30),
+  SO_FILTER_NO_BONE_FLAG = SO_FILTER_NO_POSE_BONES,
 };
 ENUM_OPERATORS(eSpaceOutliner_Filter)
 
@@ -270,6 +271,7 @@ enum eSpaceOutliner_Mode : short {
   SO_ID_ORPHANS = 14,
   SO_VIEW_LAYER = 15,
   SO_OVERRIDES_LIBRARY = 16,
+  SO_EEVEE_PERFORMANCE = 17,
 };
 
 /** #SpaceOutliner.outlinevis */
@@ -961,6 +963,8 @@ enum eSpaceNode_ShaderFrom : char {
   SNODE_SHADER_OBJECT = 0,
   SNODE_SHADER_WORLD = 1,
   SNODE_SHADER_LINESTYLE = 2,
+  SNODE_SHADER_NPR = 3,
+  SNODE_SHADER_FILTER = 4,
 };
 
 /** #SpaceNode.nodes_type */

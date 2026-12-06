@@ -45,6 +45,7 @@
 
 #include "BLT_translation.hh"
 
+#include "ED_asset_import.hh"
 #include "ED_asset_shelf.hh"
 #include "ED_image.hh"
 #include "ED_node.hh"
@@ -67,6 +68,7 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "NOD_shader.h"
 #include "NOD_trace_values.hh"
 
 #include "io_utils.hh"
@@ -175,6 +177,18 @@ void ED_node_tree_pop(ARegion *region, SpaceNode *snode)
 
   /* don't remove root */
   if (path == snode->treepath.first_) {
+    if (ED_node_is_shader(snode)) {
+      if (ELEM(snode->shaderfrom, SNODE_SHADER_OBJECT, SNODE_SHADER_WORLD) &&
+          npr_tree_get(snode->nodetree) != nullptr)
+      {
+        snode->shaderfrom = SNODE_SHADER_NPR;
+      }
+      else if (snode->shaderfrom == SNODE_SHADER_NPR) {
+        snode->shaderfrom = snode->from != nullptr && GS(snode->from->name) == ID_WO ?
+                                SNODE_SHADER_WORLD :
+                                SNODE_SHADER_OBJECT;
+      }
+    }
     return;
   }
 
@@ -1065,6 +1079,23 @@ static bool node_group_drop_poll(bContext *C, wmDrag *drag, const wmEvent * /*ev
   return true;
 }
 
+static ID *node_group_drag_id_get_or_import(bContext *C, wmDrag *drag)
+{
+  if (drag->type == WM_DRAG_ASSET) {
+    wmDragAsset *asset_data = WM_drag_get_asset_data(drag, ID_NT);
+    if (asset_data) {
+      if (const std::optional<eAssetImportMethod> import_method =
+              node_group_asset_import_method(*asset_data->asset))
+      {
+        return asset::asset_local_id_ensure_imported(
+            *CTX_data_main(C), *asset_data->asset, 0, *import_method);
+      }
+    }
+  }
+
+  return WM_drag_get_local_ID_or_import_from_asset(C, drag, 0);
+}
+
 static bool node_object_drop_poll(bContext *C, wmDrag *drag, const wmEvent * /*event*/)
 {
   return WM_drag_is_ID_type(drag, ID_OB) && !ui::button_active_drop_name(C);
@@ -1163,7 +1194,7 @@ static bool node_interface_item_drop_poll_all(bContext *C, wmDrag *drag, const w
 
 static void node_group_drop_copy(bContext *C, wmDrag *drag, wmDropBox *drop)
 {
-  ID *id = WM_drag_get_local_ID_or_import_from_asset(C, drag, 0);
+  ID *id = node_group_drag_id_get_or_import(C, drag);
   if (id) {
     RNA_int_set(drop->ptr, "session_uid", int(id->session_uid));
   }

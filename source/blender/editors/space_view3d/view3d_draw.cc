@@ -1720,6 +1720,10 @@ void view3d_main_region_draw(const bContext *C, ARegion *region)
   Main *bmain = CTX_data_main(C);
   View3D *v3d = CTX_wm_view3d(C);
 
+  if (GPUViewport *viewport = WM_draw_region_get_bound_viewport(region)) {
+    GPU_viewport_capture_shading_set(viewport, v3d->shading.type);
+  }
+
   view3d_update_viewer_path(C);
   view3d_draw_view(C, region);
 
@@ -1793,6 +1797,8 @@ void ED_view3d_draw_offscreen(Depsgraph *depsgraph,
 
     /* #View3D */
     eDrawType v3d_shading_type;
+    Object *v3d_camera;
+    eView3D_Flag v3d_flag;
 
     /* #Region */
     int region_winx, region_winy;
@@ -1807,6 +1813,8 @@ void ED_view3d_draw_offscreen(Depsgraph *depsgraph,
     eRegionView3D_Persp rv3d_persp;
   } orig{};
   orig.v3d_shading_type = eDrawType(v3d->shading.type);
+  orig.v3d_camera = v3d->camera;
+  orig.v3d_flag = v3d->flag;
   orig.region_winx = region->winx;
   orig.region_winy = region->winy;
   orig.region_winrct = region->winrct;
@@ -1851,6 +1859,15 @@ void ED_view3d_draw_offscreen(Depsgraph *depsgraph,
     view3d_main_region_setup_offscreen(depsgraph, scene, v3d, region, viewmat, winmat);
   }
 
+  if (viewmat || winmat) {
+    /* Now that rv3d data has been updated taking into account viewmat and winmat,
+     * we can remove the camera and flag the view as using custom matrices,
+     * to ensure engines don't recompute them. */
+    v3d->camera = nullptr;
+    v3d->flag |= V3D_CUSTOM_MATRIX;
+    rv3d->persp = (winmat[3][3] == 0.0f) ? RV3D_PERSP : RV3D_ORTHO;
+  }
+
   if (viewport) {
     GPU_viewport_tag_update(viewport);
   }
@@ -1886,6 +1903,8 @@ void ED_view3d_draw_offscreen(Depsgraph *depsgraph,
   ui::theme::theme_restore(&orig.theme_state);
 
   v3d->shading.type = orig.v3d_shading_type;
+  v3d->camera = orig.v3d_camera;
+  v3d->flag = orig.v3d_flag;
 
   G.f &= ~G_FLAG_RENDER_VIEWPORT;
 }

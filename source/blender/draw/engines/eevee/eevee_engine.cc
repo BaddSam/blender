@@ -7,20 +7,26 @@
  */
 
 #include "BLI_rect.hh"
-
+#include "BLI_time.hh"
 #include "GPU_framebuffer.hh"
+#include <memory>
+
+#include "BKE_scene_runtime.hh"
 
 #include "ED_screen.hh"
 #include "ED_view3d.hh"
 
 #include "DRW_render.hh"
 
+#include "RE_engine.h"
 #include "RE_pipeline.h"
+#include "render_types.h"
 
 #include "eevee_engine.h" /* Own include. */
 
 #include "draw_view_data.hh"
 
+#include "eevee_bake.hh"
 #include "eevee_instance.hh"
 
 namespace blender {
@@ -29,11 +35,12 @@ namespace eevee {
 
 DrawEngine *Engine::create_instance()
 {
-  return new Instance();
+  return new Instance(telemetry_source);
 }
 
 void Engine::free_static()
 {
+  Dlss5D3D12Session::free_runtime();
   ShaderModule::module_free();
 }
 
@@ -43,6 +50,14 @@ using namespace blender::eevee;
 
 static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
 {
+  Scene *scene = RE_GetScene(engine->re);
+  if (scene != nullptr && scene->runtime != nullptr &&
+      (scene->eevee.flag & SCE_EEVEE_PERFORMANCE_PROFILER) != 0 &&
+      (engine->flag & RE_ENGINE_PREVIEW) == 0)
+  {
+    scene->runtime->eevee_performance.final_render_session_begin(engine->render_run_id);
+  }
+
   Instance *instance = nullptr;
 
   auto eevee_render_to_image = [&](RenderEngine *engine, RenderLayer *layer, const rcti /*rect*/) {
@@ -52,9 +67,14 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
     int size[2] = {engine->resolution_x, engine->resolution_y};
 
     /* Avoid leaking in the case of multiview. (see #145743) */
-    delete instance;
+    if (instance) {
+      ScopedEeveeEngineTiming cleanup(*render, bke::EeveeEngineStage::Cleanup);
+      delete instance;
+    }
     /* WORKAROUND: Fails if created in the parent scope. Must be because of lack of active
      * `DRWContext`. To be revisited. */
+    const double init_start = (scene && (scene->eevee.flag & SCE_EEVEE_PERFORMANCE_PROFILER)) ?
+                                  BLI_time_now_seconds() : 0.0;
     instance = new Instance();
 
     rctf view_rect;
@@ -63,7 +83,13 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
     rcti visible_rect = rect;
 
     instance->init(size, &rect, &visible_rect, engine, depsgraph, camera_original_ob, layer);
-    instance->render_frame(engine, layer, viewname);
+    if (init_start) {
+      instance->telemetry.instance_init_ms = (BLI_time_now_seconds() - init_start) * 1000.0;
+    }
+    if (!instance->render_frame(engine, layer, viewname)) {
+      return;
+    }
+    RE_engine_update_progress(engine, 1.0f);
   };
 
   auto eevee_store_metadata = [&](RenderResult *render_result) {
@@ -72,6 +98,7 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
 
   DRW_render_to_image(engine, depsgraph, eevee_render_to_image, eevee_store_metadata);
 
+  ScopedEeveeEngineTiming cleanup(*engine->re, bke::EeveeEngineStage::Cleanup);
   delete instance;
 }
 
@@ -90,7 +117,7 @@ RenderEngineType DRW_engine_viewport_eevee_type = {
     /*render*/ &eevee_render,
     /*render_frame_finish*/ nullptr,
     /*draw*/ nullptr,
-    /*bake*/ nullptr,
+    /*bake*/ &eevee_bake,
     /*view_update*/ nullptr,
     /*view_draw*/ nullptr,
     /*view_pause*/ nullptr,

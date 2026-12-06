@@ -23,16 +23,33 @@
 
 #include "eevee_material_shared.hh"
 
+namespace blender {
+struct Light;
+}
+
 namespace blender::eevee {
 
+struct MaterialNodeTreeInfo;
+
 using StaticShader = gpu::StaticShader;
+
+enum class eLightShaderPipeline {
+  Surface = 0,
+  Front,
+  Bake,
+  Volume,
+  Surfel,
+  Uniform,
+};
 
 /* Keep alphabetical order and clean prefix. */
 enum eShaderType {
   AMBIENT_OCCLUSION_PASS = 0,
+  BAKE_LIGHT_SHADER_SURFACE,
 
   FILM_COPY,
   FILM_COMP,
+  FILM_PRE_FX_CAPTURE,
   FILM_COMP_PANORAMIC,
   FILM_CRYPTOMATTE_POST,
   FILM_FRAG,
@@ -41,6 +58,22 @@ enum eShaderType {
   FILM_PASS_CONVERT_VALUE,
   FILM_PASS_CONVERT_COLOR,
   FILM_PASS_CONVERT_CRYPTOMATTE,
+  DLSS5_COLOR_CONVERT,
+  DLSS_SR_PREPARE,
+  DLSS5_HDR_RECONSTRUCT,
+  DLSS5_DEPTH_CONVERT,
+  DLSS5_VELOCITY_CONVERT,
+  FILTER_GRAPH_INPUT_COPY,
+  FILTER_GRAPH_RESOLVE,
+
+  GEOMETRY_LINES_ACCUMULATE,
+  GEOMETRY_LINES_COMPOSITE,
+  GEOMETRY_LINES_DRAW,
+  GEOMETRY_LINES_DRAW_SAMPLES,
+  GEOMETRY_LINES_EXPAND,
+  GEOMETRY_LINES_MASK_RESOLVE,
+  GEOMETRY_LINES_MASK_RESOLVE_SAMPLES,
+  GEOMETRY_LINES_PRESENT,
 
   DEFERRED_AOV_CLEAR,
   DEFERRED_CAPTURE_EVAL,
@@ -48,6 +81,25 @@ enum eShaderType {
   DEFERRED_LIGHT_SINGLE,
   DEFERRED_LIGHT_DOUBLE,
   DEFERRED_LIGHT_TRIPLE,
+  OUTLINE_DETECT,
+  OUTLINE_DETECT_CACHED,
+  OUTLINE_DETECT_SCALED,
+  OUTLINE_DETECT_SCALED_CACHED,
+  OUTLINE_CLASSIFY,
+  OUTLINE_DISPATCH,
+  OUTLINE_JFA_INIT,
+  OUTLINE_JFA_INIT_PACKED,
+  OUTLINE_FACTOR_BLUR,
+  OUTLINE_FACTOR_BLUR_SCALED,
+  OUTLINE_JFA_STEP,
+  OUTLINE_JFA_STEP_PACKED,
+  OUTLINE_JFA_STEP_VISIBLE,
+  OUTLINE_JFA_STEP_VISIBLE_PACKED,
+  OUTLINE_RESOLVE,
+  OUTLINE_RESOLVE_PACKED,
+  OUTLINE_RESOLVE_SCALED,
+  OUTLINE_RESOLVE_SCALED_PACKED,
+  OUTLINE_UPSAMPLE,
   DEFERRED_PLANAR_EVAL,
   DEFERRED_THICKNESS_AMEND,
   DEFERRED_TILE_CLASSIFY,
@@ -110,17 +162,54 @@ enum eShaderType {
   MOTION_BLUR_TILE_FLATTEN_RGBA,
   MOTION_BLUR_TILE_FLATTEN_RG,
 
+  NATIVE_POSTFX_OUTPUT_EXTRACT,
+  NATIVE_POSTFX_OUTPUT_PACK_COLOR,
+  NATIVE_POSTFX_OUTPUT_PACK_VALUE,
+
   RAY_DENOISE_BILATERAL,
   RAY_DENOISE_SPATIAL,
   RAY_DENOISE_TEMPORAL,
   RAY_GENERATE,
   RAY_TILE_CLASSIFY,
   RAY_TILE_COMPACT,
+  RAY_HIT_EVAL_COUNT,
+  RAY_HIT_EVAL_PREFIX,
+  RAY_HIT_EVAL_COMPACT,
+  RAY_SHADOW_TINT_DISPATCH,
+  RAY_SHADOW_TINT_COUNT,
+  RAY_SHADOW_TINT_COMPACT,
+  RAY_SHADOW_TINT_RESOLVE,
+  RAY_FORWARD_RECEIVERS,
+  RAY_MATERIAL_SHADOW_INDEX,
+  RAY_HIT_DENOISE_GUIDES,
+  RAY_SHARED_INDIRECT_ACCUM,
+  RAY_SHARED_INDIRECT_RECONSTRUCT,
+  RAY_SHARED_INDIRECT_NAVIGATION,
+  RAY_MERGE_SPECULAR,
+  RAY_SCENE_FINAL_SPECULAR,
+  RAY_TRACE_HARDWARE_LIGHTING,
+  RAY_HW_DIRECT_TILE_COMPACT,
+  RAY_HW_DIRECT_VISIBILITY,
+  RAY_HW_DIRECT_ACCUM,
+  RAY_HW_DIRECT_DENOISE,
+  RAY_HW_NIS_TRAIN,
+  RAY_HW_NIS_TRAIN_FEEDBACK,
+  RAY_HW_NIS_ADAM,
   RAY_TRACE_FALLBACK,
   RAY_TRACE_PLANAR,
   RAY_TRACE_SCREEN,
 
   RENDERPASS_CLEAR,
+  STENCIL_SNAPSHOT,
+  RENDER_TEXTURE_EXTRACT_RGBA16F,
+  RENDER_TEXTURE_EXTRACT_RGBA32F,
+  RENDER_TEXTURE_EXTRACT_R16F,
+  RENDER_TEXTURE_EXTRACT_R32F,
+  RENDER_TEXTURE_EXPORT_COLOR,
+  RENDER_TEXTURE_EXPORT_VALUE,
+
+  STENCIL_VALUE_VISUALIZE,
+  STENCIL_SNAPSHOT_VISUALIZE,
 
   SPHERE_PROBE_CONVOLVE,
   SPHERE_PROBE_IRRADIANCE,
@@ -130,17 +219,25 @@ enum eShaderType {
 
   SHADOW_CLIPMAP_CLEAR,
   SHADOW_DEBUG,
+  SHADOW_MASK_FILTER,
+  SHADOW_MASK_FILTER_LAYERED,
+  SHADOW_NODE_CACHE_RESOLVE,
+  SHADOW_NODE_CACHE_RESOLVE_CLASSIFIED,
   SHADOW_PAGE_ALLOCATE,
   SHADOW_PAGE_CLEAR,
+  SHADOW_MOMENT_SAT,
   SHADOW_PAGE_DEFRAG,
   SHADOW_PAGE_FREE,
   SHADOW_PAGE_MASK,
+  SHADOW_PAGE_DILATE,
   SHADOW_TILEMAP_AMEND,
   SHADOW_TILEMAP_BOUNDS,
+  SHADOW_TILEMAP_BOUNDS_STABILIZE,
   SHADOW_TILEMAP_FINALIZE,
   SHADOW_TILEMAP_RENDERMAP,
   SHADOW_TILEMAP_INIT,
   SHADOW_TILEMAP_TAG_UPDATE,
+  SHADOW_TILEMAP_TAG_USAGE_BOUNDS,
   SHADOW_TILEMAP_TAG_UPDATE_PROPAGATE,
   SHADOW_TILEMAP_TAG_USAGE_OPAQUE,
   SHADOW_TILEMAP_TAG_USAGE_SURFELS,
@@ -167,6 +264,7 @@ enum eShaderType {
   VOLUME_INTEGRATION,
   VOLUME_OCCUPANCY_CONVERT,
   VOLUME_RESOLVE,
+  NPR_LAYER_VOLUME,
   VOLUME_SCATTER,
   VOLUME_SCATTER_WITH_LIGHTS,
 
@@ -202,8 +300,18 @@ enum ShaderGroups : uint32_t {
   WORLD_SHADERS = 1 << 19,
   MATERIAL_SHADERS = 1 << 20,
   VOLUME_PROBE_SHADERS = 1 << 21,
+  FILTER_GRAPH_SHADERS = 1 << 22,
+  NODE_SHADOW_CACHE_SHADERS = 1 << 23,
+  SHADOW_MOMENT_SHADERS = 1 << 24,
+  HARDWARE_RAYTRACING_SHADERS = 1 << 25,
 };
 ENUM_OPERATORS(ShaderGroups)
+
+enum eMaterialProbe {
+  MAT_PROBE_NONE = 0,
+  MAT_PROBE_REFLECTION,
+  MAT_PROBE_PLANAR,
+};
 
 /**
  * Shader module. shared between instances.
@@ -211,6 +319,7 @@ ENUM_OPERATORS(ShaderGroups)
 class ShaderModule {
  private:
   std::array<StaticShader, MAX_SHADER_TYPE> shaders_;
+  ShaderGroups failed_shader_groups_ = ShaderGroups::NONE;
 
   Mutex mutex_;
 
@@ -248,6 +357,7 @@ class ShaderModule {
   };
 
   Map<SpecializationsKey, Vector<AsyncSpecializationHandle>> specialization_handles_;
+  Map<eShaderType, AsyncSpecializationHandle> probe_pipeline_handles_;
 
   static gpu::StaticShaderCache<ShaderModule> &get_static_cache()
   {
@@ -272,6 +382,8 @@ class ShaderModule {
     return static_shaders_load(request_bits, true);
   }
 
+  bool static_shaders_has_failed(ShaderGroups request_bits);
+
   bool request_specializations(bool block_until_ready,
                                int render_buffers_shadow_id,
                                int shadow_ray_count,
@@ -284,11 +396,20 @@ class ShaderModule {
                                    bNodeTree *nodetree,
                                    eMaterialPipeline pipeline_type,
                                    eMaterialGeometry geometry_type,
+                                   eMaterialProbe probe_capture,
                                    bool deferred_compilation,
-                                   blender::Material *default_mat);
+                                   blender::Material *default_mat,
+                                   bool use_outline = true,
+                                   bool outline_shell = false,
+                                   const MaterialNodeTreeInfo *node_tree_info = nullptr,
+                                   bool stencil_writer_surface = false);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
+                                bool deferred_compilation);
+  GPUMaterial *light_shader_get(blender::Light *blender_light,
+                                bNodeTree *nodetree,
+                                eLightShaderPipeline pipeline_type,
                                 bool deferred_compilation);
 
   void material_create_info_amend(GPUMaterial *mat, GPUCodegenOutput *codegen);

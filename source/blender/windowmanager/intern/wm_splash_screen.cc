@@ -23,6 +23,8 @@
 #include "BLI_listbase.hh"
 #include "BLI_math_base_c.hh"
 #include "BLI_path_utils.hh"
+#include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
 #include "BLI_utildefines.hh"
 
 #include "BKE_appdir.hh"
@@ -53,9 +55,39 @@
 
 namespace blender {
 
+extern "C" char build_hash[];
+extern "C" char build_date[];
+extern "C" char build_time[];
+
 /* -------------------------------------------------------------------- */
 /** \name Splash Screen
  * \{ */
+
+static const char *wm_block_splash_npr_port_label()
+{
+  static char npr_port_label[64] = "";
+
+  if (build_hash[0] != '\0') {
+    BLI_snprintf_utf8(npr_port_label, sizeof(npr_port_label), "NPR Port [%s]", build_hash);
+    return npr_port_label;
+  }
+
+  return "NPR Port";
+}
+
+static const char *wm_block_splash_version_label()
+{
+  static char splash_version_label[128] = "";
+
+  BLI_snprintf_utf8(splash_version_label,
+                    sizeof(splash_version_label),
+                    "%s %s | %s %s",
+                    BKE_blender_version_string(),
+                    wm_block_splash_npr_port_label(),
+                    build_date,
+                    build_time);
+  return splash_version_label;
+}
 
 static void wm_block_splash_close(bContext *C, ui::Block *block)
 {
@@ -415,7 +447,7 @@ static ui::Block *wm_block_splash_create(bContext *C, ARegion *region, void * /*
     button_func_set(but, [block](bContext &C) { wm_block_splash_close(&C, block); });
 
     wm_block_splash_add_label(block,
-                              BKE_blender_version_string(),
+                              wm_block_splash_version_label(),
                               splash_width - 8.0 * UI_SCALE_FAC,
                               splash_height - 13.0 * UI_SCALE_FAC);
   }

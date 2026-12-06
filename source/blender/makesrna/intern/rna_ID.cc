@@ -244,6 +244,7 @@ const IDFilterEnumPropertyItem rna_enum_id_type_filter_items[] = {
 #  include "DEG_depsgraph_query.hh"
 
 #  include "ED_asset.hh"
+#  include "ED_render.hh"
 
 #  include "WM_api.hh"
 
@@ -1260,6 +1261,9 @@ bool rna_IDMaterials_assign_int(PointerRNA *ptr, int key, const PointerRNA *assi
   }
   short *totcol = BKE_id_material_len_p(id);
   Material *mat_id = id_cast<Material *>(assign_ptr->owner_id);
+  if (mat_id && mat_id->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+    return false;
+  }
   if (totcol && (key >= 0 && key < *totcol)) {
     BKE_id_material_assign(bmain, id, mat_id, key + 1);
     return true;
@@ -1271,6 +1275,10 @@ bool rna_IDMaterials_assign_int(PointerRNA *ptr, int key, const PointerRNA *assi
 
 static void rna_IDMaterials_append_id(ID *id, Main *bmain, Material *ma)
 {
+  if (ma && ma->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+    return;
+  }
+
   BKE_id_material_append(bmain, id, ma);
 
   WM_main_add_notifier(NC_OBJECT | ND_DRAW, id);
@@ -1592,6 +1600,10 @@ static void rna_ImagePreview_icon_pixels_float_set(PointerRNA *ptr, const float 
 
 static int rna_ImagePreview_icon_id_get(PointerRNA *ptr)
 {
+  if (!ED_preview_id_auto_render_is_enabled(ptr->owner_id)) {
+    return 0;
+  }
+
   /* Using a callback here allows us to only generate icon matching
    * that preview when icon_id is requested. */
   return BKE_icon_preview_ensure(ptr->owner_id, static_cast<PreviewImage *>(ptr->data));

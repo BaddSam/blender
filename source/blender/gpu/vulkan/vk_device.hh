@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <thread>
 
 #include "BLI_threads.hh"
@@ -125,6 +126,8 @@ struct VKExtensions {
    * Device supports `shaderClipDistance` feature.
    */
   bool shader_clip_distance = false;
+  bool hardware_raytracing = false;
+  bool diagnostic_checkpoints = false;
 
   /** Log enabled features and extensions. */
   void log() const;
@@ -138,6 +141,11 @@ struct VKWorkarounds {
    * If set to true we should work around this issue by using a different texture format.
    */
   bool not_aligned_pixel_formats = false;
+
+  /**
+   * Certain Intel GPUs show visual artifacts with texture pool usage.
+   */
+  bool no_texture_pool = false;
 
   /**
    * Some Qualcomm drivers keep command-buffer-local state written by `vkCmdSetViewport` across
@@ -186,11 +194,17 @@ class VKDevice : public NonCopyable {
   ThreadQueue *unused_render_graphs_ = nullptr;
   VkSemaphore vk_timeline_semaphore_ = VK_NULL_HANDLE;
   /**
-   * Last used timeline value.
+   * Last reserved timeline value. Record-only graphs use the next value until flushed.
    *
-   * Must be externally synced by orphaned_data.mutex_get()
+   * Both fields are protected by orphaned_data.mutex_get().
    */
   TimelineValue timeline_value_ = 0;
+  bool has_pending_render_graphs_ = false;
+  std::atomic<TimelineValue> queue_submitted_timeline_ = 0;
+  std::mutex queue_submitted_mutex_;
+  std::condition_variable queue_submitted_condition_;
+  /** First submission/synchronization failure. A failed device requires a restart. */
+  std::atomic<VkResult> submission_error_{VK_SUCCESS};
 
   VKSamplers samplers_;
   VKDescriptorSetLayouts descriptor_set_layouts_;
@@ -284,6 +298,11 @@ class VKDevice : public NonCopyable {
   const VkPhysicalDeviceIDProperties &physical_device_id_properties_get() const
   {
     return vk_physical_device_id_properties_;
+  }
+
+  const VkPhysicalDeviceMemoryProperties &physical_device_memory_properties_get() const
+  {
+    return vk_physical_device_memory_properties_;
   }
 
   inline const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT &
@@ -400,29 +419,48 @@ class VKDevice : public NonCopyable {
                                     VkPipelineStageFlags wait_dst_stage_mask,
                                     VkSemaphore wait_semaphore,
                                     VkSemaphore signal_semaphore,
-                                    VkFence signal_fence);
-  void wait_for_timeline(TimelineValue timeline);
-  void wait_queue_idle();
+                                    VkFence signal_fence,
+                                    uint64_t wait_semaphore_value,
+                                    uint64_t signal_semaphore_value);
+  bool wait_for_timeline(TimelineValue timeline);
+  bool wait_queue_idle();
+
+  bool wait_for_submission_timeline(TimelineValue timeline);
+  TimelineValue external_timeline_chain_acquire(TimelineValue *r_wait_value);
+  void external_timeline_chain_submitted(TimelineValue value);
+  void diagnostic_checkpoints_dump();
+  VkQueue queue_get() const
+  {
+    return vk_queue_;
+  }
+  std::mutex &queue_mutex_get()
+  {
+    return *queue_mutex_;
+  }
+  VkSemaphore timeline_semaphore_get() const
+  {
+    return vk_timeline_semaphore_;
+  }
+  TimelineValue queue_submitted_timeline_value() const
+  {
+    return queue_submitted_timeline_.load(std::memory_order_acquire);
+  }
+
+  VkResult submission_error_get() const
+  {
+    return submission_error_.load();
+  }
+  bool submission_failed() const
+  {
+    return submission_error_get() != VK_SUCCESS;
+  }
+  /** Log the first failure only. Never substitute a successful completion timeline. */
+  void submission_error_set(VkResult result, const char *operation, TimelineValue timeline = 0);
 
   /**
    * Retrieve the last finished submission timeline.
    */
-  TimelineValue submission_finished_timeline_get() const
-  {
-    BLI_assert(vk_timeline_semaphore_ != VK_NULL_HANDLE);
-    TimelineValue current_timeline;
-    VkResult result = functions.vkGetSemaphoreCounterValueKHR(
-        vk_device_, vk_timeline_semaphore_, &current_timeline);
-    UNUSED_VARS(result);
-    BLI_assert_msg(
-        result == VK_SUCCESS && current_timeline != UINT64_MAX,
-        "Potential driver crash has happened. Several drivers will report UINT64_MAX when "
-        "requesting a counter value of an timeline semaphore right after/during a driver reset. "
-        "If this happen we should investigate what makes the driver crash. In the past this has "
-        "been detected on QUALCOMM and NVIDIA drivers. The result code of the call is "
-        "VK_SUCCESS.");
-    return current_timeline;
-  }
+  bool submission_finished_timeline_get(TimelineValue &r_timeline);
 
   /** \} */
 

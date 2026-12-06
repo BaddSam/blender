@@ -65,8 +65,13 @@ enum eViewLayerEEVEEPassType : int {
   EEVEE_RENDER_PASS_DENOISING_ROUGHNESS = (1 << 24),
   EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO = (1 << 25),
   EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO = (1 << 26),
+  EEVEE_RENDER_PASS_OUTLINE = (1 << 27),
+  /** Color captured before camera post-processing and accumulated by Film. */
+  EEVEE_RENDER_PASS_PRE_FX = (1 << 28),
+  /** Viewport-only debug display. Not stored in #ViewLayerEEVEE.render_passes. */
+  EEVEE_RENDER_PASS_STENCIL_VALUE = (1 << 29),
 };
-#define EEVEE_RENDER_PASS_MAX_BIT 26
+#define EEVEE_RENDER_PASS_MAX_BIT 28
 ENUM_OPERATORS(eViewLayerEEVEEPassType)
 
 /** #SceneRenderLayer::passflag */
@@ -93,8 +98,45 @@ enum eViewLayerAOVType : int {
 /* #ViewLayerAOV.flag */
 enum eViewLayerAOVFlag : int {
   AOV_CONFLICT = (1 << 0),
+  /** Preserve discrete sample values when reconstructing SR render passes. */
+  AOV_SR_NEAREST = (1 << 1),
 };
 ENUM_OPERATORS(eViewLayerAOVFlag)
+
+/* #ViewLayerNativePostFXOutput.source */
+enum eViewLayerNativePostFXOutputSource {
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH = 0,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL = 1,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION = 2,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR = 3,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT = 4,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR = 5,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT = 6,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR = 7,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT = 8,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION = 9,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT = 10,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW = 11,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO = 12,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT = 13,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV = 14,
+  VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE = 15,
+};
+
+/* #ViewLayerNativePostFXOutput.effects */
+enum eViewLayerNativePostFXOutputEffect {
+  VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_MOTION_BLUR = (1 << 0),
+  VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_DOF = (1 << 1),
+};
+
+/* #ViewLayerNativePostFXOutput.flag */
+enum eViewLayerNativePostFXOutputFlag {
+  VIEW_LAYER_NATIVE_POSTFX_OUTPUT_ENABLED = (1 << 0),
+  VIEW_LAYER_NATIVE_POSTFX_OUTPUT_CONFLICT = (1 << 1),
+  VIEW_LAYER_NATIVE_POSTFX_OUTPUT_SOURCE_INVALID = (1 << 2),
+};
+
+#define VIEW_LAYER_NATIVE_POSTFX_OUTPUT_MAX 32
 
 /* #ViewLayer.cryptomatte_flag */
 enum eViewLayerCryptomatteFlags : short {
@@ -230,6 +272,8 @@ struct LayerCollection {
 struct ViewLayerEEVEE {
   eViewLayerEEVEEPassType render_passes = {};
   float ambient_occlusion_distance = 10.0f;
+  int geometry_lines_disabled = 0;
+  int use_pass_geometry_line = 0;
   int denoising_pass_flags = EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING;
   char _pad[4] = {};
 };
@@ -243,6 +287,24 @@ struct ViewLayerAOV {
   eViewLayerAOVFlag flag = {};
   /* Type of AOV (color/value). */
   eViewLayerAOVType type = AOV_TYPE_VALUE;
+};
+
+/** Native camera post-FX render-pass definition. */
+struct ViewLayerNativePostFXOutput {
+  struct ViewLayerNativePostFXOutput *next = nullptr, *prev = nullptr;
+
+  /** Public render-pass name. */
+  char name[64] = "";
+  /** Optional AOV source name when source is #VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV. */
+  char source_aov[64] = "";
+  /** Bitmask of #eViewLayerNativePostFXOutputFlag. */
+  int flag = VIEW_LAYER_NATIVE_POSTFX_OUTPUT_ENABLED;
+  /** #eViewLayerNativePostFXOutputSource. */
+  int source = VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE;
+  /** Bitmask of #eViewLayerNativePostFXOutputEffect. */
+  int effects = VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_MOTION_BLUR |
+                VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_DOF;
+  int _pad = 0;
 };
 
 /** Light-group Render-pass definition. */
@@ -298,6 +360,9 @@ struct ViewLayer {
 
   ListBaseT<ViewLayerAOV> aovs = {nullptr, nullptr};
   ViewLayerAOV *active_aov = nullptr;
+
+  ListBaseT<ViewLayerNativePostFXOutput> native_postfx_outputs = {nullptr, nullptr};
+  ViewLayerNativePostFXOutput *active_native_postfx_output = nullptr;
 
   ListBaseT<ViewLayerLightgroup> lightgroups = {nullptr, nullptr};
   ViewLayerLightgroup *active_lightgroup = nullptr;

@@ -178,6 +178,7 @@ class PassBase {
    * Returns true if the pass and its sub-passes don't contain any draw or dispatch command.
    */
   bool is_empty() const;
+  bool uses_any_shader(const Set<gpu::Shader *> &shaders) const;
 
   /**
    * Create a sub-pass inside this pass.
@@ -223,6 +224,10 @@ class PassBase {
    * https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkStencilOpState.html
    */
   void state_stencil(uint8_t write_mask, uint8_t reference, uint8_t compare_mask);
+  void state_stencil_test(GPUStencilTest test);
+  void state_stencil_op(GPUStencilOpType fail,
+                        GPUStencilOpType zfail,
+                        GPUStencilOpType pass);
 
   /**
    * Bind a shader. Any following bind() or push_constant() call will use its interface.
@@ -288,8 +293,9 @@ class PassBase {
    * primitive. Geometry attributes are still sourced from a `gpu::Batch`, however, the attributes
    * indexing needs to be done manually inside the shader.
    *
-   * \note primitive_type and primitive_len must be baked into the shader and without using
-   * specialization constant!
+   * \note primitive_type and primitive_len must be known by the shader (baked or read from a
+   * resource bound to the sub-pass) and without using specialization constant!
+   * \note primitive_len is limited to #DRW_EXPAND_PRIM_LEN_MAX.
    *
    * \note A primitive_len count of 0 will discard the draw call. It will not be recorded.
    * \note vertex_len and vertex_first are relative to the original primitive list.
@@ -323,6 +329,19 @@ class PassBase {
   void draw_indirect(Batch *batch,
                      StorageBuffer<DrawCommand, true> &indirect_buffer,
                      ResourceID res_id = {0});
+  /** Replay traced hits as procedural triangles, reading the source mesh as SSBOs. */
+  void draw_expand_indirect(Batch *batch,
+                            GPUPrimType primitive_type,
+                            uint primitive_len,
+                            gpu::StorageBuf **indirect_buffer,
+                            uint32_t indirect_offset,
+                            ResourceID res_id = {0});
+  void draw_expand_indirect(Batch *batch,
+                            GPUPrimType primitive_type,
+                            uint primitive_len,
+                            StorageBuffer<DrawCommand, true> &indirect_buffer,
+                            uint32_t indirect_offset,
+                            ResourceID res_id = {0});
   void draw_procedural_indirect(GPUPrimType primitive,
                                 StorageBuffer<DrawCommand, true> &indirect_buffer,
                                 ResourceID res_id = {0});
@@ -388,6 +407,7 @@ class PassBase {
   void bind_ssbo(int slot, gpu::IndexBuf *buffer);
   void bind_ssbo(int slot, gpu::IndexBuf **buffer);
   void bind_tlas(const char *name, gpu::TopLevelAS *tlas);
+  void bind_tlas(const char *name, gpu::TopLevelAS **tlas);
   void bind_tlas(int slot, gpu::TopLevelAS *tlas);
   void bind_ubo(const char *name, gpu::UniformBuf *buffer);
   void bind_ubo(const char *name, gpu::UniformBuf **buffer);
@@ -492,7 +512,8 @@ class PassBase {
    */
   void warm_shader_specialization(command::RecordingState &state) const;
 
-  void submit(command::RecordingState &state) const;
+  template<bool storage_only = false>
+  void submit(command::RecordingState &state, const StorageOnlyDraw *selection = nullptr) const;
 
   bool has_generated_commands() const
   {
@@ -735,6 +756,10 @@ void PassBase<T>::warm_shader_specialization(command::RecordingState &state) con
         break;
       case command::Type::StencilSet:
         break;
+      case command::Type::StencilTestSet:
+        break;
+      case command::Type::StencilOpSet:
+        break;
     }
   }
 
@@ -742,7 +767,19 @@ void PassBase<T>::warm_shader_specialization(command::RecordingState &state) con
   GPU_debug_group_end();
 }
 
-template<class T> void PassBase<T>::submit(command::RecordingState &state) const
+template<class T> bool PassBase<T>::uses_any_shader(const Set<gpu::Shader *> &shaders) const
+{
+  for (const command::Header &header : headers_) {
+    if ((header.type == Type::ShaderBind && shaders.contains(commands_[header.index].shader_bind.shader)) ||
+        (header.type == Type::SubPass && sub_passes_[header.index].uses_any_shader(shaders))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template<class T> template<bool storage_only>
+void PassBase<T>::submit(command::RecordingState &state, const StorageOnlyDraw *selection) const
 {
   if (headers_.is_empty()) {
     return;
@@ -751,12 +788,32 @@ template<class T> void PassBase<T>::submit(command::RecordingState &state) const
   GPU_debug_group_begin(debug_name);
 
   for (const command::Header &header : headers_) {
+    if constexpr (storage_only) {
+      if (ELEM(header.type, Type::Clear, Type::ClearMulti, Type::TextureCopy, Type::FramebufferBind,
+               Type::StencilSet, Type::StencilTestSet, Type::StencilOpSet, Type::Dispatch, Type::DispatchIndirect)) {
+        continue;
+      }
+      if (header.type == Type::StateSet) {
+        auto limited = commands_[header.index].state_set;
+        const DRWState allowed = DRW_STATE_CLIP_CONTROL_UNIT_RANGE | DRW_STATE_CULL_FRONT |
+                                 DRW_STATE_CULL_BACK | DRW_STATE_FIRST_VERTEX_CONVENTION |
+                                 DRW_STATE_PROGRAM_POINT_SIZE |
+                                 (selection->depth_test ? DRW_STATE_DEPTH_TEST_ENABLED : DRW_STATE_NO_DRAW);
+        limited.new_state &= allowed;
+        limited.execute(state);
+        continue;
+      }
+      if (ELEM(header.type, Type::Draw, Type::DrawMulti, Type::DrawIndirect) &&
+          !selection->shaders.contains(state.shader)) {
+        continue;
+      }
+    }
     switch (header.type) {
       default:
       case Type::None:
         break;
       case Type::SubPass:
-        sub_passes_[header.index].submit(state);
+        sub_passes_[header.index].template submit<storage_only>(state, selection);
         break;
       case command::Type::FramebufferBind:
         commands_[header.index].framebuffer_bind.execute();
@@ -806,8 +863,15 @@ template<class T> void PassBase<T>::submit(command::RecordingState &state) const
       case command::Type::StencilSet:
         commands_[header.index].stencil_set.execute();
         break;
+      case command::Type::StencilTestSet:
+        commands_[header.index].stencil_test_set.execute(state);
+        break;
+      case command::Type::StencilOpSet:
+        commands_[header.index].stencil_op_set.execute(state);
+        break;
       case command::Type::TextureCopy:
         commands_[header.index].texture_copy.execute();
+        break;
     }
   }
 
@@ -871,6 +935,15 @@ template<class T> std::string PassBase<T>::serialize(std::string line_prefix) co
         break;
       case Type::StencilSet:
         ss << line_prefix << commands_[header.index].stencil_set.serialize() << std::endl;
+        break;
+      case Type::StencilTestSet:
+        ss << line_prefix << commands_[header.index].stencil_test_set.serialize() << std::endl;
+        break;
+      case Type::StencilOpSet:
+        ss << line_prefix << commands_[header.index].stencil_op_set.serialize() << std::endl;
+        break;
+      case Type::TextureCopy:
+        ss << line_prefix << commands_[header.index].texture_copy.serialize() << std::endl;
         break;
     }
   }
@@ -983,7 +1056,33 @@ inline void PassBase<T>::draw_indirect(Batch *batch,
                                        ResourceID res_id)
 {
   BLI_assert(shader_);
-  create_command(Type::DrawIndirect).draw_indirect = {batch, &indirect_buffer, res_id};
+  create_command(Type::DrawIndirect).draw_indirect = {
+      batch, &indirect_buffer, 0, GPU_PRIM_NONE, 0, res_id};
+}
+
+template<class T>
+inline void PassBase<T>::draw_expand_indirect(Batch *batch,
+                                              GPUPrimType primitive_type,
+                                              uint primitive_len,
+                                              gpu::StorageBuf **indirect_buffer,
+                                              uint32_t indirect_offset,
+                                              ResourceID res_id)
+{
+  BLI_assert(shader_);
+  create_command(Type::DrawIndirect).draw_indirect = {
+      batch, indirect_buffer, indirect_offset, primitive_type, primitive_len, res_id};
+}
+
+template<class T>
+inline void PassBase<T>::draw_expand_indirect(Batch *batch,
+                                              GPUPrimType primitive_type,
+                                              uint primitive_len,
+                                              StorageBuffer<DrawCommand, true> &indirect_buffer,
+                                              uint32_t indirect_offset,
+                                              ResourceID res_id)
+{
+  this->draw_expand_indirect(
+      batch, primitive_type, primitive_len, &indirect_buffer, indirect_offset, res_id);
 }
 
 template<class T>
@@ -1096,6 +1195,20 @@ inline void PassBase<T>::state_stencil(uint8_t write_mask, uint8_t reference, ui
   create_command(Type::StencilSet).stencil_set = {write_mask, compare_mask, reference};
 }
 
+template<class T> inline void PassBase<T>::state_stencil_test(GPUStencilTest test)
+{
+  create_command(Type::StencilTestSet).stencil_test_set = {test};
+}
+
+template<class T>
+inline void PassBase<T>::state_stencil_op(GPUStencilOpType fail,
+                                          GPUStencilOpType zfail,
+                                          GPUStencilOpType pass)
+{
+  create_command(Type::StencilOpSet).stencil_op_set = {
+      GPU_stencil_op_create(fail, zfail, pass)};
+}
+
 template<class T> inline void PassBase<T>::shader_set(gpu::Shader *shader)
 {
   shader_ = shader;
@@ -1143,9 +1256,13 @@ inline void PassBase<T>::material_set(Manager &manager,
       const bool use_tile_mapping = tex->tiled_mapping_name[0];
       ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
 
-      /* Try to get image textures, will return null if not loaded yet. */
-      ImageGPUTextures gputex = BKE_image_acquire_gpu_material_texture(
-          tex->ima, iuser, use_tile_mapping, deferred_texture_loading);
+      ImageGPUTextures gputex = tex->use_cube_strip ?
+          BKE_image_acquire_gpu_material_cube_texture(tex->ima, iuser, deferred_texture_loading) :
+          tex->use_3d_lut_strip ?
+          BKE_image_acquire_gpu_material_3d_lut_texture(tex->ima, iuser, tex->lut_3d_width,
+              tex->lut_3d_height, tex->lut_3d_depth, deferred_texture_loading) :
+          BKE_image_acquire_gpu_material_texture(tex->ima, iuser, use_tile_mapping,
+              deferred_texture_loading);
 
       GPUSamplerState sampler_state = tex->sampler_state;
       /* If any anisotropic filtering is requested, reset it to the scene setting. */
@@ -1159,6 +1276,9 @@ inline void PassBase<T>::material_set(Manager &manager,
          * The pointer will be filled in later by #Manager::load_deferred_textures. */
         Manager::DeferredTexture &deferred = manager.add_texture_deferred(
             tex->ima, iuser, use_tile_mapping);
+        deferred.use_cube_strip = tex->use_cube_strip;
+        deferred.use_3d_lut_strip = tex->use_3d_lut_strip;
+        deferred.lut_dimensions = int3(tex->lut_3d_width, tex->lut_3d_height, tex->lut_3d_depth);
         bind_texture(tex->sampler_name, &deferred.texture, sampler_state);
         if (gputex.need_tile_mapping) {
           bind_texture(tex->tiled_mapping_name, &deferred.tile_mapping, sampler_state);
@@ -1255,6 +1375,15 @@ template<class T> inline void PassBase<T>::bind_tlas(const char *name, gpu::TopL
 {
   BLI_assert(tlas != nullptr);
   this->bind_tlas(GPU_shader_get_tlas_binding(shader_, name), tlas);
+}
+
+template<class T> inline void PassBase<T>::bind_tlas(const char *name, gpu::TopLevelAS **tlas)
+{
+  BLI_assert(tlas != nullptr);
+  const int slot = GPU_shader_get_tlas_binding(shader_, name);
+  if (slot >= 0) {
+    create_command(Type::ResourceBind).resource_bind = {slot, tlas};
+  }
 }
 
 template<class T> inline void PassBase<T>::bind_ubo(const char *name, gpu::UniformBuf *buffer)

@@ -97,8 +97,8 @@ struct MeshRenderData {
   int edge_crease_ofs;
   int vert_crease_ofs;
   int bweight_ofs;
-  int freestyle_edge_ofs;
-  int freestyle_face_ofs;
+  int freestyle_edge_ofs = -1;
+  int freestyle_face_ofs = -1;
   /** Mesh */
   const Mesh *mesh;
   /* Paint-mode selection flags from the *original* mesh: the evaluated mesh's copy is a CoW
@@ -410,6 +410,11 @@ void extract_lines(const MeshRenderData &mr,
                    gpu::IndexBufPtr *lines,
                    gpu::IndexBufPtr *lines_loose,
                    bool &no_loose_wire);
+gpu::IndexBufPtr extract_freestyle_lines(const MeshRenderData &mr,
+                                         MutableSpan<gpu::IndexBufPtr> ibos_per_material);
+gpu::IndexBufPtr extract_freestyle_lines_subdiv(const DRWSubdivCache &subdiv_cache,
+                                                const MeshRenderData &mr,
+                                                MutableSpan<gpu::IndexBufPtr> ibos_per_material);
 void extract_lines_subdiv(const DRWSubdivCache &subdiv_cache,
                           const MeshRenderData &mr,
                           gpu::IndexBufPtr *lines,
@@ -426,7 +431,8 @@ gpu::VertBufPtr extract_edit_data_subdiv(const MeshRenderData &mr,
 
 gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
                                  const MeshBatchCache &cache,
-                                 bool use_hq);
+                                 bool use_hq,
+                                 TaskGraph *task_graph = nullptr);
 gpu::VertBufPtr extract_tangents_subdiv(const MeshRenderData &mr,
                                         const DRWSubdivCache &subdiv_cache,
                                         const MeshBatchCache &cache);

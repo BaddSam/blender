@@ -227,6 +227,7 @@ set(SRC
   intern/multires_unsubdivide.cc
   intern/multires_versioning.cc
   intern/nla.cc
+  intern/npr.cc
   intern/node.cc
   intern/node_enum_definition.cc
   intern/node_runtime.cc
@@ -483,6 +484,7 @@ set(SRC
   BKE_movieclip.hh
   BKE_multires.hh
   BKE_nla.hh
+  BKE_npr.hh
   BKE_node.hh
   BKE_node_enum.hh
   BKE_node_legacy_types.hh
@@ -520,6 +522,7 @@ set(SRC
   BKE_scene.hh
   BKE_scene_context.hh
   BKE_scene_runtime.hh
+  BKE_eevee_frame_timing.hh
   BKE_screen.hh
   BKE_shader_fx.hh
   BKE_shrinkwrap.hh

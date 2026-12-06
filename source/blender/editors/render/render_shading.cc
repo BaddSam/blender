@@ -54,11 +54,14 @@
 #include "BKE_main_invariants.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_update.hh"
+#include "BKE_npr.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
+#include "BKE_screen.hh"
 #include "BKE_texture.h"
 #include "BKE_vfont.hh"
 #include "BKE_workspace.hh"
@@ -66,6 +69,7 @@
 
 #include "NOD_composite.hh"
 #include "NOD_defaults.hh"
+#include "NOD_shader.h"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
@@ -100,6 +104,8 @@
 
 #include "RE_engine.h"
 #include "RE_pipeline.h"
+
+#include "GPU_material.hh"
 
 #include "engines/eevee/eevee_lightcache.hh"
 
@@ -995,6 +1001,190 @@ void WORLD_OT_new(wmOperatorType *ot)
   ot->exec = new_world_exec;
 
   /* flags */
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_INTERNAL;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name New NPR Tree Operator
+ * \{ */
+
+static ARegion *node_editor_window_region_get(const bContext *C)
+{
+  if (ScrArea *area = CTX_wm_area(C)) {
+    return BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
+  }
+  return nullptr;
+}
+
+static wmOperatorStatus npr_tree_edit_from_output_node(bContext *C,
+                                                       wmOperator *op,
+                                                       bNode *output,
+                                                       bNodeTree *tree)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  if (snode == nullptr || !ED_node_is_shader(snode)) {
+    BKE_report(op->reports, RPT_ERROR, "No active shader node editor");
+    return OPERATOR_CANCELLED;
+  }
+  if (output == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "No shader output node selected");
+    return OPERATOR_CANCELLED;
+  }
+  if (tree == nullptr) {
+    if (output->id == nullptr || GS(output->id->name) != ID_NT) {
+      BKE_report(op->reports, RPT_ERROR, "Shader output has no NPR tree");
+      return OPERATOR_CANCELLED;
+    }
+    tree = reinterpret_cast<bNodeTree *>(output->id);
+  }
+
+  ID *from = nullptr;
+  if (output->type_legacy == SH_NODE_OUTPUT_WORLD) {
+    Scene *scene = CTX_data_scene(C);
+    if (scene == nullptr || scene->world == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "Scene has no active world");
+      return OPERATOR_CANCELLED;
+    }
+    from = &scene->world->id;
+  }
+  else {
+    Object *object = CTX_data_active_object(C);
+    from = (object != nullptr) ? &object->id : snode->from;
+  }
+
+  snode->shaderfrom = SNODE_SHADER_NPR;
+  ED_node_tree_start(node_editor_window_region_get(C), snode, tree, &tree->id, from);
+
+  WM_event_add_notifier(C, NC_SPACE | ND_SPACE_NODE, nullptr);
+  WM_event_add_notifier(C, NC_NODE | ND_NODES, tree);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus new_npr_tree_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  PointerRNA ptr;
+  PropertyRNA *prop = nullptr;
+
+  ui::context_active_but_prop_get_templateID(C, &ptr, &prop);
+
+  bNodeTree *tree = nullptr;
+
+  if (prop != nullptr) {
+    tree = BKE_npr_tree_add(bmain, DATA_("NPR Tree"));
+
+    if (ptr.owner_id != nullptr) {
+      BKE_id_move_to_same_lib(*bmain, tree->id, *ptr.owner_id);
+    }
+
+    PointerRNA idptr = RNA_id_pointer_create(&tree->id);
+    RNA_property_pointer_set(&ptr, prop, idptr, nullptr);
+    RNA_property_update(C, &ptr, prop);
+
+    bNode *output = static_cast<bNode *>(ptr.data);
+    if (output != nullptr && output->type_legacy == SH_NODE_OUTPUT_WORLD) {
+      return npr_tree_edit_from_output_node(C, op, output, tree);
+    }
+  }
+  else {
+    SpaceNode *snode = CTX_wm_space_node(C);
+    Scene *scene = CTX_data_scene(C);
+    if (snode != nullptr && snode->shaderfrom == SNODE_SHADER_WORLD && scene != nullptr &&
+        scene->world != nullptr)
+    {
+      World *world = scene->world;
+      if (world->nodetree == nullptr) {
+        nodes::node_tree_shader_default(C, bmain, &world->id);
+      }
+      if (world->nodetree == nullptr) {
+        BKE_report(op->reports, RPT_ERROR, "World has no shader node tree");
+        return OPERATOR_CANCELLED;
+      }
+
+      bNode *output = ntreeShaderOutputNode(world->nodetree, SHD_OUTPUT_EEVEE);
+      if (output == nullptr) {
+        BKE_report(op->reports, RPT_ERROR, "World has no active Eevee world output");
+        return OPERATOR_CANCELLED;
+      }
+
+      if (output->id != nullptr && GS(output->id->name) == ID_NT) {
+        tree = reinterpret_cast<bNodeTree *>(output->id);
+      }
+      else {
+        tree = BKE_npr_tree_add(bmain, DATA_("NPR Tree"));
+        BKE_id_move_to_same_lib(*bmain, tree->id, world->id);
+
+        if (output->id != nullptr) {
+          id_us_min(output->id);
+        }
+        output->id = &tree->id;
+        id_us_plus(output->id);
+
+        BKE_ntree_update_tag_node_property(world->nodetree, output);
+        BKE_ntree_update_after_single_tree_change(*bmain, *world->nodetree);
+      }
+      WM_event_add_notifier(C, NC_WORLD | ND_WORLD, world);
+      return npr_tree_edit_from_output_node(C, op, output, tree);
+    }
+
+    Object *object = CTX_data_active_object(C);
+    if (object == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "No active object to attach an NPR tree to");
+      return OPERATOR_CANCELLED;
+    }
+
+    Material *material = BKE_object_material_get(object, object->actcol);
+    if (material == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "Active object has no active material");
+      return OPERATOR_CANCELLED;
+    }
+
+    if (material->nodetree == nullptr) {
+      nodes::node_tree_shader_default(C, bmain, &material->id);
+    }
+    if (material->nodetree == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "Material has no shader node tree");
+      return OPERATOR_CANCELLED;
+    }
+
+    bNode *output = ntreeShaderOutputNode(material->nodetree, SHD_OUTPUT_EEVEE);
+    if (output == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "Material has no active Eevee material output");
+      return OPERATOR_CANCELLED;
+    }
+
+    if (output->id != nullptr && GS(output->id->name) == ID_NT) {
+      tree = reinterpret_cast<bNodeTree *>(output->id);
+    }
+    else {
+      tree = BKE_npr_tree_add(bmain, DATA_("NPR Tree"));
+      BKE_id_move_to_same_lib(*bmain, tree->id, material->id);
+
+      if (output->id != nullptr) {
+        id_us_min(output->id);
+      }
+      output->id = &tree->id;
+      id_us_plus(output->id);
+
+      BKE_ntree_update_tag_node_property(material->nodetree, output);
+      BKE_ntree_update_after_single_tree_change(*bmain, *material->nodetree);
+    }
+  }
+
+  WM_event_add_notifier(C, NC_NODE | ND_NODES, tree);
+  return OPERATOR_FINISHED;
+}
+
+void RENDER_OT_npr_new(wmOperatorType *ot)
+{
+  ot->name = "New NPR Tree";
+  ot->idname = "RENDER_OT_npr_new";
+  ot->description = "Add a new NPR shader tree to the active shader output";
+
+  ot->exec = new_npr_tree_exec;
+
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_INTERNAL;
 }
 
@@ -3008,6 +3198,66 @@ void MATERIAL_OT_paste(wmOperatorType *ot)
 
   /* flags */
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_INTERNAL;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Material Shader Recompile Operator
+ * \{ */
+
+static Material *material_context_get(bContext *C)
+{
+  Material *ma = static_cast<Material *>(
+      CTX_data_pointer_get_type(C, "material", RNA_Material).data);
+  if (ma != nullptr) {
+    return ma;
+  }
+
+  Object *ob = ed::object::context_object(C);
+  return ob ? BKE_object_material_get(ob, ob->actcol) : nullptr;
+}
+
+static bool material_shader_recompile_poll(bContext *C)
+{
+  Material *ma = material_context_get(C);
+  return ma != nullptr && ID_IS_EDITABLE(&ma->id) && !ID_IS_OVERRIDE_LIBRARY(&ma->id);
+}
+
+static wmOperatorStatus recompile_material_shader_exec(bContext *C, wmOperator *op)
+{
+  Material *ma = material_context_get(C);
+  if (ma == nullptr) {
+    BKE_report(op->reports, RPT_WARNING, "Cannot recompile without a material");
+    return OPERATOR_CANCELLED;
+  }
+  if (!ID_IS_EDITABLE(&ma->id) || ID_IS_OVERRIDE_LIBRARY(&ma->id)) {
+    BKE_report(op->reports, RPT_WARNING, "Cannot recompile a non-editable material");
+    return OPERATOR_CANCELLED;
+  }
+
+  GPU_material_recompile_serial_increment(ma);
+  GPU_material_free(&ma->gpumaterial);
+  DEG_id_tag_update(&ma->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING_DRAW, ma);
+
+  BKE_report(op->reports, RPT_INFO, "Queued material shader recompilation");
+  return OPERATOR_FINISHED;
+}
+
+void MATERIAL_OT_recompile_shader(wmOperatorType *ot)
+{
+  /* identifiers */
+  ot->name = "Recompile Shader";
+  ot->idname = "MATERIAL_OT_recompile_shader";
+  ot->description = "Force this material GPU shader to be regenerated and recompiled";
+
+  /* API callbacks. */
+  ot->exec = recompile_material_shader_exec;
+  ot->poll = material_shader_recompile_poll;
+
+  /* flags */
+  ot->flag = OPTYPE_REGISTER;
 }
 
 /** \} */

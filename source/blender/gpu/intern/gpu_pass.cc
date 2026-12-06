@@ -18,6 +18,7 @@
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "GPU_pass.hh"
+#include "GPU_material_profile.hh"
 #include "GPU_vertex_format.hh"
 #include "gpu_codegen.hh"
 
@@ -35,6 +36,8 @@ static bool gpu_pass_validate(GPUCodegenCreateInfo *create_info);
  * \{ */
 
 struct GPUPass {
+  std::shared_ptr<gpu::ShaderCompileDiagnostics> diagnostics =
+      std::make_shared<gpu::ShaderCompileDiagnostics>();
   static inline std::atomic<uint64_t> compilation_counts = 0;
 
   GPUCodegenCreateInfo *create_info = nullptr;
@@ -48,6 +51,8 @@ struct GPUPass {
   double gc_timestamp = 0.0f;
 
   uint64_t compilation_timestamp = 0;
+  double compilation_start_timestamp = 0.0;
+  double compilation_time = 0.0;
 
   /**
    * Hint that an optimized variant of this pass should be created.
@@ -55,6 +60,8 @@ struct GPUPass {
    */
   bool should_optimize = false;
   bool is_optimization_pass = false;
+  /** Material flags inferred by the engine from this pass's generated source. */
+  const eGPUMaterialFlag codegen_flags;
 
   /* Number of seconds after creation required before compiling an optimization pass. */
   static constexpr float optimization_delay = 10.0f;
@@ -62,13 +69,17 @@ struct GPUPass {
   GPUPass(GPUCodegenCreateInfo *info,
           bool deferred_compilation,
           bool is_optimization_pass,
-          bool should_optimize)
+          bool should_optimize,
+          eGPUMaterialFlag codegen_flags)
       : create_info(info),
         creation_timestamp(BLI_time_now_seconds()),
         should_optimize(should_optimize),
-        is_optimization_pass(is_optimization_pass)
+        is_optimization_pass(is_optimization_pass),
+        codegen_flags(codegen_flags)
   {
     BLI_assert(!is_optimization_pass || !should_optimize);
+    create_info->compilation_diagnostics = diagnostics;
+    diagnostics->sources = create_info->expression_sources;
     if (is_optimization_pass && deferred_compilation) {
       // Defer until all non optimization passes are compiled.
       return;
@@ -77,9 +88,11 @@ struct GPUPass {
     GPUShaderCreateInfo *base_info = reinterpret_cast<GPUShaderCreateInfo *>(create_info);
 
     if (deferred_compilation) {
+      start_compilation_timer();
       compilation_handle = GPU_shader_async_compilation(base_info, compilation_priority());
     }
     else {
+      start_compilation_timer();
       shader = GPU_shader_create_from_info(base_info);
       finalize_compilation();
     }
@@ -102,6 +115,12 @@ struct GPUPass {
     return is_optimization_pass ? CompilationPriority::Low : CompilationPriority::Medium;
   }
 
+  void start_compilation_timer()
+  {
+    compilation_start_timestamp = BLI_time_now_seconds();
+    compilation_time = 0.0;
+  }
+
   void finalize_compilation()
   {
     BLI_assert_msg(create_info, "GPUPass::finalize_compilation() called more than once.");
@@ -110,6 +129,9 @@ struct GPUPass {
       shader = GPU_shader_async_compilation_finalize(compilation_handle);
     }
 
+    if (compilation_start_timestamp != 0.0) {
+      compilation_time = BLI_time_now_seconds() - compilation_start_timestamp;
+    }
     compilation_timestamp = ++compilation_counts;
 
     if (!shader && !gpu_pass_validate(create_info)) {
@@ -140,6 +162,7 @@ struct GPUPass {
     {
       BLI_assert(is_optimization_pass);
       GPUShaderCreateInfo *base_info = reinterpret_cast<GPUShaderCreateInfo *>(create_info);
+      start_compilation_timer();
       compilation_handle = GPU_shader_async_compilation(base_info, compilation_priority());
     }
   }
@@ -164,13 +187,25 @@ GPUPassStatus GPU_pass_status(GPUPass *pass)
   return pass->status;
 }
 
+std::string GPU_pass_error_message(GPUPass *pass)
+{
+  std::lock_guard lock(pass->diagnostics->mutex);
+  return pass->diagnostics->message;
+}
+
+std::vector<gpu::ShaderDiagnostic> GPU_pass_expression_errors(GPUPass *pass)
+{
+  std::lock_guard lock(pass->diagnostics->mutex);
+  return pass->diagnostics->errors;
+}
+
 bool GPU_pass_should_optimize(GPUPass *pass)
 {
   /* Returns optimization heuristic prepared during
    * initial codegen.
    * NOTE: Only enabled on Metal, since it doesn't seem to yield any performance improvements for
    * other backends. */
-  return (GPU_backend_get_type() == GPU_BACKEND_METAL) && pass->should_optimize;
+  return pass && (GPU_backend_get_type() == GPU_BACKEND_METAL) && pass->should_optimize;
 }
 
 gpu::Shader *GPU_pass_shader_get(GPUPass *pass)
@@ -200,6 +235,11 @@ uint64_t GPU_pass_global_compilation_count()
 uint64_t GPU_pass_compilation_timestamp(GPUPass *pass)
 {
   return pass->compilation_timestamp;
+}
+
+double GPU_pass_compilation_time(GPUPass *pass)
+{
+  return pass->compilation_time;
 }
 
 /** \} */
@@ -240,7 +280,8 @@ class GPUPassCache {
   GPUPass *add_or_get(eGPUMaterialEngine engine,
                       GPUCodegen &codegen,
                       bool deferred_compilation,
-                      bool is_optimization_pass)
+                      bool is_optimization_pass,
+                      eGPUMaterialFlag codegen_flags)
   {
     std::lock_guard lock(mutex_);
 
@@ -253,7 +294,8 @@ class GPUPassCache {
                                           deferred_compilation,
                                           is_optimization_pass,
                                           !is_optimization_pass &&
-                                              codegen.should_optimize_heuristic());
+                                              codegen.should_optimize_heuristic(),
+                                          codegen_flags);
     codegen.create_info = nullptr;
     GPUPass *result = pass.get();
     passes.add_new(codegen.hash_get(), std::move(pass));
@@ -363,7 +405,8 @@ static bool gpu_pass_validate(GPUCodegenCreateInfo *create_info)
 {
   int samplers_len = 0;
   for (const ShaderCreateInfo::Resource &res : create_info->resources_get_all_()) {
-    if (res.bind_type == ShaderCreateInfo::Resource::BindType::SAMPLER) {
+    if (res.bind_type == ShaderCreateInfo::Resource::BindType::SAMPLER &&
+        res.conditions.evaluate(create_info->compilation_constants_)) {
       samplers_len++;
     }
   }
@@ -381,7 +424,17 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
                            void *thunk,
                            bool optimize_graph)
 {
+  GPUMaterialProfileTimer profile_codegen(GPUMaterialProfileStage::Codegen);
   gpu_node_graph_prune_unused(graph);
+  if (GPU_material_flag_get(material, GPU_MATFLAG_HARDWARE_RAYCAST) && !optimize_graph) {
+    Vector<UString> names;
+    for (const GPUNode &node : graph->nodes) {
+      if (node.raycast_attribute_name) {
+        names.append_non_duplicates(UString(node.raycast_attribute_name));
+      }
+    }
+    GPU_material_raycast_attributes_set(material, names);
+  }
 
   GPUCodegen codegen(material, graph, debug_name);
   codegen.generate_material_props();
@@ -408,25 +461,42 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
   gpu_node_graph_finalize_uniform_attrs(graph);
 
   codegen.generate_graphs();
+  codegen.create_info->expression_sources = GPU_material_expression_diagnostic_sources(material);
 
   GPUPass *pass = nullptr;
 
   /* Cache lookup: Reuse shaders already compiled. */
-  pass = g_cache->get(engine, codegen.hash_get(), deferred_compilation, optimize_graph);
+  profile_codegen.stop();
+  {
+    GPUMaterialProfileTimer profile(GPUMaterialProfileStage::CompileWait);
+    pass = g_cache->get(engine, codegen.hash_get(), deferred_compilation, optimize_graph);
+  }
 
   if (pass) {
+    GPU_material_profile_count(GPUMaterialProfileCounter::PassHits);
+    /* A cache hit skips the engine's finalizer. Keep CPU-side material decisions in
+     * agreement with the shared shader, including the Forward shadow receiver path. */
+    if (pass->codegen_flags != 0) {
+      GPU_material_flag_set(material, pass->codegen_flags & ~GPU_material_flag(material));
+    }
     return pass;
   }
 
   /* The shader is not compiled, continue generating the shader strings. */
+  GPU_material_profile_count(GPUMaterialProfileCounter::PassMisses);
+  GPUMaterialProfileTimer profile_source(GPUMaterialProfileStage::Codegen);
   codegen.generate_attribs();
   codegen.generate_resources();
 
   /* Make engine add its own code and implement the generated functions. */
+  const eGPUMaterialFlag input_flags = GPU_material_flag(material);
   finalize_source_cb(thunk, material, &codegen.output);
+  const eGPUMaterialFlag codegen_flags = GPU_material_flag(material) & ~input_flags;
 
   codegen.create_info->finalize();
-  return g_cache->add_or_get(engine, codegen, deferred_compilation, optimize_graph);
+  profile_source.stop();
+  GPUMaterialProfileTimer profile_compile(GPUMaterialProfileStage::CompileWait);
+  return g_cache->add_or_get(engine, codegen, deferred_compilation, optimize_graph, codegen_flags);
 }
 
 /** \} */

@@ -12,9 +12,12 @@
 #include "draw_view.bsl.hh"
 #include "eevee_forward_lib.bsl.hh"
 #include "eevee_nodetree_frag_lib.bsl.hh"
+#include "eevee_outline_lib.glsl"
+#include "eevee_outline_shell_lib.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
+#include "eevee_transparency.bsl.hh"
 #include "eevee_volume_lib.bsl.hh"
 
 float4 closure_to_rgba_forward(KernelGlobals &kg, ShadingData &sd, Closure /*cl_unused*/)
@@ -30,6 +33,8 @@ float4 closure_to_rgba_forward(KernelGlobals &kg, ShadingData &sd, Closure /*cl_
     const float2 frag_co = sd.frag_co.xy;
 
     float3 radiance, transmittance;
+    float3 nodetree_P = sd.P;
+    sd.P = sd.forward_lighting_P;
     eevee::forward_lighting_eval(
         kg, sd, views.get(0), resource_id, sd.thickness, frag_co, radiance, transmittance);
 
@@ -57,6 +62,7 @@ float4 closure_to_rgba_forward(KernelGlobals &kg, ShadingData &sd, Closure /*cl_
       radiance += radiance_behind * saturate(transmittance);
     }
 
+    sd.P = nodetree_P;
     return float4(radiance, saturate(1.0f - average(transmittance)));
   }
   else {
@@ -75,61 +81,114 @@ struct SurfaceForwardFragOut {
   [[frag_color(3)]] float4 combined_a;
 };
 
-/* Early fragment test is needed for render passes support for forward surfaces. */
-/* NOTE: This removes the possibility of using gl_FragDepth. */
-[[fragment]] [[early_fragment_tests]]
-void surf_forward([[resource_table]] KernelGlobals &kg,
-                  [[resource_table]] PipelineConstants &pipe,
-                  [[resource_table]] LightEvalIterator & /*lights*/,
-                  [[resource_table]] LightprobeRenderData & /*lightprobes*/,
-                  [[resource_table]] LightprobePlaneRenderData & /*lightprobe_planes*/,
-                  [[resource_table]] const draw::View &views,
-                  [[resource_table]] const draw::Model & /*models*/,
-                  [[resource_table]] const draw::Infos & /*infos*/,
-                  [[resource_table]] const UnifiedVolumeData &volumes,
-                  [[resource_table]] const Uniform &uni,
-                  [[resource_table]] const Sampling &sampling,
-                  [[resource_table]] const UtilityTexture &util_tx,
-                  [[in]] const VertOutCommon &interp,
-                  [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
-                  [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
-                  [[frag_coord]] const float4 frag_co,
-                  [[out]] SurfaceForwardFragOut &frag_out,
-                  [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
-                  [[front_facing]] const bool front_face)
+#if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
+bool forward_collect_receiver(LightEvalData &light_eval, float4 frag_co, ShadingData &sd, uint resource_id)
 {
+  if (light_eval.constants.use_hardware_forward_shadow) [[static_branch]] {
+    const ForwardHardwareShadow &rt = light_eval.forward_shadow;
+    if (rt.traced.forward_shadow_options.x >= 2.0f) {
+      bool collect = rt.traced.forward_shadow_options.x == 2.0f;
+      forward_receiver_index = rt.find_receiver(int2(frag_co.xy), sd.P, sd.Ng, resource_id, collect);
+      return collect;
+    }
+  }
+  return false;
+}
+#endif
+
+void surf_forward_impl([[resource_table]] KernelGlobals &kg,
+                       [[resource_table]] PipelineConstants &pipe,
+                       [[resource_table]] LightEvalIterator &lights,
+                       [[resource_table]] LightprobeRenderData &lightprobes,
+                       [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+                       [[resource_table]] const draw::View &views,
+                       [[resource_table]] const draw::Model &models,
+                       [[resource_table]] const draw::Infos &infos,
+                       [[resource_table]] const UnifiedVolumeData &volumes,
+                       [[resource_table]] const Uniform &uni,
+                       [[resource_table]] const Sampling &sampling,
+                       [[resource_table]] const UtilityTexture &util_tx,
+                       const VertOutCommon &interp,
+                       const float4 frag_co,
+                       SurfaceForwardFragOut &frag_out,
+                       float &out_depth,
+                       ShadingData &sd)
+{
+#ifdef MAT_OUTLINE_SHELL_SELF_OCCLUSION
+  if (outline_shell_self_occluded(interp.resource_id_raw, frag_co)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
   draw::ID id{interp.resource_id_raw};
   const uint resource_id = id.resource_id<1>();
-
   const ViewMatrices view = views.get(0);
 
-  float3 barycentric_co = float3(0.0f);
-  if (pipe.use_barycentric) [[static_branch]] {
-    barycentric_co = bary_co;
+#if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
+  if (forward_collect_receiver(lights.inner, frag_co, sd, resource_id)) {
+    gpu_discard_fragment();
+    return;
   }
+#endif
 
-  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
-  if (pipe.is_mesh) [[static_branch]] {
-    init_globals_mesh(interp, sd, barycentric_co);
-  }
-  else if (pipe.is_curves) [[static_branch]] {
-    init_globals_curves(interp, curves_interp, sd, view);
-  }
-  else if (pipe.is_pointcloud) [[static_branch]] {
-    init_globals_pointcloud(ptcloud_interp, sd);
-  }
+#if defined(MAT_FORWARD_HWRT_SHADOW_REUSE) && defined(GPU_FRAGMENT_SHADER)
+  forward_shadow_cache_valid = 0u;
+#endif
 
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float closure_rand = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+
+  float volume_depth = reverse_z::read(frag_co.z);
+#ifdef MAT_DEPTH_OFFSET
+  float depth_offset = nodetree_depth_offset(kg, sd);
+  if (!material_depth_offset_is_zero(kg, sd, depth_offset)) {
+    volume_depth = material_depth_offset_screen_depth(kg, sd, depth_offset);
+    float3 depth_offset_P = material_depth_offset_apply_nodetree_position(kg, sd, depth_offset);
+#  ifndef MAT_DEPTH_OFFSET_NO_LIGHTING
+    sd.forward_lighting_P = depth_offset_P;
+#  endif
+  }
+  material_depth_offset_write(kg, sd, depth_offset, out_depth);
+#endif
 
   fragment_displacement(kg, sd);
 
   sd.thickness = Thickness::from(nodetree_thickness(kg, sd),
                                  ThicknessMode(kg.nt.node_tree.thickness_mode));
 
+  outline_output_reset();
   nodetree_surface(kg, sd, closure_rand);
 
+#ifdef MAT_OUTLINE_SHELL
+  const float shell_transparency = average(sd.transmittance);
+#  ifdef MAT_OUTLINE_SHELL_BLENDED
+  if (shell_transparency >= 1.0f) {
+    gpu_discard_fragment();
+    return;
+  }
+#  else
+  if (hashed_transparency::should_discard(shell_transparency,
+                                          uni.pipeline_buf.alpha_hash_scale,
+                                          sampling.rng_1D_get(SAMPLING_TRANSPARENCY),
+                                          sd.P))
+  {
+    gpu_discard_fragment();
+    return;
+  }
+  /* Coverage already applied Alpha. A surviving sample is opaque, including volume resolve. */
+  sd.emission *= safe_rcp(1.0f - shell_transparency);
+  sd.transmittance = float3(0.0f);
+#  endif
+#endif
+
+  /* Forward surfaces do not pass through the GBuffer combine, but still write the Normal pass. */
+  [[resource_table]] RenderPassOutput &render_passes = resource_table_get(RenderPassOutput);
+  render_passes.store_color(
+      int2(frag_co.xy), uni.uniform_buf.render_pass.normal_id, float4(sd.N, 1.0f));
+
   float3 radiance, transmittance;
+  float3 nodetree_P = sd.P;
+  sd.P = sd.forward_lighting_P;
   eevee::forward_lighting_eval(
       kg, sd, view, resource_id, sd.thickness, frag_co.xy, radiance, transmittance);
 
@@ -138,10 +197,13 @@ void surf_forward([[resource_table]] KernelGlobals &kg,
     radiance += sd.light_accum.glossy_light;
     radiance += sd.light_accum.transmission_light;
   }
+  sd.P = nodetree_P;
+  attenuate_outline(saturate(average(transmittance)));
+  outline_output_flush(1.0f - saturate(average(transmittance)), resource_id);
 
   /* Volumetric resolve and compositing. */
   float2 uvs = frag_co.xy * uni.uniform_buf.volumes.main_view_extent_inv;
-  VolumeResolveSample vol = volumes.resolve(float3(uvs, reverse_z::read(frag_co.z)));
+  VolumeResolveSample vol = volumes.resolve(float3(uvs, volume_depth));
   /* Removes the part of the volume scattering that has
    * already been added to the destination pixels by the opaque resolve.
    * Since we do that using the blending pipeline we need to account for material transmittance. */
@@ -170,6 +232,137 @@ void surf_forward([[resource_table]] KernelGlobals &kg,
     frag_out.combined_b = float4(radiance.b, 0.0f, 0.0f, transmittance.b);
     frag_out.combined_a = float4(sd.holdout, 0.0f, 0.0f, average(transmittance));
   }
+#ifdef MAT_OUTLINE_SHELL_AOV
+  /* Execute side outputs only after the visible shell sample survived all coverage tests. */
+  nodetree_outline_shell_aov(kg, sd, closure_rand);
+#endif
+
+  return;
+}
+
+/* Early fragment test is needed for render pass support for forward surfaces.
+ * NOTE: This removes the possibility of using gl_FragDepth. Depth Offset materials use the
+ * sibling entry-point below so they can keep late depth tests and write gl_FragDepth. */
+[[fragment]] [[early_fragment_tests]]
+void surf_forward([[resource_table]] KernelGlobals &kg,
+                  [[resource_table]] PipelineConstants &pipe,
+                  [[resource_table]] LightEvalIterator &lights,
+                  [[resource_table]] LightprobeRenderData &lightprobes,
+                  [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+                  [[resource_table]] const draw::View &views,
+                  [[resource_table]] const draw::Model &models,
+                  [[resource_table]] const draw::Infos &infos,
+                  [[resource_table]] const UnifiedVolumeData &volumes,
+                  [[resource_table]] const Uniform &uni,
+                  [[resource_table]] const Sampling &sampling,
+                  [[resource_table]] const UtilityTexture &util_tx,
+                  [[in]] const VertOutCommon &interp,
+                  [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+                  [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+                  [[frag_coord]] const float4 frag_co,
+                  [[out]] SurfaceForwardFragOut &frag_out,
+                  [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+                  [[front_facing]] const bool front_face)
+{
+  float out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  const ViewMatrices view = views.get(0);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_forward_impl(kg,
+                    pipe,
+                    lights,
+                    lightprobes,
+                    lightprobe_planes,
+                    views,
+                    models,
+                    infos,
+                    volumes,
+                    uni,
+                    sampling,
+                    util_tx,
+                    interp,
+                    frag_co,
+                    frag_out,
+                    out_depth,
+                    sd);
+}
+
+[[fragment]]
+void surf_forward_depth_offset(
+    [[resource_table]] KernelGlobals &kg,
+    [[resource_table]] PipelineConstants &pipe,
+    [[resource_table]] LightEvalIterator &lights,
+    [[resource_table]] LightprobeRenderData &lightprobes,
+    [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+    [[resource_table]] const draw::View &views,
+    [[resource_table]] const draw::Model &models,
+    [[resource_table]] const draw::Infos &infos,
+    [[resource_table]] const UnifiedVolumeData &volumes,
+    [[resource_table]] const Uniform &uni,
+    [[resource_table]] const Sampling &sampling,
+    [[resource_table]] const UtilityTexture &util_tx,
+    [[in]] const VertOutCommon &interp,
+    [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+    [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+    [[frag_coord]] const float4 frag_co,
+    [[out]] SurfaceForwardFragOut &frag_out,
+    [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+    [[front_facing]] const bool front_face,
+    [[frag_depth(any)]] float &out_depth)
+{
+  out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  const ViewMatrices view = views.get(0);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_forward_impl(kg,
+                    pipe,
+                    lights,
+                    lightprobes,
+                    lightprobe_planes,
+                    views,
+                    models,
+                    infos,
+                    volumes,
+                    uni,
+                    sampling,
+                    util_tx,
+                    interp,
+                    frag_co,
+                    frag_out,
+                    out_depth,
+                    sd);
 }
 
 }  // namespace eevee

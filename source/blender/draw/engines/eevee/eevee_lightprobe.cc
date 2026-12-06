@@ -70,6 +70,48 @@ void LightProbeModule::begin_sync()
                        (inst_.scene->eevee.flag & SCE_EEVEE_GI_AUTOBAKE) != 0;
 }
 
+void LightProbeModule::probe_costs_reset()
+{
+  probe_costs_.clear();
+}
+
+void LightProbeModule::probe_cost_accumulate(const char *name,
+                                             const char *type,
+                                             const int updated,
+                                             const int total,
+                                             const int rendered_views,
+                                             const int resolution,
+                                             const double estimated_work)
+{
+  if (!inst_.telemetry.enabled()) {
+    return;
+  }
+  if (updated <= 0 && rendered_views <= 0 && estimated_work <= 0.0) {
+    return;
+  }
+
+  for (TelemetryProbeCost &cost : probe_costs_) {
+    if (cost.name == name && cost.type == type && cost.resolution == resolution) {
+      cost.updated += updated;
+      cost.total = max_ii(cost.total, total);
+      cost.rendered_views += rendered_views;
+      cost.estimated_work += estimated_work;
+      return;
+    }
+  }
+
+  TelemetryProbeCost cost;
+  cost.name = name;
+  cost.type = type;
+  cost.updated = updated;
+  cost.total = total;
+  cost.rendered_views = rendered_views;
+  cost.resolution = resolution;
+  cost.estimated_work = estimated_work;
+  cost.level = "LOW";
+  probe_costs_.append(cost);
+}
+
 void LightProbeModule::sync_volume(const ObjectRef &ob_ref)
 {
   VolumeProbe &grid = volume_map_.lookup_or_add_default(ObjectKey(ob_ref));
@@ -113,6 +155,7 @@ void LightProbeModule::sync_volume(const ObjectRef &ob_ref)
 void LightProbeModule::sync_sphere(const ObjectRef &ob_ref)
 {
   SphereProbe &cube = sphere_map_.lookup_or_add_default(ObjectKey(ob_ref));
+  cube.profile_name = ob_ref.object->id.name + 2;
   cube.used = true;
   if (inst_.get_recalc_flags(ob_ref) != 0 || cube.initialized == false) {
     const blender::LightProbe &light_probe = DRW_object_get_data_for_drawing<blender::LightProbe>(
@@ -169,6 +212,13 @@ void LightProbeModule::sync_planar(const ObjectRef &ob_ref)
 {
   PlanarProbe &plane = planar_map_.lookup_or_add_default(ObjectKey(ob_ref));
   plane.used = true;
+  plane.selection_key = ObjectKey(ob_ref);
+  const ID &original = ob_ref.object->id.orig_id ? *ob_ref.object->id.orig_id : ob_ref.object->id;
+  plane.object_uid = original.session_uid;
+  if (inst_.telemetry.enabled() || inst_.raytracing.hardware_shadows_requested()) {
+    plane.profile_name = original.name + 2;
+  }
+  plane.is_instance = uint(ob_ref.is_dupli());
   if (inst_.get_recalc_flags(ob_ref) != 0 || plane.initialized == false) {
     const blender::LightProbe &light_probe = DRW_object_get_data_for_drawing<blender::LightProbe>(
         *ob_ref.object);

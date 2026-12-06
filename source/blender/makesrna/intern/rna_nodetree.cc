@@ -25,6 +25,27 @@
 
 #include "UI_interface_c.hh"
 
+#include <cmath>
+#include "BLI_listbase_iterator.hh"
+#include "BLI_index_range.hh"
+#include "BLI_math_base_c.hh"
+#include "BLI_string_utf8.hh"
+#include "DNA_image_types.h"
+#include "DNA_lightprobe_types.h"
+#include "BKE_layer.hh"
+#include "BKE_main_invariants.hh"
+#include "BKE_node_tree_update.hh"
+#include "BKE_colorband.hh"
+#include "BLI_math_vector_c.hh"
+#include "DEG_depsgraph_build.hh"
+#include "RNA_access.hh"
+#include "../../nodes/shader/include/NOD_filter_graph.hh"
+#include "NOD_npr_line.hh"
+#include "NOD_principled_npr.hh"
+#include "NOD_socket.hh"
+#include "NOD_shader_glsl_bundle.hh"
+#include "NOD_socket_items.hh"
+
 #include "rna_internal.hh"
 #include "rna_nodetree_common.hh"
 
@@ -396,6 +417,202 @@ const EnumPropertyItem prop_shader_output_target_items[] = {
 #undef ITEM_COLOR
 #undef ITEM_BOOLEAN
 
+
+/* --- NPR Port additions (Sec 1) --- */
+const EnumPropertyItem rna_enum_node_sdf_primitive_items[] = {
+    {0, "", 0, N_("3D Primitives"), ""},
+    {SHD_SDF_3D_SPHERE, "SPHERE_3D", 0, "Sphere", "3D SDF sphere"},
+    {SHD_SDF_3D_BOX, "BOX_3D", 0, "Box", "3D SDF box"},
+    {SHD_SDF_3D_TORUS, "TORUS_3D", 0, "Torus", "3D SDF torus"},
+    {SHD_SDF_3D_CONE, "CONE_3D", 0, "Cone", "3D SDF cone"},
+    {SHD_SDF_3D_POINT_CONE, "POINT_CONE_3D", 0, "Point Cone", "3D SDF point cone"},
+    {SHD_SDF_3D_CYLINDER, "CYLINDER_3D", 0, "Cylinder", "3D SDF cylinder"},
+    {SHD_SDF_3D_POINT_CYLINDER,
+     "POINT_CYLINDER_3D",
+     0,
+     "Point Cylinder",
+     "3D SDF point cylinder"},
+    {SHD_SDF_3D_CAPSULE, "CAPSULE_3D", 0, "Capsule/Line", "3D SDF capsule"},
+    {SHD_SDF_3D_OCTAHEDRON, "OCTAHEDRON_3D", 0, "Octahedron", "3D SDF octahedron"},
+    {SHD_SDF_3D_HEX_PRISM, "HEX_PRISM_3D", 0, "Hex Prism", "3D SDF hex prism"},
+    {SHD_SDF_3D_HEX_PRISM_INCIRCLE,
+     "HEX_PRISM_INCIRCLE_3D",
+     0,
+     "Hex Prism Incircle",
+     "3D SDF hex prism incircle"},
+    {SHD_SDF_3D_PLANE, "PLANE_3D", 0, "Plane", "3D SDF plane"},
+    {SHD_SDF_3D_SOLID_ANGLE, "SOLID_ANGLE_3D", 0, "Solid Angle", "3D SDF solid angle"},
+    {SHD_SDF_3D_PYRAMID, "PYRAMID_3D", 0, "Pyramid", "3D SDF pyramid"},
+    {SHD_SDF_3D_DISC, "DISC_3D", 0, "Disc", "3D SDF disc"},
+    {SHD_SDF_3D_CIRCLE, "CIRCLE_3D", 0, "3D Circle", "3D SDF circle"},
+    {0, "", 0, N_("2D Primitives"), ""},
+    {SHD_SDF_2D_CIRCLE, "CIRCLE_2D", 0, "Circle", "2D SDF circle"},
+    {SHD_SDF_2D_RECTANGLE, "RECTANGLE_2D", 0, "Rectangle", "2D SDF rectangle"},
+    {SHD_SDF_2D_ELLIPSE, "ELLIPSE_2D", 0, "Ellipse", "2D SDF ellipse"},
+    {SHD_SDF_2D_TRIANGLE, "TRIANGLE_2D", 0, "Triangle", "2D SDF triangle"},
+    {SHD_SDF_2D_PENTAGON, "PENTAGON_2D", 0, "Pentagon", "2D SDF pentagon"},
+    {SHD_SDF_2D_HEXAGON, "HEXAGON_2D", 0, "Hexagon", "2D SDF hexagon"},
+    {SHD_SDF_2D_ISOSCELES, "ISOSCELES_2D", 0, "Isosceles Triangle", "2D SDF isosceles"},
+    {SHD_SDF_2D_TRAPEZOID, "TRAPEZOID_2D", 0, "Trapezoid", "2D SDF trapezoid"},
+    {SHD_SDF_2D_RHOMBUS, "RHOMBUS_2D", 0, "Rhombus", "2D SDF rhombus"},
+    {0, "", 0, N_("Stylized 2D Primitives"), ""},
+    {SHD_SDF_2D_STAR, "STAR_2D", 0, "Star", "2D SDF star"},
+    {SHD_SDF_2D_HEART, "HEART_2D", 0, "Heart", "2D SDF heart"},
+    {SHD_SDF_2D_PIE, "PIE_2D", 0, "Pie", "2D SDF pie"},
+    {SHD_SDF_2D_ARC, "ARC_2D", 0, "Arc", "2D SDF arc"},
+    {SHD_SDF_2D_MOON, "MOON_2D", 0, "Moon", "2D SDF moon"},
+    {SHD_SDF_2D_VESICA, "VESICA_2D", 0, "Vesica", "2D SDF vesica"},
+    {SHD_SDF_2D_CROSS, "CROSS_2D", 0, "Cross", "2D SDF cross"},
+    {SHD_SDF_2D_ROUNDX, "ROUNDX_2D", 0, "Rounded X", "2D SDF rounded X"},
+    {SHD_SDF_2D_HORSESHOE, "HORSESHOE_2D", 0, "Horseshoe", "2D SDF horseshoe"},
+    {SHD_SDF_2D_ROUND_JOINT, "ROUND_JOINT_2D", 0, "Round Joint", "2D SDF round joint"},
+    {SHD_SDF_2D_FLAT_JOINT, "FLAT_JOINT_2D", 0, "Flat Joint", "2D SDF flat joint"},
+    {0, "", 0, N_("2D Curve Primitives"), ""},
+    {SHD_SDF_2D_LINE, "LINE_2D", 0, "Line", "2D SDF line"},
+    {SHD_SDF_2D_CORNER, "CORNER_2D", 0, "Corner", "2D SDF corner"},
+    {SHD_SDF_2D_BEZIER, "BEZIER_2D", 0, "Quadratic Bezier", "2D SDF bezier"},
+    {SHD_SDF_2D_POINT_TRIANGLE,
+     "POINT_TRIANGLE_2D",
+     0,
+     "Point Triangle",
+     "2D SDF 3 point triangle"},
+    {SHD_SDF_2D_QUAD, "QUAD_2D", 0, "Quad", "2D SDF quad"},
+    {SHD_SDF_2D_PARABOLA, "PARABOLA_2D", 0, "Parabola", "2D SDF parabola"},
+    {SHD_SDF_2D_PARABOLA_SEGMENT,
+     "PARABOLA_SEGMENT_2D",
+     0,
+     "Parabola Segment",
+     "2D SDF parabola segment"},
+    {SHD_SDF_2D_UNEVEN_CAPSULE, "CAPSULE_2D", 0, "Uneven Capsule", "2D SDF capsule"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+const EnumPropertyItem rna_enum_node_sdf_op_items[] = {
+    {0, "", 0, N_("1 Input SDF Ops"), ""},
+    {SHD_SDF_OP_DILATE, "DILATE", 0, "Dilate", "Grow or shrink SDF boundary"},
+    {SHD_SDF_OP_ONION, "ONION", 0, "Onion", "Create N edges"},
+    {SHD_SDF_OP_ANNULAR, "ANNULAR", 0, "Annular", "Create edge on boundary of zero values"},
+    {SHD_SDF_OP_MASK, "MASK", 0, "Mask", "Create clamped 0-1 mask from negative SDF values"},
+    {SHD_SDF_OP_FLATTEN, "FLATTEN", 0, "Flatten", "Clamp range and map to [0-1] range"},
+    {SHD_SDF_OP_INVERT, "INVERT", 0, "Invert", "Invert SDF values"},
+    {SHD_SDF_OP_PULSE,
+     "PULSE",
+     0,
+     "Hermite Pulse",
+     "Hermite pulse between min and max SDF values"},
+    {0, "", 0, N_("2 Input SDF Ops"), ""},
+    {SHD_SDF_OP_BLEND, "BLEND", 0, "Blend", "Blend between SDF values"},
+    {SHD_SDF_OP_EXCLUSION, "EXCLUSION", 0, "Exclusion XOR", "Union with intersection removed"},
+    {SHD_SDF_OP_DIVIDE, "DIVIDE", 0, "Divide", "Union with gap between SDFs"},
+    {SHD_SDF_OP_PIPE, "PIPE", 0, "Pipe", "Produces a cylindrical pipe along the intersection"},
+    {SHD_SDF_OP_ENGRAVE, "ENGRAVE", 0, "Engrave", "Intersection with v-shaped cut out"},
+    {SHD_SDF_OP_GROOVE, "GROOVE", 0, "Groove", "Intersection with groove cut out"},
+    {SHD_SDF_OP_TONGUE, "TONGUE", 0, "Tongue", "Intersection with tongue cut out"},
+    {0, "", 0, N_("Union"), ""},
+    {SHD_SDF_OP_UNION, "UNION", 0, "Union", ""},
+    {SHD_SDF_OP_UNION_SMOOTH, "UNION_SMOOTH", 0, "Union Smooth", ""},
+    {SHD_SDF_OP_UNION_ROUND, "UNION_ROUND", 0, "Union Round", ""},
+    {SHD_SDF_OP_UNION_COLUMNS, "UNION_COLUMNS", 0, "Union Columns", ""},
+    {SHD_SDF_OP_UNION_STAIRS, "UNION_STAIRS", 0, "Union Stairs", ""},
+    {SHD_SDF_OP_UNION_CHAMFER, "UNION_CHAMFER", 0, "Union Chamfer", ""},
+    {0, "", 0, N_("Intersection"), ""},
+    {SHD_SDF_OP_INTERSECT, "INTERSECT", 0, "Intersect", ""},
+    {SHD_SDF_OP_INTERSECT_SMOOTH, "INTERSECT_SMOOTH", 0, "Intersect Smooth", ""},
+    {SHD_SDF_OP_INTERSECT_ROUND, "INTERSECT_ROUND", 0, "Intersect Round", ""},
+    {SHD_SDF_OP_INTERSECT_COLUMNS, "INTERSECT_COLUMNS", 0, "Intersect Columns", ""},
+    {SHD_SDF_OP_INTERSECT_STAIRS, "INTERSECT_STAIRS", 0, "Intersect Stairs", ""},
+    {SHD_SDF_OP_INTERSECT_CHAMFER, "INTERSECT_CHAMFER", 0, "Intersect Chamfer", ""},
+    {0, "", 0, N_("Difference"), ""},
+    {SHD_SDF_OP_DIFF, "DIFFERENCE", 0, "Difference", ""},
+    {SHD_SDF_OP_DIFF_SMOOTH, "DIFFERENCE_SMOOTH", 0, "Difference Smooth", ""},
+    {SHD_SDF_OP_DIFF_ROUND, "DIFFERENCE_ROUND", 0, "Difference Round", ""},
+    {SHD_SDF_OP_DIFF_COLUMNS, "DIFFERENCE_COLUMNS", 0, "Difference Columns", ""},
+    {SHD_SDF_OP_DIFF_STAIRS, "DIFFERENCE_STAIRS", 0, "Difference Stairs", ""},
+    {SHD_SDF_OP_DIFF_CHAMFER, "DIFFERENCE_CHAMFER", 0, "Difference Chamfer", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+const EnumPropertyItem rna_enum_node_sdf_vector_op_items[] = {
+    {0, "", 0, N_("Vector Grid Ops"), ""},
+    {SHD_SDF_VEC_OP_REFLECT,
+     "VEC_REFLECT",
+     0,
+     "Plane Reflect",
+     "Reflect position with a plane and offset"},
+    {SHD_SDF_VEC_OP_MIRROR,
+     "VEC_MIRROR",
+     0,
+     "Mirror",
+     "Mirror at an axis-aligned plane which is at a specified distance from the origin"},
+    {SHD_SDF_VEC_OP_POLAR, "VEC_POLAR", 0, "Polar", "Repeat around the origin by a fixed angle"},
+    {SHD_SDF_VEC_OP_REPEAT_INF,
+     "VEC_REPEAT_INF",
+     0,
+     "Repeat Infinite",
+     "Repeat position infinitely with spacing control"},
+    {SHD_SDF_VEC_OP_REPEAT_INF_MIRROR,
+     "VEC_REPEAT_INF_MIRROR",
+     0,
+     "Repeat Infinite Mirror",
+     "Repeat position infinitely but mirror every second cell so all boundaries match"},
+    {SHD_SDF_VEC_OP_REPEAT_FINITE,
+     "VEC_REPEAT_FINITE",
+     0,
+     "Repeat Finite",
+     "Repeat position with limits"},
+    {SHD_SDF_VEC_OP_OCTANT, "OCTANT", 0, "Octant", "Mirror in octant"},
+
+    {0, "", 0, N_("Vector FX Ops"), ""},
+    {SHD_SDF_VEC_OP_SWIZZLE, "VEC_SWIZZLE", 0, "Swizzle", "Swizzle axis"},
+    {SHD_SDF_VEC_OP_ROTATE, "VEC_ROTATE", 0, "Rotate", "Rotate position"},
+    {SHD_SDF_VEC_OP_SPIN, "VEC_SPIN", 0, "Spin", "Spin position around axis"},
+    {SHD_SDF_VEC_OP_EXTRUDE,
+     "VEC_EXTRUDE",
+     0,
+     "Extrude",
+     "Extrude position, does not preserve internal SDF"},
+    {SHD_SDF_VEC_OP_TWIST, "VEC_TWIST", 0, "Twist", "Twist around XY"},
+    {SHD_SDF_VEC_OP_SWIRL, "VEC_SWIRL", 0, "Swirl", "Swirl around XY"},
+    {SHD_SDF_VEC_OP_PINCH_INFLATE,
+     "VEC_PINCH_INFLATE",
+     0,
+     "Pinch Inflate",
+     "Pinch inflate around XYZ"},
+    {SHD_SDF_VEC_OP_RADIAL_SHEAR,
+     "VEC_RADIAL_SHEAR",
+     0,
+     "Radial Shear",
+     "Radially shear around XY"},
+    {SHD_SDF_VEC_OP_BEND, "VEC_BEND", 0, "Bend", "Bend position"},
+
+    {0, "", 0, N_("UV Ops"), ""},
+    {SHD_SDF_VEC_OP_ROTATE_UV,
+     "UV_ROTATE",
+     0,
+     "UV Rotate",
+     "Rotate UV around center point [.5,.5]"},
+    {SHD_SDF_VEC_OP_SCALE_UV, "UV_SCALE", 0, "UV Scale", "Scale UV from center point [.5,.5]"},
+    {SHD_SDF_VEC_OP_GRID, "UV_GRID", 0, "UV Grid", "UV grid"},
+    {SHD_SDF_VEC_OP_RND_UV,
+     "UV_RAND_ROTATE",
+     0,
+     "UV Random Rotate",
+     "Rotate UV coordinates by 90 degrees in grid"},
+    {SHD_SDF_VEC_OP_RND_UV_FLIP,
+     "UV_RAND_FLIP",
+     0,
+     "UV Random Flip",
+     "Flip and rotate UV coordinates"},
+    {SHD_SDF_VEC_OP_TILESET, "TILESET", 0, "UV Tileset", "Map UV grid to subset of a single UV"},
+
+    {0, "", 0, N_("Conversion"), ""},
+    {SHD_SDF_VEC_OP_MAP_11, "MAP_11", 0, "Map -1-1", "Map UV range [0,1] to [-1,1]"},
+    {SHD_SDF_VEC_OP_MAP_05, "MAP_05", 0, "Map -0.5-0.5", "Map UV range [0,1] to [-0.5,0.5]"},
+    {SHD_SDF_VEC_OP_MAP_UV, "MAP_UV", 0, "Map 0-1", "Map [-1,1] to UV range [0,1]"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+
 }  // namespace blender
 
 #ifdef RNA_RUNTIME
@@ -416,7 +633,484 @@ const EnumPropertyItem prop_shader_output_target_items[] = {
 #  include "NOD_shader.h"
 #  include "NOD_texture.h"
 
+#  include "BLI_map.hh"
+#  include "BLI_vector.hh"
+#  include "BKE_image.hh"
+#  include "BKE_image_gpu.hh"
+#  include "DNA_text_types.h"
+#  include "ED_view3d_offscreen.hh"
+#  include "IMB_imbuf.hh"
+#  include "IMB_imbuf_types.hh"
+#  include "../../nodes/shader/include/NOD_filter_graph.hh"
+#  include "../../nodes/shader/include/NOD_sh_script_expression.hh"
+#  include "../../nodes/shader/include/NOD_sh_zones.hh"
+
 namespace blender {
+
+using nodes::EeveeFilterGraphMaterialItemsAccessor;
+using nodes::FilterGraphSocketItemsAccessorBase;
+using nodes::ShaderFilterGraphInputItemsAccessor;
+using nodes::ShaderFilterOutputItemsAccessor;
+
+/* --- NPR Port additions (Sec 1b Runtime) --- */
+static void rna_NodeFilterMask_mode_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node->custom1 = value;
+
+  if (value == SHD_FILTER_MASK_OBJECT_LIST) {
+    if (node->id != nullptr) {
+      id_us_min(node->id);
+    }
+    node->id = nullptr;
+  }
+  else if (value == SHD_FILTER_MASK_SINGLE_OBJECT) {
+    if (node->id != nullptr && GS(node->id->name) != ID_OB) {
+      id_us_min(node->id);
+      node->id = nullptr;
+    }
+  }
+  else if (value == SHD_FILTER_MASK_COLLECTION) {
+    if (node->id != nullptr && GS(node->id->name) != ID_GR) {
+      id_us_min(node->id);
+      node->id = nullptr;
+    }
+  }
+}
+
+static PointerRNA rna_NodeFilterMask_object_get(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->id != nullptr && GS(node->id->name) == ID_OB) {
+    return RNA_id_pointer_create(node->id);
+  }
+  return {};
+}
+
+static void rna_NodeFilterMask_object_set(PointerRNA *ptr, PointerRNA value, ReportList * /*reports*/)
+{
+  bNode *node = ptr->data_as<bNode>();
+  ID *id = static_cast<ID *>(value.data);
+  ID *new_id = (id != nullptr && GS(id->name) == ID_OB &&
+                OB_TYPE_IS_GEOMETRY(reinterpret_cast<Object *>(id)->type)) ?
+                   id :
+                   nullptr;
+  if (node->id != nullptr) {
+    id_us_min(node->id);
+    node->id = nullptr;
+  }
+  if (new_id != nullptr) {
+    id_us_plus(new_id);
+    node->id = new_id;
+  }
+}
+
+static PointerRNA rna_NodeFilterMask_collection_get(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->id != nullptr && GS(node->id->name) == ID_GR) {
+    return RNA_id_pointer_create(node->id);
+  }
+  return {};
+}
+
+static void rna_NodeFilterMask_collection_set(PointerRNA *ptr,
+                                              PointerRNA value,
+                                              ReportList * /*reports*/)
+{
+  bNode *node = ptr->data_as<bNode>();
+  ID *id = static_cast<ID *>(value.data);
+  ID *new_id = (id != nullptr && GS(id->name) == ID_GR) ? id : nullptr;
+  if (node->id != nullptr) {
+    id_us_min(node->id);
+    node->id = nullptr;
+  }
+  if (new_id != nullptr) {
+    id_us_plus(new_id);
+    node->id = new_id;
+  }
+}
+
+static bool rna_NodePlanarProbe_object_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  const Object *object = static_cast<const Object *>(value.data);
+  return object && object->type == OB_LIGHTPROBE && object->data &&
+         id_cast<const LightProbe *>(object->data)->type == LIGHTPROBE_TYPE_PLANE;
+}
+
+static bool rna_NodeFilterMask_renderable_object_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  Object *object = static_cast<Object *>(value.data);
+  return object != nullptr && OB_TYPE_IS_GEOMETRY(object->type);
+}
+
+static PointerRNA rna_NodeFilterMaskItem_object_get(PointerRNA *ptr)
+{
+  NodeFilterMaskItem *item = static_cast<NodeFilterMaskItem *>(ptr->data);
+  return (item->object != nullptr) ? RNA_id_pointer_create(&item->object->id) : PointerRNA{};
+}
+
+static void rna_NodeFilterMaskItem_object_set(PointerRNA *ptr,
+                                              PointerRNA value,
+                                              ReportList * /*reports*/)
+{
+  NodeFilterMaskItem *item = static_cast<NodeFilterMaskItem *>(ptr->data);
+  Object *object = static_cast<Object *>(value.data);
+  Object *new_object = (object != nullptr && OB_TYPE_IS_GEOMETRY(object->type)) ? object : nullptr;
+  id_us_min(reinterpret_cast<ID *>(item->object));
+  item->object = new_object;
+  id_us_plus(reinterpret_cast<ID *>(item->object));
+}
+
+static void rna_NodeFilterMaskItem_name_get(PointerRNA *ptr, char *value)
+{
+  NodeFilterMaskItem *item = static_cast<NodeFilterMaskItem *>(ptr->data);
+  const char *name = (item->object != nullptr) ? item->object->id.name + 2 : "<None>";
+  strcpy(value, name);
+}
+
+static int rna_NodeFilterMaskItem_name_length(PointerRNA *ptr)
+{
+  NodeFilterMaskItem *item = static_cast<NodeFilterMaskItem *>(ptr->data);
+  const char *name = (item->object != nullptr) ? item->object->id.name + 2 : "<None>";
+  return int(strlen(name));
+}
+
+static void rna_NodeFilterMaskItem_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeFilterMaskItem &item = *static_cast<NodeFilterMaskItem *>(ptr->data);
+
+  bNode *owner_node = nullptr;
+  for (bNode *node : ntree.all_nodes()) {
+    if (node->type_legacy != SH_NODE_FILTER_OBJECT_MASK || node->storage == nullptr) {
+      continue;
+    }
+    NodeFilterMask *storage = static_cast<NodeFilterMask *>(node->storage);
+    if (&item >= storage->items && &item < (storage->items + storage->items_num)) {
+      owner_node = node;
+      break;
+    }
+  }
+
+  if (owner_node == nullptr) {
+    return;
+  }
+
+  BKE_ntree_update_tag_node_property(&ntree, owner_node);
+  BKE_main_ensure_invariants(*bmain, ntree.id);
+  DEG_relations_tag_update(bmain);
+}
+
+static bool rna_EeveeFilterGraphNode_material_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  Material *material = static_cast<Material *>(value.data);
+  return material == nullptr || material->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
+}
+
+static void rna_EeveeFilterGraphNode_material_update(Main *bmain,
+                                                     Scene * /*scene*/,
+                                                     PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode &node = *ptr->data_as<bNode>();
+  nodes::filter_graph_filter_pass_material_changed(*bmain, ntree, node);
+  /* A new filter material may introduce image animation and other ID dependencies. */
+  DEG_relations_tag_update(bmain);
+}
+
+static const EnumPropertyItem *rna_EeveeFilterGraphNode_resolution_input_items(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
+{
+  const bNode &node = *ptr->data_as<bNode>();
+  const auto *storage = static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+  EnumPropertyItem *items = nullptr;
+  int count = 0;
+  if (storage && storage->items_num > 0) {
+    for (int i = 0; i < storage->items_num; i++) {
+      const auto &input = storage->items[i];
+      const std::string identifier = "Image_" + std::to_string(input.identifier);
+      const bNodeSocket *socket = bke::node_find_socket(
+          const_cast<bNode &>(node), SOCK_IN, UString(identifier));
+      if (socket == nullptr) {
+        continue;
+      }
+      EnumPropertyItem item = {
+          input.identifier, socket->identifier, 0, input.name, "Use this input's dimensions"};
+      RNA_enum_item_add(&items, &count, &item);
+    }
+  }
+  if (count == 0) {
+    const EnumPropertyItem item = {
+        0, "NONE", 0, "No Input (Stage Size)", "Use stage dimensions until an input is available"};
+    RNA_enum_item_add(&items, &count, &item);
+  }
+  RNA_enum_item_end(&items, &count);
+  *r_free = true;
+  return items;
+}
+
+static int rna_EeveeFilterGraphNode_execution_resolution_get(PointerRNA *ptr)
+{
+  bNode &node = *ptr->data_as<bNode>();
+  const NodeEeveeFilterGraphFilterMaterial *storage =
+      static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+  const float scale = storage ? storage->resolution_scale : 1.0f;
+  const float presets[] = {1.0f, 0.5f, 0.25f, 0.125f, 0.0625f};
+  for (int i = 0; i < 5; i++) {
+    if (scale == presets[i]) {
+      return i;
+    }
+  }
+  return 5;
+}
+
+static void rna_EeveeFilterGraphNode_execution_resolution_set(PointerRNA *ptr, int value)
+{
+  bNode &node = *ptr->data_as<bNode>();
+  NodeEeveeFilterGraphFilterMaterial *storage =
+      static_cast<NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+  if (storage == nullptr) {
+    return;
+  }
+  switch (value) {
+    case 5:
+      return;
+    case 4:
+      storage->resolution_scale = 1.0f / 16.0f;
+      break;
+    case 3:
+      storage->resolution_scale = 1.0f / 8.0f;
+      break;
+    case 2:
+      storage->resolution_scale = 1.0f / 4.0f;
+      break;
+    case 1:
+      storage->resolution_scale = 1.0f / 2.0f;
+      break;
+    default:
+      storage->resolution_scale = 1.0f;
+      break;
+  }
+}
+
+static void rna_EeveeFilterGraphNode_execution_resolution_update(Main *bmain,
+                                                                 Scene * /*scene*/,
+                                                                 PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  nodes::filter_graph_tag_tree_changed(*bmain, ntree);
+}
+
+static void rna_EeveeFilterGraphStageOutput_execution_stage_set(PointerRNA *ptr, int value)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode &node = *ptr->data_as<bNode>();
+  node.custom1 = value;
+  nodes::filter_graph_stage_output_activate(ntree, node);
+  BKE_ntree_update_tag_active_output_changed(&ntree);
+}
+
+static void rna_EeveeFilterGraphStageOutput_is_active_output_set(PointerRNA *ptr, bool value)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode &node = *ptr->data_as<bNode>();
+  if (value) {
+    nodes::filter_graph_stage_output_activate(ntree, node);
+  }
+  else {
+    node.flag &= ~NODE_DO_OUTPUT;
+  }
+  BKE_ntree_update_tag_active_output_changed(&ntree);
+}
+
+static bool rna_NPRLineOutput_is_active_output_get(PointerRNA *ptr)
+{
+  return (ptr->data_as<bNode>()->flag & NODE_DO_OUTPUT) != 0;
+}
+
+static int rna_NPRLineTree_preview_solo_node_get(PointerRNA *ptr)
+{
+  return nodes::npr_line_solo_node(*ptr->data_as<bNodeTree>());
+}
+
+static int rna_NPRLineNode_identifier_get(PointerRNA *ptr)
+{
+  return ptr->data_as<bNode>()->identifier;
+}
+
+static int rna_NPRLineBrush_stroke_mode_get(PointerRNA *ptr)
+{
+  return (static_cast<const NodeNPRLine *>(ptr->data_as<bNode>()->storage)->curve_flags >> 3) & 3;
+}
+
+static void rna_NPRLineBrush_stroke_mode_set(PointerRNA *ptr, int value)
+{
+  auto &data = *static_cast<NodeNPRLine *>(ptr->data_as<bNode>()->storage);
+  data.curve_flags = (data.curve_flags & ~(3 << 3)) | (value << 3);
+}
+
+static int rna_NPRLineBrush_wave_units_get(PointerRNA *ptr)
+{
+  return (static_cast<const NodeNPRLine *>(ptr->data_as<bNode>()->storage)->curve_flags >> 6) & 1;
+}
+
+static void rna_NPRLineBrush_wave_units_set(PointerRNA *ptr, int value)
+{
+  auto &data = *static_cast<NodeNPRLine *>(ptr->data_as<bNode>()->storage);
+  data.curve_flags = (data.curve_flags & ~(1 << 6)) | ((value & 1) << 6);
+}
+
+static bool rna_NPRLineTree_timing_get(PointerRNA *ptr)
+{
+  return nodes::npr_line_timing_enabled(*ptr->data_as<bNodeTree>());
+}
+
+static void rna_NPRLineTree_timing_set(PointerRNA *ptr, bool value)
+{
+  nodes::npr_line_set_timing_enabled(*G_MAIN, *ptr->data_as<bNodeTree>(), value);
+}
+
+static thread_local std::string npr_line_timing_snapshot;
+
+static int rna_NPRLineTree_timing_info_length(PointerRNA *ptr)
+{
+  npr_line_timing_snapshot = nodes::npr_line_timing(*ptr->data_as<bNodeTree>());
+  return int(npr_line_timing_snapshot.size());
+}
+
+static void rna_NPRLineTree_timing_info_get(PointerRNA * /*ptr*/, char *value)
+{
+  /* Keep the same snapshot used to size the RNA buffer while a render thread publishes. */
+  memcpy(value, npr_line_timing_snapshot.c_str(), npr_line_timing_snapshot.size() + 1);
+}
+
+static void rna_NPRLineTree_preview_solo_node_set(PointerRNA *ptr, int value)
+{
+  bNodeTree &tree = *ptr->data_as<bNodeTree>();
+  if (value) {
+    bool valid = false;
+    for (const bNode &node : tree.nodes) {
+      valid |= node.identifier == value &&
+               ELEM(node.type_legacy, NPR_LINE_NODE_SETTINGS, NPR_LINE_NODE_COMBINE);
+    }
+    if (!valid) {
+      return;
+    }
+  }
+  nodes::npr_line_set_solo_node(*G_MAIN, tree, value);
+}
+
+static void rna_NPRLineOutput_is_active_output_set(PointerRNA *ptr, bool value)
+{
+  bNodeTree &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode &node = *ptr->data_as<bNode>();
+  if (value) {
+    for (bNode &other : tree.nodes) {
+      if (other.type_legacy == NPR_LINE_NODE_OUTPUT) {
+        other.flag &= ~NODE_DO_OUTPUT;
+      }
+    }
+    node.flag |= NODE_DO_OUTPUT;
+  }
+  else {
+    node.flag &= ~NODE_DO_OUTPUT;
+  }
+  BKE_ntree_update_tag_active_output_changed(&tree);
+}
+
+static void rna_EeveeFilterGraphStageOutput_update(Main *bmain,
+                                                   Scene * /*scene*/,
+                                                   PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  nodes::filter_graph_tag_tree_changed(*bmain, ntree);
+}
+
+static bNode *rna_EeveeFilterGraphSocketItem_find_node(bNodeTree &ntree,
+                                                       NodeEeveeFilterGraphSocketItem &item)
+{
+  for (bNode *node : ntree.all_nodes()) {
+    if (node->storage == nullptr) {
+      continue;
+    }
+    if (node->type_legacy == SH_NODE_FILTER_GRAPH_INPUT) {
+      NodeShaderFilterGraphInput *storage = static_cast<NodeShaderFilterGraphInput *>(
+          node->storage);
+      if (&item >= storage->items && &item < storage->items + storage->items_num) {
+        return node;
+      }
+    }
+    if (node->type_legacy == SH_NODE_OUTPUT_FILTER) {
+      NodeShaderFilterOutput *storage = static_cast<NodeShaderFilterOutput *>(node->storage);
+      if (&item >= storage->items && &item < storage->items + storage->items_num) {
+        return node;
+      }
+    }
+    if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
+      NodeEeveeFilterGraphFilterMaterial *storage =
+          static_cast<NodeEeveeFilterGraphFilterMaterial *>(node->storage);
+      if (&item >= storage->items && &item < storage->items + storage->items_num) {
+        return node;
+      }
+    }
+  }
+  return nullptr;
+}
+
+static void rna_EeveeFilterGraphSocketItem_name_set(PointerRNA *ptr, const char *value)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeEeveeFilterGraphSocketItem &item =
+      *static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data);
+  bNode *node = rna_EeveeFilterGraphSocketItem_find_node(ntree, item);
+  BLI_assert(node != nullptr);
+  if (node == nullptr) {
+    return;
+  }
+  if (node->type_legacy == SH_NODE_FILTER_GRAPH_INPUT) {
+    nodes::socket_items::set_item_name_and_make_unique<nodes::ShaderFilterGraphInputItemsAccessor>(
+        *node, item, value);
+  }
+  else if (node->type_legacy == SH_NODE_OUTPUT_FILTER) {
+    nodes::socket_items::set_item_name_and_make_unique<nodes::ShaderFilterOutputItemsAccessor>(
+        *node, item, value);
+  }
+  else {
+    nodes::socket_items::set_item_name_and_make_unique<nodes::EeveeFilterGraphMaterialItemsAccessor>(
+        *node, item, value);
+  }
+}
+
+static void rna_EeveeFilterGraphSocketItem_update(Main *bmain,
+                                                  Scene * /*scene*/,
+                                                  PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeEeveeFilterGraphSocketItem &item =
+      *static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data);
+  bNode *node = rna_EeveeFilterGraphSocketItem_find_node(ntree, item);
+  if (node == nullptr) {
+    return;
+  }
+  if (node->type_legacy == SH_NODE_FILTER_GRAPH_INPUT) {
+    nodes::filter_graph_pass_input_interface_changed(*bmain, ntree, *node);
+  }
+  else if (node->type_legacy == SH_NODE_OUTPUT_FILTER) {
+    nodes::filter_graph_filter_output_interface_changed(*bmain, ntree, *node);
+  }
+  else if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
+    nodes::filter_graph_filter_pass_interface_changed(*bmain, ntree, *node);
+  }
+  else {
+    BKE_ntree_update_tag_node_property(&ntree, node);
+    BKE_main_ensure_invariants(*bmain, ntree.id);
+  }
+}
+
+using nodes::ShForeachLightItemsAccessor;
+using nodes::ShScriptExpressionVariablesAccessor;
+
 
 using nodes::ClosureInputItemsAccessor;
 using nodes::ClosureOutputItemsAccessor;
@@ -909,6 +1603,17 @@ static void rna_NodeTree_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
 
+  if (ntree->type == NTREE_SHADER) {
+    for (bNode *node = static_cast<bNode *>(ntree->nodes.first()); node != nullptr;
+         node = node->next)
+    {
+      if (node->type_legacy == SH_NODE_OUTPUT_FILTER && (node->flag & NODE_DO_OUTPUT)) {
+        nodes::filter_graph_filter_output_interface_changed(*bmain, *ntree, *node);
+        break;
+      }
+    }
+  }
+
   WM_main_add_notifier(NC_NODE | NA_EDITED, &ntree->id);
   WM_main_add_notifier(NC_SCENE | ND_NODES, &ntree->id);
 
@@ -974,6 +1679,17 @@ static const EnumPropertyItem *rna_NodeTree_color_tag_itemf(bContext * /*C*/,
   return items;
 }
 
+static void rna_NodeTree_tag_changed(Main &bmain, bNodeTree &ntree)
+{
+  if (ntree.type == NTREE_EEVEE_FILTER_GRAPH) {
+    nodes::filter_graph_tag_tree_changed(bmain, ntree);
+    return;
+  }
+
+  BKE_main_ensure_invariants(bmain, ntree.id);
+  WM_main_add_notifier(NC_NODE | NA_EDITED, &ntree);
+}
+
 static bNode *rna_NodeTree_node_new(bNodeTree *ntree,
                                     bContext *C,
                                     ReportList *reports,
@@ -1024,8 +1740,7 @@ static bNode *rna_NodeTree_node_new(bNodeTree *ntree,
   }
 
   Main *bmain = CTX_data_main(C);
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 
   return node;
 }
@@ -1050,8 +1765,7 @@ static void rna_NodeTree_node_remove(bNodeTree *ntree,
 
   node_ptr->invalidate();
 
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 }
 
 static void rna_NodeTree_node_clear(bNodeTree *ntree, Main *bmain, ReportList *reports)
@@ -1070,8 +1784,7 @@ static void rna_NodeTree_node_clear(bNodeTree *ntree, Main *bmain, ReportList *r
     node = next_node;
   }
 
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 }
 
 static PointerRNA rna_NodeTree_active_node_get(PointerRNA *ptr)
@@ -1092,7 +1805,15 @@ static void rna_NodeTree_active_node_set(PointerRNA *ptr,
     bke::node_set_active(*ntree, *node);
 
     /* Handle NODE_DO_OUTPUT as well. */
-    if (node->typeinfo->nclass == NODE_CLASS_OUTPUT && node->type_legacy != CMP_NODE_OUTPUT_FILE) {
+    if (ntree->type == NTREE_EEVEE_FILTER_GRAPH &&
+        node->type_legacy == EEVEE_FILTER_GRAPH_NODE_STAGE_OUTPUT)
+    {
+      nodes::filter_graph_stage_output_activate(*ntree, *node);
+      BKE_ntree_update_tag_active_output_changed(ntree);
+    }
+    else if (node->typeinfo->nclass == NODE_CLASS_OUTPUT &&
+             node->type_legacy != CMP_NODE_OUTPUT_FILE)
+    {
       /* If this node becomes the active output, the others of the same type can't be the active
        * output anymore. */
       for (bNode *other_node : ntree->all_nodes()) {
@@ -1103,6 +1824,9 @@ static void rna_NodeTree_active_node_set(PointerRNA *ptr,
       node->flag |= NODE_DO_OUTPUT;
       bke::node_tree_set_output(*ntree);
       BKE_ntree_update_tag_active_output_changed(ntree);
+      if (node->type_legacy == SH_NODE_OUTPUT_FILTER && G_MAIN != nullptr) {
+        nodes::filter_graph_filter_output_interface_changed(*G_MAIN, *ntree, *node);
+      }
     }
   }
   else {
@@ -1220,8 +1944,7 @@ static bNodeLink *rna_NodeTree_link_new(bNodeTree *ntree,
   fromsock->flag &= ~SOCK_HIDDEN;
   tosock->flag &= ~SOCK_HIDDEN;
 
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 
   return &ret;
 }
@@ -1245,8 +1968,7 @@ static void rna_NodeTree_link_remove(bNodeTree *ntree,
   bke::node_remove_link(ntree, *link);
   link_ptr->invalidate();
 
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 }
 
 static void rna_NodeTree_link_clear(bNodeTree *ntree, Main *bmain, ReportList *reports)
@@ -1438,8 +2160,7 @@ static void rna_NodeLink_swap_multi_input_sort_id(
 
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(id);
   BKE_ntree_update_tag_link_changed(ntree);
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 }
 
 /* ******** Node ******** */
@@ -2355,6 +3076,9 @@ void rna_Node_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
   bNode *node = ptr->data_as<bNode>();
+  if (node->type_legacy == SH_NODE_OUTPUT_FILTER) {
+    nodes::filter_graph_filter_output_interface_changed(*bmain, *ntree, *node);
+  }
   BKE_ntree_update_tag_node_property(ntree, node);
   BKE_main_ensure_invariants(*bmain, ntree->id);
 }
@@ -2536,8 +3260,7 @@ static void rna_Node_inputs_clear(ID *id, bNode *node, Main *bmain, ReportList *
     bke::node_remove_socket(*ntree, *node, *sock);
   }
 
-  BKE_main_ensure_invariants(*bmain, ntree->id);
-  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  rna_NodeTree_tag_changed(*bmain, *ntree);
 }
 
 static void rna_Node_outputs_clear(ID *id, bNode *node, Main *bmain, ReportList *reports)
@@ -3092,6 +3815,1282 @@ static const EnumPropertyItem *rna_NodeImplicitConversion_data_type_itemf(bConte
       });
 }
 
+
+/* --- NPR Port additions (Sec 2 Runtime) --- */
+static void rna_NPRLineTree_preview_pixels(bNodeTree *tree,
+                                          Main *bmain,
+                                          ReportList *reports,
+                                          Scene *scene,
+                                          int width,
+                                          int height,
+                                          float **r_pixels,
+                                          int *r_pixels_len)
+{
+  *r_pixels = nullptr;
+  *r_pixels_len = 0;
+  if (scene->eevee.geometry_line_tree != tree || !scene->camera ||
+      ED_view3d_draw_offscreen_check_nested()) {
+    BKE_report(reports, RPT_ERROR, "Brush preview requires its own scene, camera and non-drawing context");
+    return;
+  }
+  ViewLayer *view_layer = scene->view_layers.first();
+  Depsgraph *depsgraph = BKE_scene_ensure_depsgraph(bmain, scene, view_layer);
+  BKE_scene_graph_update_tagged(depsgraph, bmain);
+  char error[256] = {};
+  /* Reuse the viewport evaluator and its temporary draw target. No Render Result,
+   * screen changes, render operator or intermediate image file is involved. */
+  ImBuf *buffer = ED_view3d_draw_offscreen_imbuf_simple(depsgraph,
+                                                       scene,
+                                                       nullptr,
+                                                       OB_RENDER,
+                                                       scene->camera,
+                                                       width,
+                                                       height,
+                                                       ImBufFlags::FloatData,
+                                                       V3D_OFSDRAW_NONE,
+                                                       R_ALPHAPREMUL,
+                                                       "",
+                                                       nullptr,
+                                                       nullptr,
+                                                       error);
+  if (!buffer) {
+    BKE_report(reports, RPT_ERROR, error[0] ? error : "Brush preview could not draw the local stroke");
+    return;
+  }
+  *r_pixels_len = width * height * 4;
+  *r_pixels = MEM_new_array_uninitialized<float>(size_t(*r_pixels_len), __func__);
+  std::memcpy(*r_pixels, buffer->float_data(), size_t(*r_pixels_len) * sizeof(float));
+  IMB_freeImBuf(buffer);
+}
+
+static RawMap<NodeShaderGLSLDefineValue *, RawVector<bke::GLSLIntChoiceItem>>
+    &rna_ShaderNodeGLSLDefineValue_choice_items()
+{
+  static RawMap<NodeShaderGLSLDefineValue *, RawVector<bke::GLSLIntChoiceItem>>
+      items_by_define_value;
+  return items_by_define_value;
+}
+
+static std::string rna_glsl_int_choice_identifier(const int value)
+{
+  std::string value_text = std::to_string(value);
+  if (!value_text.empty() && value_text[0] == '-') {
+    value_text.replace(0, 1, "NEG_");
+  }
+  return "VALUE_" + value_text;
+}
+
+static bool rna_glsl_int_choice_items_equal(const RawVector<bke::GLSLIntChoiceItem> &items,
+                                            const int *values,
+                                            const char *const *labels,
+                                            const int choices_num)
+{
+  if (items.size() != choices_num) {
+    return false;
+  }
+  for (const int i : IndexRange(choices_num)) {
+    if (items[i].value != values[i]) {
+      return false;
+    }
+    if (items[i].label != StringRefNull(labels[i] != nullptr ? labels[i] : "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RNA_shader_node_glsl_define_value_choices_register(NodeShaderGLSLDefineValue *define_value,
+                                                        const int *values,
+                                                        const char *const *labels,
+                                                        const int choices_num)
+{
+  if (define_value == nullptr || values == nullptr || labels == nullptr || choices_num <= 0) {
+    if (define_value != nullptr) {
+      rna_ShaderNodeGLSLDefineValue_choice_items().remove(define_value);
+    }
+    return;
+  }
+
+  RawVector<bke::GLSLIntChoiceItem> *existing_items =
+      rna_ShaderNodeGLSLDefineValue_choice_items().lookup_ptr(define_value);
+  if (existing_items != nullptr &&
+      rna_glsl_int_choice_items_equal(*existing_items, values, labels, choices_num))
+  {
+    return;
+  }
+
+  RawVector<bke::GLSLIntChoiceItem> items;
+  items.reserve(choices_num);
+  for (const int i : IndexRange(choices_num)) {
+    bke::GLSLIntChoiceItem item;
+    item.value = values[i];
+    item.label = labels[i] != nullptr ? labels[i] : "";
+    item.identifier = rna_glsl_int_choice_identifier(item.value);
+    items.append(std::move(item));
+  }
+  rna_ShaderNodeGLSLDefineValue_choice_items().add_overwrite(define_value, std::move(items));
+}
+
+void RNA_shader_node_glsl_define_value_choices_unregister(NodeShaderGLSLDefineValue *define_values,
+                                                          const int define_values_num)
+{
+  if (define_values == nullptr || define_values_num <= 0) {
+    return;
+  }
+  for (const int i : IndexRange(define_values_num)) {
+    rna_ShaderNodeGLSLDefineValue_choice_items().remove(&define_values[i]);
+  }
+}
+
+void rna_Node_socket_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr);
+
+static void rna_ShaderNodePortalIn_paired_name_set(PointerRNA *ptr, const char *name)
+{
+  auto &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  auto &node = *ptr->data_as<bNode>();
+  bke::node_tree_runtime::rename_shader_portal_input(tree, node, name);
+}
+
+static void rna_ShaderNodePortalIn_portal_color_get(PointerRNA *ptr, float *color)
+{
+  const auto &tree = *reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+  const auto &node = *ptr->data_as<bNode>();
+  const float3 value = bke::node_tree_runtime::shader_portal_color(tree, node);
+  copy_v3_v3(color, value);
+}
+
+static void rna_ShaderNodePortalIn_portal_color_set(PointerRNA *ptr, const float *color)
+{
+  auto &node = *ptr->data_as<bNode>();
+  copy_v3_v3(node.color, color);
+  node.flag |= NODE_CUSTOM_COLOR;
+}
+
+void register_node_type_geo_custom_group(bke::bNodeType *ntype);
+
+static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngroup)
+{
+  if (ngroup == nullptr) {
+    return false;
+  }
+
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  if (ngroup->type != ntree->type) {
+    return false;
+  }
+
+  const char *disabled_hint = nullptr;
+  if (!bke::node_group_poll(ntree, ngroup, &disabled_hint)) {
+    return false;
+  }
+
+  ngroup->ensure_topology_cache();
+  return !ngroup->nodes_by_type("ShaderNodeNPR_Output"_ustr).is_empty();
+}
+
+void rna_ShaderNodeOutput_nprtree_set(PointerRNA *ptr,
+                                             const PointerRNA value,
+                                             ReportList * /*reports*/)
+{
+  bNode *node = ptr->data_as<bNode>();
+  bNodeTree *ngroup = static_cast<bNodeTree *>(value.data);
+
+  if (ngroup == nullptr) {
+    if (node->id) {
+      id_us_min(node->id);
+    }
+    node->id = nullptr;
+    return;
+  }
+
+  if (!rna_ShaderNodeOutput_nprtree_valid(ptr, ngroup)) {
+    return;
+  }
+
+  if (node->id) {
+    id_us_min(node->id);
+  }
+  id_us_plus(&ngroup->id);
+  node->id = &ngroup->id;
+}
+
+bool rna_ShaderNodeOutput_nprtree_poll(PointerRNA *ptr, const PointerRNA value)
+{
+  return rna_ShaderNodeOutput_nprtree_valid(ptr, static_cast<bNodeTree *>(value.data));
+}
+
+static NodeShaderImageToClosure *rna_ShaderNodeImageToClosure_storage(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  return static_cast<NodeShaderImageToClosure *>(node->storage);
+}
+
+static NodeShaderImageToClosure *rna_ShaderNodeImageToClosure_storage_ensure(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->storage == nullptr) {
+    NodeShaderImageToClosure *storage = MEM_new<NodeShaderImageToClosure>(__func__);
+    storage->interpolation = node->custom1;
+    storage->extension = node->custom2;
+    node->storage = storage;
+  }
+  return static_cast<NodeShaderImageToClosure *>(node->storage);
+}
+
+static int rna_ShaderNodeImageToClosure_texture_type_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->texture_type : IMA_IMAGE_TO_CLOSURE_TEXTURE_2D;
+}
+
+static void rna_ShaderNodeImageToClosure_texture_type_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_type = value;
+}
+
+static int rna_ShaderNodeImageToClosure_size_mode_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->texture_size_mode : IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO;
+}
+
+static void rna_ShaderNodeImageToClosure_size_mode_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_size_mode = value;
+}
+
+static int rna_ShaderNodeImageToClosure_width_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->texture_width : 16;
+}
+
+static void rna_ShaderNodeImageToClosure_width_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_width = max_ii(value, 1);
+}
+
+static int rna_ShaderNodeImageToClosure_height_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->texture_height : 16;
+}
+
+static void rna_ShaderNodeImageToClosure_height_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_height = max_ii(value, 1);
+}
+
+static int rna_ShaderNodeImageToClosure_depth_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->texture_depth : 16;
+}
+
+static void rna_ShaderNodeImageToClosure_depth_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_depth = max_ii(value, 1);
+}
+
+static int rna_ShaderNodeImageToClosure_interpolation_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->interpolation : SHD_INTERP_LINEAR;
+}
+
+static void rna_ShaderNodeImageToClosure_interpolation_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->interpolation = value;
+}
+
+static int rna_ShaderNodeImageToClosure_extension_get(PointerRNA *ptr)
+{
+  const NodeShaderImageToClosure *storage = rna_ShaderNodeImageToClosure_storage(ptr);
+  return storage ? storage->extension : SHD_IMAGE_EXTENSION_REPEAT;
+}
+
+static void rna_ShaderNodeImageToClosure_extension_set(PointerRNA *ptr, int value)
+{
+  rna_ShaderNodeImageToClosure_storage_ensure(ptr)->extension = value;
+}
+
+static Image *rna_ShaderNodeImageToClosure_get_image_id(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<bNode>();
+  return id_cast<Image *>(node->id);
+}
+
+static int rna_ShaderNodeImageToClosure_colorspace_get(PointerRNA *ptr)
+{
+  const Image *image = rna_ShaderNodeImageToClosure_get_image_id(ptr);
+  if (image == nullptr) {
+    return IMB_colormanagement_colorspace_get_named_index(
+        IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_DEFAULT_BYTE));
+  }
+
+  return IMB_colormanagement_colorspace_get_named_index(image->colorspace_settings.name);
+}
+
+static void rna_ShaderNodeImageToClosure_colorspace_set(PointerRNA *ptr, int value)
+{
+  Image *image = rna_ShaderNodeImageToClosure_get_image_id(ptr);
+  const char *name = IMB_colormanagement_colorspace_get_indexed_name(value);
+
+  if (image && name && name[0]) {
+    STRNCPY_UTF8(image->colorspace_settings.name, name);
+  }
+}
+
+static const EnumPropertyItem *rna_ShaderNodeImageToClosure_colorspace_itemf(
+    bContext * /*C*/, PointerRNA * /*ptr*/, PropertyRNA * /*prop*/, bool *r_free)
+{
+  EnumPropertyItem *items = nullptr;
+  int totitem = 0;
+
+  IMB_colormanagement_colorspace_items_add(&items, &totitem);
+  RNA_enum_item_end(&items, &totitem);
+
+  *r_free = true;
+
+  return items;
+}
+
+static void rna_ShaderNodeImageToClosure_colorspace_update(Main *bmain,
+                                                           Scene * /*scene*/,
+                                                           PointerRNA *ptr)
+{
+  Image *image = rna_ShaderNodeImageToClosure_get_image_id(ptr);
+  if (image == nullptr) {
+    return;
+  }
+
+  BKE_image_signal(bmain, image, nullptr, IMA_SIGNAL_COLORMANAGE);
+
+  WM_main_add_notifier(NC_IMAGE | ND_DISPLAY, &image->id);
+  WM_main_add_notifier(NC_IMAGE | NA_EDITED, &image->id);
+}
+
+static void rna_ShaderNodeImageToClosure_settings_update(Main *bmain,
+                                                         Scene * /*scene*/,
+                                                         PointerRNA *ptr)
+{
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = ptr->data_as<bNode>();
+
+  if (Image *image = id_cast<Image *>(node->id)) {
+    BKE_image_free_gpu_3d_lut_textures(image);
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  DEG_relations_tag_update(bmain);
+  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+  WM_main_add_notifier(NC_IMAGE, node->id);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, nullptr);
+}
+
+static const EnumPropertyItem *rna_ShaderNodeRenderTexture_itemf(bContext *C,
+                                                                 PointerRNA * /*ptr*/,
+                                                                 PropertyRNA * /*prop*/,
+                                                                 bool *r_free)
+{
+  static char identifier_storage[4][64];
+
+  EnumPropertyItem *items = nullptr;
+  int totitem = 0;
+  int identifier_index = 0;
+
+  EnumPropertyItem item = {-1, "NONE", 0, "None", "Do not sample a render texture"};
+  RNA_enum_item_add(&items, &totitem, &item);
+
+  Scene *scene = (C != nullptr) ? CTX_data_scene(C) : nullptr;
+  if (scene != nullptr) {
+    for (SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(
+             scene->eevee.render_textures.first_);
+         render_texture != nullptr;
+         render_texture = render_texture->next)
+    {
+      if (identifier_index >= int(ARRAY_SIZE(identifier_storage))) {
+        break;
+      }
+
+      SNPRINTF(identifier_storage[identifier_index],
+               "RENDER_TEXTURE_%d",
+               render_texture->uid);
+      item.value = render_texture->uid;
+      item.identifier = identifier_storage[identifier_index];
+      item.name = render_texture->name;
+      item.description = render_texture->name;
+      RNA_enum_item_add(&items, &totitem, &item);
+      identifier_index++;
+    }
+  }
+
+  RNA_enum_item_end(&items, &totitem);
+  *r_free = true;
+  return items;
+}
+
+static void rna_ShaderNodeScriptExpression_error_get(PointerRNA *ptr, char *value)
+{
+  const std::string error = nodes::script_expression_error_get(*ptr->data_as<bNode>());
+  memcpy(value, error.c_str(), error.size() + 1);
+}
+
+static int rna_ShaderNodeScriptExpression_error_length(PointerRNA *ptr)
+{
+  return int(nodes::script_expression_error_get(*ptr->data_as<bNode>()).size());
+}
+
+static void rna_ShaderNodeGLSLFunction_tag_dirty(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data != nullptr) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  }
+}
+
+static void rna_ShaderNodeGLSLFunction_clear_legacy_edit_state(bNode &node)
+{
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node.storage);
+  if (data == nullptr) {
+    return;
+  }
+  MEM_SAFE_DELETE(data->edit_source);
+  data->flags &= ~SHD_GLSL_FUNCTION_EDIT_FUNCTION;
+  data->edit_function_name[0] = '\0';
+  data->edit_source_session_uid = 0;
+  data->edit_source_hash = 0;
+}
+
+static void rna_ShaderNodeGLSLFunction_script_set(PointerRNA *ptr,
+                                                  PointerRNA value,
+                                                  ReportList * /*reports*/)
+{
+  bNode *node = ptr->data_as<bNode>();
+  ID *new_id = static_cast<ID *>(value.data);
+  if (node->id == new_id) {
+    return;
+  }
+
+  rna_ShaderNodeGLSLFunction_clear_legacy_edit_state(*node);
+  if (node->id != nullptr) {
+    id_us_min(node->id);
+  }
+  node->id = new_id;
+  if (node->id != nullptr) {
+    id_us_plus(node->id);
+  }
+}
+
+static void rna_ShaderNodeGLSLFunction_source_code_get(PointerRNA *ptr, char *value)
+{
+  const bNode *node = ptr->data_as<const bNode>();
+  std::string source;
+  std::string error;
+  if (!node_shader_glsl_function_edit_source_get(*node, source, error)) {
+    value[0] = '\0';
+    return;
+  }
+  memcpy(value, source.c_str(), source.size() + 1);
+}
+
+static int rna_ShaderNodeGLSLFunction_source_code_length(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<const bNode>();
+  std::string source;
+  std::string error;
+  return node_shader_glsl_function_edit_source_get(*node, source, error) ? int(source.size()) : 0;
+}
+
+static void rna_ShaderNodeGLSLFunction_source_code_set(PointerRNA *ptr, const char *value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node_shader_glsl_function_edit_source_set(*node, value);
+}
+
+static void rna_ShaderNodeGLSLFunction_source_code_update(Main *bmain,
+                                                          Scene * /*scene*/,
+                                                          PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node_shader_glsl_function_tag_text_users_dirty(*bmain, *node);
+  WM_main_add_notifier(NC_TEXT | NA_EDITED, node->id);
+  WM_main_add_notifier(NC_NODE | NA_EDITED, nullptr);
+}
+
+static int rna_ShaderNodeGLSLFunction_display_mode_get(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<const bNode>();
+  const NodeShaderGLSLFunction *data = static_cast<const NodeShaderGLSLFunction *>(node->storage);
+  return data != nullptr && (data->flags & SHD_GLSL_FUNCTION_CODE_MODE) != 0 ? 1 : 0;
+}
+
+static void rna_ShaderNodeGLSLFunction_display_mode_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+  if (data == nullptr) {
+    return;
+  }
+  SET_FLAG_FROM_TEST(data->flags, value == 1, SHD_GLSL_FUNCTION_CODE_MODE);
+}
+
+static void rna_ShaderNodeGLSLFunction_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  rna_ShaderNodeGLSLFunction_tag_dirty(ptr);
+  rna_Node_update(bmain, scene, ptr);
+}
+
+static void rna_ShaderNodeGLSLFunction_display_mode_update(Main *bmain,
+                                                           Scene *scene,
+                                                           PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  const NodeShaderGLSLFunction *data = static_cast<const NodeShaderGLSLFunction *>(node->storage);
+  if (data != nullptr && (data->flags & SHD_GLSL_FUNCTION_CODE_MODE) != 0) {
+    bool changed = false;
+    std::string error;
+    node_shader_glsl_function_code_source_ensure(*bmain, *node, changed, error);
+  }
+  rna_ShaderNodeGLSLFunction_update(bmain, scene, ptr);
+}
+
+static void rna_ShaderNodeGLSLFunction_filepath_set(PointerRNA *ptr, const char *value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr) {
+    return;
+  }
+  if (STREQ(data->filepath, value)) {
+    return;
+  }
+
+  rna_ShaderNodeGLSLFunction_clear_legacy_edit_state(*node);
+
+  if (data->packed_source != nullptr) {
+    MEM_delete(data->packed_source);
+    data->packed_source = nullptr;
+  }
+
+  STRNCPY(data->filepath, value);
+  data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+}
+
+static NodeShaderGLSLFunction *rna_ShaderNodeGLSLFunction_ensure_parsed(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr) {
+    return nullptr;
+  }
+  if (node->typeinfo != nullptr && node->typeinfo->updatefunc != nullptr && ntree != nullptr) {
+    node->typeinfo->updatefunc(ntree, node);
+  }
+  return data;
+}
+
+static void rna_ShaderNodeGLSLFunction_define_values_begin(CollectionPropertyIterator *iter,
+                                                           PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr) {
+    rna_iterator_array_begin(iter, ptr, nullptr, sizeof(NodeShaderGLSLDefineValue), 0, false, nullptr);
+    return;
+  }
+  rna_iterator_array_begin(iter,
+                           ptr,
+                           data->define_values,
+                           sizeof(NodeShaderGLSLDefineValue),
+                           data->define_values_num,
+                           false,
+                           nullptr);
+}
+
+static int rna_ShaderNodeGLSLFunction_define_values_length(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->define_values_num : 0;
+}
+
+static bool rna_ShaderNodeGLSLFunction_define_values_lookup_int(PointerRNA *ptr,
+                                                                int index,
+                                                                PointerRNA *r_ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr || index < 0 || index >= data->define_values_num ||
+      data->define_values == nullptr)
+  {
+    return false;
+  }
+  rna_pointer_create_with_ancestors(
+      *ptr, RNA_ShaderNodeGLSLDefineValue, &data->define_values[index], *r_ptr);
+  return true;
+}
+
+static bool rna_ShaderNodeGLSLFunction_define_values_lookup_string(PointerRNA *ptr,
+                                                                   const char *key,
+                                                                   PointerRNA *r_ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr || data->define_values == nullptr) {
+    return false;
+  }
+  for (const int i : IndexRange(data->define_values_num)) {
+    NodeShaderGLSLDefineValue &value = data->define_values[i];
+    if (STREQ(value.name, key)) {
+      rna_pointer_create_with_ancestors(*ptr, RNA_ShaderNodeGLSLDefineValue, &value, *r_ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+static int rna_ShaderNodeGLSLFunction_parse_status_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->parse_status : SHD_GLSL_FUNCTION_PARSE_DIRTY;
+}
+
+static void rna_ShaderNodeGLSLFunction_error_message_get(PointerRNA *ptr, char *value)
+{
+  const std::string error = nodes::shader_glsl_bundle_error_get(*ptr->data_as<bNode>());
+  memcpy(value, error.c_str(), error.size() + 1);
+}
+
+static int rna_ShaderNodeGLSLFunction_error_message_length(PointerRNA *ptr)
+{
+  return int(nodes::shader_glsl_bundle_error_get(*ptr->data_as<bNode>()).size());
+}
+
+static int rna_ShaderNodeGLSLFunction_signature_hash_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->signature_hash : 0;
+}
+
+static void rna_ShaderNodeGLSLFunction_source_mode_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr || data->source_mode == value) {
+    return;
+  }
+
+  rna_ShaderNodeGLSLFunction_clear_legacy_edit_state(*node);
+  data->source_mode = value;
+  data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  data->function_name[0] = '\0';
+  if (data->packed_source != nullptr) {
+    MEM_delete(data->packed_source);
+    data->packed_source = nullptr;
+  }
+
+  if (value == SHD_GLSL_FUNCTION_SOURCE_EXTERNAL) {
+    data->filepath[0] = '\0';
+
+    if (node->id != nullptr) {
+      Text *text = reinterpret_cast<Text *>(node->id);
+      if (text->filepath) {
+        STRNCPY(data->filepath, text->filepath);
+        BLI_path_abs(data->filepath, ID_BLEND_PATH_FROM_GLOBAL(&text->id));
+        BLI_path_rel(data->filepath, ID_BLEND_PATH_FROM_GLOBAL(ptr->owner_id));
+      }
+
+      id_us_min(node->id);
+      node->id = nullptr;
+    }
+  }
+}
+
+static bNode *rna_ShaderNodeGLSLDefineValue_find_node(bNodeTree &ntree,
+                                                      NodeShaderGLSLDefineValue &define_value)
+{
+  for (bNode *node = static_cast<bNode *>(ntree.nodes.first()); node != nullptr; node = node->next) {
+    if (node->type_legacy != SH_NODE_GLSL_FUNCTION || node->storage == nullptr) {
+      continue;
+    }
+    NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+    if (data->define_values == nullptr || data->define_values_num <= 0) {
+      continue;
+    }
+    if (&define_value >= data->define_values &&
+        &define_value < (data->define_values + data->define_values_num))
+    {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeShaderGLSLDefineValue &define_value = *static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  bNode *owner_node = rna_ShaderNodeGLSLDefineValue_find_node(ntree, define_value);
+  if (owner_node == nullptr) {
+    return;
+  }
+
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(owner_node->storage);
+  if (data != nullptr) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  }
+
+  BKE_ntree_update_tag_node_property(&ntree, owner_node);
+  BKE_main_ensure_invariants(*bmain, ntree.id);
+}
+
+static void rna_ShaderNodeGLSLDefineValue_name_get(PointerRNA *ptr, char *value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  strcpy(value, define_value->name);
+}
+
+static int rna_ShaderNodeGLSLDefineValue_name_length(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return int(strlen(define_value->name));
+}
+
+static bool rna_ShaderNodeGLSLDefineValue_bool_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return define_value->value != 0;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_bool_set(PointerRNA *ptr, bool value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  define_value->value = value ? 1 : 0;
+}
+
+static int rna_ShaderNodeGLSLDefineValue_int_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return define_value->value;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_int_set(PointerRNA *ptr, int value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  define_value->value = value;
+}
+
+static const EnumPropertyItem *rna_ShaderNodeGLSLDefineValue_choice_itemf(bContext * /*C*/,
+                                                                          PointerRNA *ptr,
+                                                                          PropertyRNA * /*prop*/,
+                                                                          bool *r_free)
+{
+  if (ptr == nullptr || ptr->data == nullptr) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  const RawVector<bke::GLSLIntChoiceItem> *choices =
+      rna_ShaderNodeGLSLDefineValue_choice_items().lookup_ptr(define_value);
+  if (choices == nullptr || choices->is_empty()) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+
+  EnumPropertyItem tmp = {0};
+  EnumPropertyItem *result = nullptr;
+  int totitem = 0;
+  for (const bke::GLSLIntChoiceItem &choice : *choices) {
+    tmp.value = choice.value;
+    tmp.identifier = choice.identifier.c_str();
+    tmp.icon = ICON_NONE;
+    tmp.name = choice.label.c_str();
+    tmp.description = choice.label.c_str();
+    RNA_enum_item_add(&result, &totitem, &tmp);
+  }
+
+  RNA_enum_item_end(&result, &totitem);
+  *r_free = true;
+  return result;
+}
+
+static int rna_ShaderNodeShaderInfo_lightgroup_id_get(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->storage == nullptr) {
+    return 0;
+  }
+
+  const NodeShaderShaderInfo *data = static_cast<const NodeShaderShaderInfo *>(node->storage);
+  return max_ii(data->lightgroup_id, 0);
+}
+
+static void rna_ShaderNodeShaderInfo_lightgroup_id_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->storage == nullptr) {
+    node->storage = MEM_new<NodeShaderShaderInfo>(__func__);
+  }
+
+  NodeShaderShaderInfo *data = static_cast<NodeShaderShaderInfo *>(node->storage);
+  data->lightgroup_id = max_ii(value, 0);
+}
+
+static constexpr int PRINCIPLED_NPR_MAX_STOPS = 8;
+
+static float principled_npr_default_stop_position(const int index, const int stop_count)
+{
+  return (stop_count <= 1) ? 0.0f : float(index) / float(stop_count - 1);
+}
+
+static bool principled_npr_stop_positions_match_default(const bNode &node, const int stop_count)
+{
+  for (int i = 0; i < PRINCIPLED_NPR_MAX_STOPS; i++) {
+    char position_id[32];
+    SNPRINTF(position_id, "stop_position_%d", i);
+    const bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(position_id));
+    if (socket == nullptr || socket->link != nullptr) {
+      return false;
+    }
+  }
+
+  for (int i = 0; i < stop_count; i++) {
+    char position_id[32];
+    SNPRINTF(position_id, "stop_position_%d", i);
+    const bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(position_id));
+    if (socket == nullptr) {
+      return false;
+    }
+    const float value = socket->default_value_typed<bNodeSocketValueFloat>()->value;
+    if (std::abs(value - principled_npr_default_stop_position(i, stop_count)) > 1e-5f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void principled_npr_update_stop_default_positions(bNode &node, const int new_stop_count)
+{
+  int default_stop_count = 0;
+  for (int candidate = 2; candidate <= PRINCIPLED_NPR_MAX_STOPS; candidate++) {
+    if (principled_npr_stop_positions_match_default(node, candidate)) {
+      default_stop_count = candidate;
+      break;
+    }
+  }
+  if (default_stop_count == 0 || default_stop_count == new_stop_count) {
+    return;
+  }
+
+  for (int i = 0; i < new_stop_count; i++) {
+    char position_id[32];
+    SNPRINTF(position_id, "stop_position_%d", i);
+    if (bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(position_id))) {
+      if (socket->link == nullptr) {
+        socket->default_value_typed<bNodeSocketValueFloat>()->value =
+            principled_npr_default_stop_position(i, new_stop_count);
+      }
+    }
+  }
+}
+
+static void rna_ShaderNodePrincipledNPR_driven_stop_count_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderPrincipledNPR *data = static_cast<NodeShaderPrincipledNPR *>(node->storage);
+  if (data == nullptr) {
+    return;
+  }
+
+  const int old_stop_count = clamp_i(data->driven_stop_count, 2, PRINCIPLED_NPR_MAX_STOPS);
+  const int new_stop_count = clamp_i(value, 2, PRINCIPLED_NPR_MAX_STOPS);
+  if (data->model_version < 2 && old_stop_count != new_stop_count &&
+      data->diffuse_mapping == SHD_PRINCIPLED_NPR_DIFFUSE_DRIVEN_RAMP)
+  {
+    principled_npr_update_stop_default_positions(*node, new_stop_count);
+  }
+  data->driven_stop_count = new_stop_count;
+}
+
+static void rna_ShaderNodePrincipledNPR_diffuse_mapping_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderPrincipledNPR *data = static_cast<NodeShaderPrincipledNPR *>(node->storage);
+  if (data == nullptr) {
+    return;
+  }
+
+  if (data->model_version < 2 && value == SHD_PRINCIPLED_NPR_DIFFUSE_DRIVEN_RAMP) {
+    principled_npr_update_stop_default_positions(
+        *node, clamp_i(data->driven_stop_count, 2, PRINCIPLED_NPR_MAX_STOPS));
+  }
+  data->diffuse_mapping = value;
+}
+
+static int rna_ShaderNodePrincipledNPR_model_version_get(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<bNode>();
+  const auto *data = static_cast<const NodeShaderPrincipledNPR *>(node->storage);
+  return data ? max_ii(data->model_version, 1) : 1;
+}
+
+static const EnumPropertyItem *rna_ShaderNodePrincipledNPR_mapping_stage_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
+{
+  static const EnumPropertyItem items[] = {
+      {SHD_PRINCIPLED_NPR_MAPPING_PER_LIGHT, "PER_LIGHT", 0, "Per Light",
+       "Map each light independently before combining its color"},
+      {SHD_PRINCIPLED_NPR_MAPPING_COMBINED, "COMBINED", 0, "Combined (Legacy)",
+       "Map the energy-weighted average coordinate, then multiply by total light color"},
+      {SHD_PRINCIPLED_NPR_MAPPING_TOTAL_LIGHTING, "TOTAL_LIGHTING", 0, "Total Lighting",
+       "Sum unquantized diffuse lighting before one color map; sum GGX before highlight shaping"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem legacy_items[] = {
+      items[0], items[1], {0, nullptr, 0, nullptr, nullptr}};
+  static const EnumPropertyItem energy_items[] = {
+      items[0],
+      {SHD_PRINCIPLED_NPR_MAPPING_COMBINED, "COMBINED", 0, "Shared Energy",
+       "Use shared available energy to drive each light's bands, then add the mapped colors"},
+      items[2], {0, nullptr, 0, nullptr, nullptr},
+  };
+  *r_free = false;
+  if (ptr->data && rna_ShaderNodePrincipledNPR_model_version_get(ptr) < 2) {
+    return legacy_items;
+  }
+  const auto *data = ptr->data ?
+      static_cast<const NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage) : nullptr;
+  static const EnumPropertyItem unified_items[] = {
+      {SHD_PRINCIPLED_NPR_MAPPING_TOTAL_LIGHTING, "TOTAL_LIGHTING", 0, "Energy Sum",
+       "Sum diffuse light energy before one color mapping; fill lights can expand lit regions"},
+      {SHD_PRINCIPLED_NPR_MAPPING_MAX_LIGHTING, "MAX_LIGHTING", 0, "Maximum Contribution",
+       "Map the strongest diffuse intensity once, with smoothly blended light colors; "
+       "highlights still sum GGX responses"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  if (data && data->energy_response_version >= 2) {
+    return unified_items;
+  }
+  return data && data->energy_response_version >= 1 ? energy_items : items;
+}
+
+static const EnumPropertyItem *rna_ShaderNodePrincipledNPR_shadow_mode_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
+{
+  static const EnumPropertyItem items[] = {
+      {SHD_PRINCIPLED_NPR_SHADOW_ALL, "ALL", 0, "All", "Receive all shadows"},
+      {SHD_PRINCIPLED_NPR_SHADOW_NONE, "NONE", 0, "None", "Ignore all received shadows"},
+      {SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY,
+       "CAST_ONLY",
+       0,
+       "Cast Only",
+       "Receive shadows from other objects"},
+      {SHD_PRINCIPLED_NPR_SHADOW_SELF_ONLY,
+       "SELF_ONLY",
+       0,
+       "Self Only",
+       "Receive only this object's own shadows"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem legacy_items[] = {
+      items[0], items[1], items[2], {0, nullptr, 0, nullptr, nullptr}};
+  *r_free = false;
+  return ptr->data && rna_ShaderNodePrincipledNPR_model_version_get(ptr) < 2 ? legacy_items :
+                                                                               items;
+}
+
+static bool rna_PrincipledNPRRampPoint_skip(CollectionPropertyIterator * /*iter*/, void *data)
+{
+  const auto *point = static_cast<const NodePrincipledNPRRampPoint *>(data);
+  return !point->initialized || !point->enabled;
+}
+
+static void rna_ShaderNodePrincipledNPR_ramp_points_begin(CollectionPropertyIterator *iter,
+                                                          PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<bNode>();
+  auto *data = static_cast<NodeShaderPrincipledNPR *>(node->storage);
+  rna_iterator_array_begin(iter,
+                           ptr,
+                           data ? data->ramp_points : nullptr,
+                           sizeof(NodePrincipledNPRRampPoint),
+                           data ? SHD_PRINCIPLED_NPR_MAX_RAMP_POINTS : 0,
+                           false,
+                           rna_PrincipledNPRRampPoint_skip);
+}
+
+static int rna_ShaderNodePrincipledNPR_ramp_points_length(PointerRNA *ptr)
+{
+  const auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+  return data ? data->ramp_point_count : 0;
+}
+
+static bool rna_ShaderNodePrincipledNPR_ramp_points_lookup_int(PointerRNA *ptr,
+                                                               int index,
+                                                               PointerRNA *r_ptr)
+{
+  auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+  if (data == nullptr || index < 0) {
+    return false;
+  }
+  for (NodePrincipledNPRRampPoint &point : data->ramp_points) {
+    if (point.initialized && point.enabled && index-- == 0) {
+      rna_pointer_create_with_ancestors(
+          *ptr, RNA_ShaderNodePrincipledNPRRampPoint, &point, *r_ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool rna_ShaderNodePrincipledNPR_ramp_points_lookup_string(PointerRNA *ptr,
+                                                                  const char *key,
+                                                                  PointerRNA *r_ptr)
+{
+  auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+  if (data == nullptr) {
+    return false;
+  }
+  for (NodePrincipledNPRRampPoint &point : data->ramp_points) {
+    char name[32];
+    SNPRINTF(name, "%d", point.identifier);
+    /* Suspended points remain addressable by animation paths, unlike deleted points. */
+    if (point.initialized && STREQ(name, key)) {
+      rna_pointer_create_with_ancestors(
+          *ptr, RNA_ShaderNodePrincipledNPRRampPoint, &point, *r_ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void rna_ShaderNodePrincipledNPR_ramp_point_count_set(PointerRNA *ptr, const int value)
+{
+  auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+  if (data && data->model_version >= 2) {
+    nodes::principled_npr::set_point_count(*data, value);
+  }
+}
+
+static int rna_ShaderNodePrincipledNPR_ramp_active_index_get(PointerRNA *ptr)
+{
+  const auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+  int index = 0;
+  if (data) {
+    for (const NodePrincipledNPRRampPoint &point : data->ramp_points) {
+      if (point.initialized && point.enabled) {
+        if (point.identifier == data->active_point_identifier) {
+          return index;
+        }
+        index++;
+      }
+    }
+  }
+  return 0;
+}
+
+static void rna_ShaderNodePrincipledNPR_ramp_active_index_set(PointerRNA *ptr, const int value)
+{
+  PointerRNA point_ptr;
+  if (rna_ShaderNodePrincipledNPR_ramp_points_lookup_int(ptr, value, &point_ptr)) {
+    auto *data = static_cast<NodeShaderPrincipledNPR *>(ptr->data_as<bNode>()->storage);
+    data->active_point_identifier = point_ptr.data_as<NodePrincipledNPRRampPoint>()->identifier;
+  }
+}
+
+static bNode *rna_PrincipledNPRRampPoint_node(const PointerRNA *ptr)
+{
+  if (!ptr->owner_id || GS(ptr->owner_id->name) != ID_NT) {
+    return nullptr;
+  }
+  bNodeTree *tree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  for (bNode &node : tree->nodes) {
+    if (node.type_legacy == SH_NODE_PRINCIPLED_NPR && node.storage) {
+      const auto &data = *static_cast<const NodeShaderPrincipledNPR *>(node.storage);
+      for (const NodePrincipledNPRRampPoint &point : data.ramp_points) {
+        if (&point == ptr->data) {
+          return &node;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+static std::optional<std::string> rna_PrincipledNPRRampPoint_path(const PointerRNA *ptr)
+{
+  if (bNode *node = rna_PrincipledNPRRampPoint_node(ptr)) {
+    const PointerRNA node_ptr = RNA_pointer_create_discrete(ptr->owner_id, RNA_Node, node);
+    return fmt::format("{}.ramp_points[\"{}\"]",
+                       rna_Node_path(&node_ptr).value(),
+                       ptr->data_as<NodePrincipledNPRRampPoint>()->identifier);
+  }
+  return std::nullopt;
+}
+
+static void rna_PrincipledNPRRampPoint_name_get(PointerRNA *ptr, char *value)
+{
+  const std::string name = std::to_string(ptr->data_as<NodePrincipledNPRRampPoint>()->identifier);
+  memcpy(value, name.c_str(), name.size() + 1);
+}
+
+static int rna_PrincipledNPRRampPoint_name_length(PointerRNA *ptr)
+{
+  return std::to_string(ptr->data_as<NodePrincipledNPRRampPoint>()->identifier).size();
+}
+
+static void rna_PrincipledNPRRampPoint_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  if (bNode *node = rna_PrincipledNPRRampPoint_node(ptr)) {
+    PointerRNA node_ptr = RNA_pointer_create_discrete(ptr->owner_id, RNA_Node, node);
+    rna_Node_update(bmain, scene, &node_ptr);
+  }
+}
+
+static void rna_ShaderNodePrincipledNPR_evaluate_ramp(bNode *node,
+                                                      float coordinate,
+                                                      float coordinate_scale,
+                                                      float coordinate_offset,
+                                                      float global_softness,
+                                                      float color[4])
+{
+  const auto *data = static_cast<const NodeShaderPrincipledNPR *>(node->storage);
+  if (data == nullptr || data->model_version < 2) {
+    std::fill_n(color, 4, 0.0f);
+    return;
+  }
+  nodes::principled_npr::evaluate_ramp(
+      *data, coordinate, coordinate_scale, coordinate_offset, global_softness, color);
+}
+
+static NodeShaderParallax *rna_ShaderNodeParallax_storage_ensure(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->storage == nullptr) {
+    node->storage = MEM_new<NodeShaderParallax>(__func__);
+  }
+  return static_cast<NodeShaderParallax *>(node->storage);
+}
+
+static const NodeShaderParallax *rna_ShaderNodeParallax_storage(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<const bNode>();
+  return static_cast<const NodeShaderParallax *>(node->storage);
+}
+
+static void rna_ShaderNodeParallax_uv_map_get(PointerRNA *ptr, char *value)
+{
+  const NodeShaderParallax *data = rna_ShaderNodeParallax_storage(ptr);
+  strcpy(value, data ? data->uv_map : "");
+}
+
+static int rna_ShaderNodeParallax_uv_map_length(PointerRNA *ptr)
+{
+  const NodeShaderParallax *data = rna_ShaderNodeParallax_storage(ptr);
+  return strlen(data ? data->uv_map : "");
+}
+
+static void rna_ShaderNodeParallax_uv_map_set(PointerRNA *ptr, const char *value)
+{
+  NodeShaderParallax *data = rna_ShaderNodeParallax_storage_ensure(ptr);
+  STRNCPY(data->uv_map, value);
+}
+
+static int rna_ShaderNodeParallax_mode_get(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<const bNode>();
+  return node->custom1 & 0xff;
+}
+
+static void rna_ShaderNodeParallax_mode_set(PointerRNA *ptr, int value)
+{
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = ptr->data_as<bNode>();
+  node->custom1 = value;
+  if (ntree != nullptr) {
+    nodes::update_node_declaration_and_sockets(*ntree, *node);
+  }
+}
+
+static bool rna_ShaderNodeParallax_use_shadow_get(PointerRNA *ptr)
+{
+  const NodeShaderParallax *data = rna_ShaderNodeParallax_storage(ptr);
+  return data && data->use_shadow != 0;
+}
+
+static void rna_ShaderNodeParallax_use_shadow_set(PointerRNA *ptr, bool value)
+{
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderParallax *data = rna_ShaderNodeParallax_storage_ensure(ptr);
+  data->use_shadow = value ? 1 : 0;
+  if (ntree != nullptr) {
+    nodes::update_node_declaration_and_sockets(*ntree, *node);
+  }
+}
+
+static float rna_ShaderNodeEeveeLightShaderOutput_range_scale_get(PointerRNA *ptr)
+{
+  const bNode *node = ptr->data_as<bNode>();
+  return (node->custom3 > 0.0f && isfinite(node->custom3)) ? node->custom3 : 1.0f;
+}
+
+static void rna_ShaderNodeEeveeLightShaderOutput_range_scale_set(PointerRNA *ptr, float value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node->custom3 = (value > 0.0f && isfinite(value)) ? value : 1.0f;
+}
+
+static int rna_NodeLUT_input_color_space_get(PointerRNA *ptr)
+{
+  auto &settings = *static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage);
+  return IMB_colormanagement_colorspace_get_named_index(settings.input_color_space);
+}
+
+static void rna_NodeLUT_input_color_space_set(PointerRNA *ptr, int value)
+{
+  auto &settings = *static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage);
+  if (const char *name = IMB_colormanagement_colorspace_get_indexed_name(value)) {
+    STRNCPY_UTF8(settings.input_color_space, name);
+  }
+}
+
+static int rna_NodeLUT_output_color_space_get(PointerRNA *ptr)
+{
+  auto &settings = *static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage);
+  return IMB_colormanagement_colorspace_get_named_index(settings.output_color_space);
+}
+
+static void rna_NodeLUT_output_color_space_set(PointerRNA *ptr, int value)
+{
+  auto &settings = *static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage);
+  if (const char *name = IMB_colormanagement_colorspace_get_indexed_name(value)) {
+    STRNCPY_UTF8(settings.output_color_space, name);
+    settings.output_matches_input = false;
+  }
+}
+
+static bool rna_NodeLUT_is_packed_get(PointerRNA *ptr)
+{
+  return static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage)->packed_file != nullptr;
+}
+
+static void rna_NodeLUT_filepath_set(PointerRNA *ptr, const char *value)
+{
+  auto &settings = *static_cast<NodeCompositorLUT *>(ptr->data_as<bNode>()->storage);
+  if (STREQ(settings.filepath, value)) {
+    return;
+  }
+  STRNCPY_UTF8(settings.filepath, value);
+  if (!settings.packed_file) {
+    settings.file_info[0] = '\0';
+  }
+}
 }  // namespace blender
 
 #else
@@ -3708,6 +5707,18 @@ static void rna_def_combine_bundle_item(BlenderRNA *brna)
 
   rna_def_node_item_array_socket_item_common(srna, "CombineBundleItemsAccessor", true);
 
+  prop = RNA_def_property(srna, "vector_socket_dimensions", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "vector_socket_dimensions");
+  RNA_def_property_int_funcs(prop,
+                             "rna_BundleItem_dimensions_get<CombineBundleItemsAccessor>",
+                             "rna_BundleItem_dimensions_set<CombineBundleItemsAccessor>",
+                             nullptr);
+  RNA_def_property_range(prop, 2, 4);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Dimensions", "Vector dimensions (Shader nodes only)");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_Node_ItemArray_item_update<CombineBundleItemsAccessor>");
+
   prop = RNA_def_property(srna, "structure_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, rna_enum_node_socket_structure_type_items);
   RNA_def_property_enum_funcs(
@@ -3777,6 +5788,18 @@ static void rna_def_separate_bundle_item(BlenderRNA *brna)
 
   rna_def_node_item_array_socket_item_common(srna, "SeparateBundleItemsAccessor", true);
 
+  prop = RNA_def_property(srna, "vector_socket_dimensions", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "vector_socket_dimensions");
+  RNA_def_property_int_funcs(prop,
+                             "rna_BundleItem_dimensions_get<SeparateBundleItemsAccessor>",
+                             "rna_BundleItem_dimensions_set<SeparateBundleItemsAccessor>",
+                             nullptr);
+  RNA_def_property_range(prop, 2, 4);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Dimensions", "Vector dimensions (Shader nodes only)");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_Node_ItemArray_item_update<SeparateBundleItemsAccessor>");
+
   prop = RNA_def_property(srna, "structure_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, rna_enum_node_socket_structure_type_items);
   RNA_def_property_enum_funcs(
@@ -3837,6 +5860,2696 @@ static void def_separate_bundle(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE, "rna_Node_update");
 }
 
+
+/* --- NPR Port additions (Sec 3 RNA Defs) --- */
+static const EnumPropertyItem node_glsl_function_source_mode_items[] = {
+    {SHD_GLSL_FUNCTION_SOURCE_INTERNAL,
+     "INTERNAL",
+     0,
+     "Internal",
+     "Use an internal text data-block as the GLSL source"},
+    {SHD_GLSL_FUNCTION_SOURCE_EXTERNAL,
+     "EXTERNAL",
+     0,
+     "External",
+     "Use an external GLSL file path as the source"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_display_mode_items[] = {
+    {0, "NODE", 0, "Node", "Show the GLSL Function node controls"},
+    {1, "CODE", 0, "Code", "Edit GLSL source code in the node"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_parse_status_items[] = {
+    {SHD_GLSL_FUNCTION_PARSE_DIRTY,
+     "DIRTY",
+     0,
+     "Dirty",
+     "The GLSL function metadata needs to be reparsed"},
+    {SHD_GLSL_FUNCTION_PARSE_READY,
+     "READY",
+     0,
+     "Ready",
+     "The GLSL function metadata was parsed successfully"},
+    {SHD_GLSL_FUNCTION_PARSE_ERROR,
+     "ERROR",
+     0,
+     "Error",
+     "The GLSL function metadata failed to parse"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_define_type_items[] = {
+    {SHD_GLSL_FUNCTION_DEFINE_BOOL, "BOOL", 0, "Boolean", "Boolean compile define"},
+    {SHD_GLSL_FUNCTION_DEFINE_INT, "INT", 0, "Integer", "Integer compile define"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static void rna_def_node_item_array_new_with_name(StructRNA *srna,
+                                                  const char *item_name,
+                                                  const char *accessor_name)
+{
+  static LinearAllocator<> allocator;
+  PropertyRNA *parm;
+  FunctionRNA *func;
+
+  char name[128];
+  SNPRINTF(name, "rna_Node_ItemArray_new_with_name<%s>", accessor_name);
+
+  func = RNA_def_function(srna, "new", allocator.copy_string(name).c_str());
+  RNA_def_function_ui_description(func, "Add an item at the end");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_string(func, "name", nullptr, MAX_NAME, "Name", "");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "item", item_name, "Item", "New item");
+  RNA_def_function_return(func, parm);
+}
+
+static void rna_def_sh_filter_output_items(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "NodeShaderFilterOutputItems", nullptr);
+  RNA_def_struct_ui_text(srna, "Filter Output Items", "");
+  RNA_def_struct_sdna(srna, "bNode");
+
+  rna_def_node_item_array_new_with_name(
+      srna, "EeveeFilterGraphSocketItem", "ShaderFilterOutputItemsAccessor");
+  rna_def_node_item_array_common_functions(
+      srna, "EeveeFilterGraphSocketItem", "ShaderFilterOutputItemsAccessor");
+}
+
+static void def_sh_output_filter(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  def_sh_output(brna, srna);
+  rna_def_sh_filter_output_items(brna);
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderFilterOutput", "storage");
+
+  prop = RNA_def_property(srna, "interface_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "items", "items_num");
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_ui_text(prop, "Interface Items", "Named image outputs exported by this filter");
+  RNA_def_property_srna(prop, "NodeShaderFilterOutputItems");
+
+  prop = RNA_def_property(srna, "active_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_index");
+  RNA_def_property_ui_text(prop, "Active Item Index", "Index of the active output item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "active_item", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_Node_ItemArray_active_get<ShaderFilterOutputItemsAccessor>",
+                                 "rna_Node_ItemArray_active_set<ShaderFilterOutputItemsAccessor>",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_ui_text(prop, "Active Item", "Active filter output item");
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_eevee_light_shader_output(BlenderRNA *brna, StructRNA *srna)
+{
+  def_sh_output(brna, srna);
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "range_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "custom3");
+  RNA_def_property_float_funcs(prop,
+                               "rna_ShaderNodeEeveeLightShaderOutput_range_scale_get",
+                               "rna_ShaderNodeEeveeLightShaderOutput_range_scale_set",
+                               nullptr);
+  RNA_def_property_range(prop, 1e-6f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.01f, 10.0f, 0.1f, 3);
+  RNA_def_property_ui_text(
+      prop,
+      "Range Scale",
+      "Scale Eevee's light influence radius for culling and shadow usage. A value of 1 keeps "
+      "the original light range");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_sdf_primitive(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeSdfPrimitive", "storage");
+  def_sh_tex(brna, srna);
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "mode");
+  RNA_def_property_enum_items(prop, rna_enum_node_sdf_primitive_items);
+  RNA_def_property_ui_text(prop, "Mode", "SDF primitive to evaluate");
+  RNA_def_property_update(prop, 0, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "invert", 1);
+  RNA_def_property_ui_text(prop, "Invert", "Invert signed distance field");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_sdf_op(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeSdfOp", "storage");
+
+  prop = RNA_def_property(srna, "operation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "operation");
+  RNA_def_property_enum_items(prop, rna_enum_node_sdf_op_items);
+  RNA_def_property_ui_text(prop, "Operation", "SDF operation to apply");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "invert", 1);
+  RNA_def_property_ui_text(prop, "Invert", "Invert operation output value");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_sdf_vector_op(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem sdf_op_axis_items[] = {
+      {SHD_SDF_AXIS_XYZ, "XYZ_AXIS", 0, "XYZ Axis", ""},
+      {SHD_SDF_AXIS_XZY, "XZY_AXIS", 0, "XZY Axis", ""},
+      {SHD_SDF_AXIS_YXZ, "YXZ_AXIS", 0, "YXZ Axis", ""},
+      {SHD_SDF_AXIS_YZX, "YZX_AXIS", 0, "YZX Axis", ""},
+      {SHD_SDF_AXIS_ZXY, "ZXY_AXIS", 0, "ZXY Axis", ""},
+      {SHD_SDF_AXIS_ZYX, "ZYX_AXIS", 0, "ZYX Axis", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeSdfVectorOp", "storage");
+
+  prop = RNA_def_property(srna, "operation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "operation");
+  RNA_def_property_enum_items(prop, rna_enum_node_sdf_vector_op_items);
+  RNA_def_property_ui_text(prop, "Operation", "Vector-domain operation to apply");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "axis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "axis");
+  RNA_def_property_enum_items(prop, sdf_op_axis_items);
+  RNA_def_property_ui_text(prop, "Axis", "Axis order used by axis-aligned operations");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_planar_probe(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem items[] = {
+      {0, "AUTO", 0, "Auto", "Choose a captured planar probe using position and normal"},
+      {1, "OBJECT", 0, "Object", "Read the selected planar probe object"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "selection", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, items);
+  RNA_def_property_ui_text(prop, "Probe Selection", "How to select the planar reflection capture");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "probe_object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_NodePlanarProbe_object_poll");
+  RNA_def_property_ui_text(
+      prop, "Probe", "Planar probe object; unavailable or wrong types return invalid");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+}
+
+static void def_sh_light_info(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+  static const EnumPropertyItem modes[] = {
+      {0, "BASIC", 0, "Basic Information", "Read built-in light information"},
+      {1, "PARAMETER", 0, "Shader Parameter", "Read one dedicated light shader parameter"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, modes);
+  RNA_def_property_ui_text(prop, "Mode", "Light information to read");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  /* Define bNode fields before switching the SDNA source to node storage. */
+  prop = RNA_def_property(srna, "light_object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Light_object_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "Light", "Light object to read color, power, transform, and size from");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderLightInfo", "storage");
+  prop = RNA_def_property(srna, "parameter_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_ui_text(prop, "Parameter", "Exact shader parameter name (not a custom property)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "parameter_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_light_shader_parameter_type_items);
+  RNA_def_property_ui_text(prop, "Type", "Expected shader parameter type");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_filter_object_info(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "Object", "Object to read the world-space location from for filter materials");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+}
+
+static void def_sh_filter_object_mask(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  static const EnumPropertyItem mode_items[] = {
+      {SHD_FILTER_MASK_SINGLE_OBJECT, "OBJECT", 0, "Single Object", "Mask a single object"},
+      {SHD_FILTER_MASK_OBJECT_LIST,
+       "OBJECT_LIST",
+       0,
+       "Object List",
+       "Mask any object in the list"},
+      {SHD_FILTER_MASK_COLLECTION,
+       "COLLECTION",
+       0,
+       "Collection",
+       "Mask any object in the selected collection"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, mode_items);
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_NodeFilterMask_mode_set", nullptr);
+  RNA_def_property_ui_text(prop, "Mode", "How objects are gathered for the filter mask");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(
+      prop,
+      "rna_NodeFilterMask_object_get",
+      "rna_NodeFilterMask_object_set",
+      nullptr,
+      "rna_NodeFilterMask_renderable_object_poll");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "Object", "Object to isolate as a mask inside Eevee filter materials");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  prop = RNA_def_property(srna, "collection", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_NodeFilterMask_collection_get",
+                                 "rna_NodeFilterMask_collection_set",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_struct_type(prop, "Collection");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "Collection", "Collection whose objects are isolated as a mask inside Eevee filter materials");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  RNA_def_struct_sdna_from(srna, "NodeFilterMask", "storage");
+
+  prop = RNA_def_property(srna, "object_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "items", "items_num");
+  RNA_def_property_struct_type(prop, "FilterMaskItem");
+  RNA_def_property_ui_text(prop, "Objects", "Objects included in the filter mask list");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  prop = RNA_def_property(srna, "active_index", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "active_index");
+  RNA_def_property_ui_text(prop, "Active Index", "Index of the active filter mask list item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+}
+
+static void def_sh_curvature(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem radius_type_items[] = {
+      {SHD_CURVATURE_RADIUS_PIXEL,
+       "PIXEL",
+       0,
+       "Pixel",
+       "Interpret Sample Radius in pixel units, so the effect changes with render resolution"},
+      {SHD_CURVATURE_RADIUS_VIEW,
+       "VIEW",
+       0,
+       "View",
+       "Interpret Sample Radius relative to the camera view using a fixed reference resolution, "
+       "keeping the effect stable across render resolutions and camera previews"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop = RNA_def_property(srna, "local", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 0);
+  RNA_def_property_ui_text(
+      prop, "Local", "Only consider the object itself when sampling curvature");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "radius_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, radius_type_items);
+  RNA_def_property_ui_text(prop, "Sample Radius", "How Sample Radius is interpreted");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_water_ripples(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem prop_water_ripples_mode_items[] = {
+      {NODE_WATER_RIPPLES_DROPS, "DROPS", 0, "Drops", "Water droplets"},
+      {NODE_WATER_RIPPLES_RIPPLES, "RIPPLES", 0, "Ripples", "Continuous ripples"},
+      {NODE_WATER_RIPPLES_FLOW, "FLOW", 0, "Flow", "Flowing water"},
+      {NODE_WATER_RIPPLES_CAUSTIC, "CAUSTIC", 0, "Caustic", "Caustic effect"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, prop_water_ripples_mode_items);
+  RNA_def_property_ui_text(prop, "Mode", "Procedural water ripples mode");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+}
+
+static void def_sh_tex_hexagon(BlenderRNA *brna, StructRNA *srna)
+{
+  static const EnumPropertyItem prop_hexagon_coords_items[] = {
+      {SHD_HEXAGON_COORDS_XY,
+       "XY",
+       0,
+       "XY Position",
+       "Cell ID pattern and UV coordinates output XY values"},
+      {SHD_HEXAGON_COORDS_HEX,
+       "HEX",
+       0,
+       "Hex Position",
+       "Cell ID pattern and UV coordinates output HEX values"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_hexagon_value_items[] = {
+      {SHD_HEXAGON_VALUE_HEX, "HEX", 0, "Hexagons", "Value based on hexagon distance function"},
+      {SHD_HEXAGON_VALUE_SDF,
+       "SDF",
+       0,
+       "SDF Hexagons",
+       "Value based on sdf hexagon distance function"},
+      {SHD_HEXAGON_VALUE_DOT, "DOT", 0, "Dots", "Value based on coordinate length"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_hexagon_direction_items[] = {
+      {0, "HORIZONTAL", 0, "Horizontal", "Hexagons point horizontally"},
+      {1, "VERTICAL", 0, "Vertical", "Hexagons point vertically"},
+      {2,
+       "HORIZONTAL_TILED",
+       0,
+       "Horizontal Tiled",
+       "Hexagons point horizontally with an aspect ratio to fit hexagon into a square"},
+      {3,
+       "VERTICAL_TILED",
+       0,
+       "Vertical Tiled",
+       "Hexagons point vertically with an aspect ratio to fit hexagon into a square"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeTexHexagon", "storage");
+  def_sh_tex(brna, srna);
+
+  prop = RNA_def_property(srna, "coord_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "coord_mode");
+  RNA_def_property_enum_items(prop, prop_hexagon_coords_items);
+  RNA_def_property_ui_text(prop, "Coordinate Mode", "Output XY or hex coordinates");
+  RNA_def_property_update(prop, 0, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "value_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "value_mode");
+  RNA_def_property_enum_items(prop, prop_hexagon_value_items);
+  RNA_def_property_ui_text(prop, "Value Mode", "Method for drawing the hexagon shape");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "direction", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "direction");
+  RNA_def_property_enum_items(prop, prop_hexagon_direction_items);
+  RNA_def_property_ui_text(prop, "Direction", "Direction of hexagon pattern");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_clamp", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_clamp", 1);
+  RNA_def_property_ui_text(prop, "Clamp", "Clamp the value output to 0..1");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
+static void rna_def_eevee_filter_graph_socket_item(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "EeveeFilterGraphSocketItem", nullptr);
+  RNA_def_struct_ui_text(srna, "Filter Graph Socket Item", "");
+  RNA_def_struct_sdna(srna, "NodeEeveeFilterGraphSocketItem");
+
+  PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_EeveeFilterGraphSocketItem_name_set");
+  RNA_def_property_ui_text(prop, "Name", "Socket name");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+}
+
+static void rna_def_sh_filter_graph_input_items(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "NodeShaderFilterGraphInputItems", nullptr);
+  RNA_def_struct_ui_text(srna, "Filter Graph Input Items", "");
+  RNA_def_struct_sdna(srna, "bNode");
+
+  rna_def_node_item_array_new_with_name(
+      srna, "EeveeFilterGraphSocketItem", "ShaderFilterGraphInputItemsAccessor");
+  rna_def_node_item_array_common_functions(
+      srna, "EeveeFilterGraphSocketItem", "ShaderFilterGraphInputItemsAccessor");
+}
+
+static void def_sh_filter_graph_input(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  rna_def_eevee_filter_graph_socket_item(brna);
+  rna_def_sh_filter_graph_input_items(brna);
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderFilterGraphInput", "storage");
+
+  prop = RNA_def_property(srna, "interface_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "items", "items_num");
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_ui_text(prop, "Interface Items", "Image inputs requested from the filter graph");
+  RNA_def_property_srna(prop, "NodeShaderFilterGraphInputItems");
+
+  prop = RNA_def_property(srna, "active_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_index");
+  RNA_def_property_ui_text(prop, "Active Item Index", "Index of the active item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "active_item", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_Node_ItemArray_active_get<ShaderFilterGraphInputItemsAccessor>",
+                                 "rna_Node_ItemArray_active_set<ShaderFilterGraphInputItemsAccessor>",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_ui_text(prop, "Active Item", "Active filter graph input item");
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void rna_def_eevee_filter_graph_material_items(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "NodeEeveeFilterGraphMaterialInputs", nullptr);
+  RNA_def_struct_ui_text(srna, "Filter Graph Material Inputs", "");
+  RNA_def_struct_sdna(srna, "bNode");
+
+  rna_def_node_item_array_new_with_name(
+      srna, "EeveeFilterGraphSocketItem", "EeveeFilterGraphMaterialItemsAccessor");
+  rna_def_node_item_array_common_functions(
+      srna, "EeveeFilterGraphSocketItem", "EeveeFilterGraphMaterialItemsAccessor");
+}
+
+static void def_eevee_filter_graph_aov_input(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeEeveeFilterGraphAOVInput", "storage");
+
+  prop = RNA_def_property(srna, "aov_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_ui_text(prop, "Name", "Name of the AOV that this graph input reads from");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_eevee_filter_graph_aov_output(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem filter_execution_stage_items[] = {
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG,
+       "BEFORE_VOLUME_FOG",
+       0,
+       "Before Volume Fog",
+       "Run after deferred/background rendering and before Eevee volume fog is resolved"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX,
+       "BEFORE_POSTFX",
+       0,
+       "Before PostFX",
+       "Run after forward rendering and before Eevee post-processing"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD,
+       "BEFORE_DEPTH_OF_FIELD",
+       0,
+       "Before Depth of Field",
+       "Run after motion blur and before depth of field"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE,
+       "BEFORE_COMPOSITE",
+       0,
+       "Before Composite",
+       "Run after Eevee depth of field and before final film compositing"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "execution_stage", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, filter_execution_stage_items);
+  RNA_def_property_ui_text(
+      prop, "Execution Stage", "Where this AOV output runs in Eevee. The image it reads is the "
+                               "stage input at that point in the render pipeline");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeEeveeFilterGraphAOVInput", "storage");
+
+  prop = RNA_def_property(srna, "aov_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_ui_text(prop, "Name", "Name of the AOV that this graph output writes to");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_eevee_filter_graph_filter_material(BlenderRNA *brna, StructRNA *srna)
+{
+  static const EnumPropertyItem filter_graph_execution_resolution_items[] = {
+      {0, "FULL", 0, "Full", "Execute this filter pass at full stage resolution"},
+      {1, "HALF", 0, "1/2", "Execute this filter pass at half stage resolution"},
+      {2, "QUARTER", 0, "1/4", "Execute this filter pass at quarter stage resolution"},
+      {3, "EIGHTH", 0, "1/8", "Execute this filter pass at one eighth stage resolution"},
+      {4, "SIXTEENTH", 0, "1/16", "Execute this filter pass at one sixteenth stage resolution"},
+      {5, "CUSTOM", 0, "Custom", "Use the custom resolution scale"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop;
+
+  rna_def_eevee_filter_graph_material_items(brna);
+
+  prop = RNA_def_property(srna, "material", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Material");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_EeveeFilterGraphNode_material_poll");
+  RNA_def_property_ui_text(prop, "Material", "Filter-domain material to invoke");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_material_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeEeveeFilterGraphFilterMaterial", "storage");
+
+  prop = RNA_def_property(srna, "input_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "items", "items_num");
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_ui_text(prop, "Input Items", "Image inputs accepted by this material invocation");
+  RNA_def_property_srna(prop, "NodeEeveeFilterGraphMaterialInputs");
+
+  prop = RNA_def_property(srna, "active_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_index");
+  RNA_def_property_ui_text(prop, "Active Item Index", "Index of the active item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "active_item", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "EeveeFilterGraphSocketItem");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_Node_ItemArray_active_get<EeveeFilterGraphMaterialItemsAccessor>",
+                                 "rna_Node_ItemArray_active_set<EeveeFilterGraphMaterialItemsAccessor>",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_ui_text(prop, "Active Item", "Active filter material input item");
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "execution_resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, filter_graph_execution_resolution_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_EeveeFilterGraphNode_execution_resolution_get",
+                              "rna_EeveeFilterGraphNode_execution_resolution_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Execution Resolution", "Resolution used to execute this filter pass");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+
+  static const EnumPropertyItem basis_items[] = {
+      {0, "STAGE", 0, "Original Frame", "Scale the original stage dimensions"},
+      {1,
+       "INPUT",
+       0,
+       "Input",
+       "Scale the selected input; unconnected inputs use stage dimensions"},
+      {2, "FIXED", 0, "Fixed Pixels", "Use an explicit width and height"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem reference_items[] = {
+      {0, "NONE", 0, "No Input", "Use stage dimensions"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "resolution_basis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "resolution_basis");
+  RNA_def_property_enum_items(prop, basis_items);
+  RNA_def_property_ui_text(prop, "Size From", "Reference used to determine execution size");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+  prop = RNA_def_property(srna, "resolution_input", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "resolution_input");
+  RNA_def_property_enum_items(prop, reference_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, nullptr, "rna_EeveeFilterGraphNode_resolution_input_items");
+  RNA_def_property_ui_text(
+      prop,
+      "Reference Input",
+      "Input whose dimensions are used; identified independently of socket order");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+  prop = RNA_def_property(srna, "resolution_width", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "resolution_width");
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_range(prop, 1, 16384, 1, 0);
+  RNA_def_property_ui_text(prop, "Width", "Fixed execution size in pixels");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+  prop = RNA_def_property(srna, "resolution_height", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "resolution_height");
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_range(prop, 1, 16384, 1, 0);
+  RNA_def_property_ui_text(prop, "Height", "Fixed execution size in pixels");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+  prop = RNA_def_property(srna, "resolution_scale", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "resolution_scale");
+  RNA_def_property_range(prop, 0.000001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.001f, 4.0f, 1, 4);
+  RNA_def_property_ui_text(
+      prop, "Resolution Scale", "Internal execution resolution scale for this filter pass");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphNode_execution_resolution_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_npr_line_common(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+  prop = RNA_def_property(srna, "node_identifier", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop, "rna_NPRLineNode_identifier_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE | PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Node Identifier", "Stable identity used by temporary viewport previews");
+  RNA_def_struct_sdna_from(srna, "NodeNPRLine", "storage");
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "enabled", 1);
+  RNA_def_property_ui_text(prop, "Enabled", "Enable this geometry line rule");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  for (const char *name : {"item_count", "exclude_count", "material_count"}) {
+    prop = RNA_def_property(srna, name, PROP_INT, PROP_NONE);
+    RNA_def_property_int_sdna(prop, nullptr, name);
+    RNA_def_property_range(prop, 1, 4096);
+    RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+    RNA_def_property_ui_text(prop, "Slots", "Number of persistent reference slots");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  }
+  static const EnumPropertyItem edges[] = {
+      {1, "OUTLINE", 0, "Outline", ""},
+      {2, "OBJECT", 0, "Object Contour", ""},
+      {4, "INTERSECTION", 0, "Intersection", ""},
+      {8, "SMOOTHING", 0, "Smoothing Boundary", ""},
+      {16, "MATERIAL", 0, "Material Boundary", ""},
+      {32, "NORMAL", 0, "Normal Angle", ""},
+      {64, "WIRE", 0, "Wire", ""},
+      {128, "MARKED", 0, "Marked Edge", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  for (const char *name : {"visible_overrides", "hidden_overrides"}) {
+    prop = RNA_def_property(srna, name, PROP_ENUM, PROP_NONE);
+    RNA_def_property_enum_sdna(prop, nullptr, name);
+    RNA_def_property_flag(prop, PROP_ENUM_FLAG);
+    RNA_def_property_enum_items(prop, edges);
+    RNA_def_property_ui_text(prop, "Specific Brushes", "Expose independent brushes for these edge types");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  }
+}
+
+static void npr_line_mode(StructRNA *srna, const EnumPropertyItem *items)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "mode");
+  RNA_def_property_enum_items(prop, items);
+  RNA_def_property_ui_text(prop, "Mode", "Geometry line node mode");
+  RNA_def_property_translation_context(prop, "Geometry Lines");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_line_objects(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "VIEW_LAYER", 0, "Current View Layer", ""},
+      {1, "COLLECTION", 0, "Collection", ""},
+      {2, "OBJECTS", 0, "Object List", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+}
+
+static void def_npr_line_brush(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "SIMPLE", 0, "Simple", ""},
+      {1, "NORMAL", 0, "Normal", ""},
+      {2, "MULTIPLE", 0, "Multiple", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+  PropertyRNA *response = RNA_def_property(srna, "raster_size_response", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(response, nullptr, "curve_flags", 4);
+  RNA_def_property_boolean_default(response, true);
+  RNA_def_property_ui_text(response, "Raster Size Response",
+                          "Use Pencil-style raster coverage and subpixel opacity for Simple, Normal, and Multiple brushes");
+  RNA_def_property_update(response, NC_NODE | NA_EDITED, "rna_Node_update");
+  static const EnumPropertyItem wave_units[] = {
+      {0, "STROKE", 0, "Cycles per Stroke", "Keep the saved normalized cycle count along each stroke"},
+      {1, "PIXELS", 0, "Pixel Wavelength", "Keep the wave length fixed in output pixels"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  PropertyRNA *wave = RNA_def_property(srna, "wave_units", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(wave, wave_units);
+  RNA_def_property_enum_funcs(wave, "rna_NPRLineBrush_wave_units_get", "rna_NPRLineBrush_wave_units_set", nullptr);
+  RNA_def_property_ui_text(wave, "Wave Units", "Choose a pixel wavelength or the legacy number of cycles per stroke");
+  RNA_def_property_update(wave, NC_NODE | NA_EDITED, "rna_Node_update");
+  PropertyRNA *connection = RNA_def_property(srna, "override_stroke_connection", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(connection, nullptr, "curve_flags", 1 << 5);
+  RNA_def_property_ui_text(connection, "Override Stroke Connection",
+                          "Use this brush's connection and direction settings for visible, hidden and per-type lines; otherwise use Line Settings");
+  RNA_def_property_update(connection, NC_NODE | NA_EDITED, "rna_Node_update");
+  static const EnumPropertyItem stroke_modes[] = {
+      {0, "RAKE", 0, "Follow Path", "Orient brush tips along the stroke tangent"},
+      {1, "NORMAL", 0, "Fixed Angle", "Keep the brush orientation constant"},
+      {2, "RANDOM", 0, "Random Angle", "Vary brush orientation using Rotation Random and the fixed seed"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  PropertyRNA *stroke = RNA_def_property(srna, "stroke_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(stroke, stroke_modes);
+  RNA_def_property_enum_funcs(stroke, "rna_NPRLineBrush_stroke_mode_get", "rna_NPRLineBrush_stroke_mode_set", nullptr);
+  RNA_def_property_ui_text(stroke, "Stroke Orientation", "Control how textured brush tips follow the stroke");
+  RNA_def_property_update(stroke, NC_NODE | NA_EDITED, "rna_Node_update");
+  for (int i = 0; i < 2; i++) {
+    PropertyRNA *prop = RNA_def_property(srna, i == 0 ? "use_width_curve" : "use_opacity_curve", PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(prop, nullptr, "curve_flags", 1 << i);
+    RNA_def_property_ui_text(prop, i == 0 ? "Width Curve" : "Opacity Curve",
+                            "Use a normalized curve along the stroke instead of linear start and end reduction");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+    prop = RNA_def_property(srna, i == 0 ? "width_curve" : "opacity_curve", PROP_POINTER, PROP_NONE);
+    RNA_def_property_pointer_sdna(prop, nullptr, i == 0 ? "width_curve" : "opacity_curve");
+    RNA_def_property_struct_type(prop, "CurveMapping");
+    RNA_def_property_ui_text(prop, i == 0 ? "Width Curve" : "Opacity Curve", "Normalized stroke envelope");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  }
+}
+
+static void def_npr_line_settings(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+}
+
+static void def_npr_line_combine(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "PRIORITY", 0, "Priority Override", ""},
+      {1, "OVERLAY", 0, "Overlay", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+}
+
+static void def_npr_line_output(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "AUTO", 0, "Automatic Preview", ""},
+      {1, "FULL", 0, "Full", ""},
+      {2, "FAST", 0, "Fast Preview", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+  PropertyRNA *prop = RNA_def_property(srna, "is_active_output", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", NODE_DO_OUTPUT);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_NPRLineOutput_is_active_output_get",
+                                 "rna_NPRLineOutput_is_active_output_set");
+  RNA_def_property_ui_text(prop, "Active Output", "Use this geometry line output");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_line_occlusion(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "SOLID", 0, "Solid", ""},
+      {1, "IGNORE", 0, "Ignore", ""},
+      {2, "MASK", 0, "Alpha Mask", ""},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+}
+
+static void def_npr_line_reduction(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+      {0, "CAMERA", 0, "Camera Distance", "Measure distance from the camera position"},
+      {1, "OBJECT", 0, "Object Distance", "Measure distance from the evaluated reference object's origin"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+  PropertyRNA *prop = RNA_def_property(srna, "curve", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "width_curve");
+  RNA_def_property_struct_type(prop, "CurveMapping");
+  RNA_def_property_ui_text(prop, "Reduction Curve", "Distance along the horizontal axis, width or opacity factor along the vertical axis");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_line_map(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem coordinates[] = {
+      {0, "UV", 0, "Surface UV", "Use evaluated mesh UV coordinates; stable when the view changes"},
+      {1, "SCREEN", 0, "Screen", "Top-left is zero, bottom-right is one"},
+      {2, "ATTRIBUTE", 0, "Color Attribute", "Use an evaluated mesh point or face-corner color attribute"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, coordinates);
+  static const EnumPropertyItem selection[] = {
+      {0, "INDEX", 0, "Index", "UV map order in the object data, starting at zero"},
+      {1, "NAME", 0, "Name", "Select a UV map by name"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  static const EnumPropertyItem wraps[] = {
+      {0, "REPEAT", 0, "Repeat", ""}, {1, "CLAMP", 0, "Clamp", ""},
+      {2, "MIRROR", 0, "Mirror", ""}, {3, "MIRROR_ONCE", 0, "Mirror Once", ""},
+      {4, "CLIP", 0, "Clip", ""}, {0, nullptr, 0, nullptr, nullptr}};
+  static const EnumPropertyItem filters[] = {
+      {0, "POINT", 0, "Point", "Sample the nearest image pixel"},
+      {1, "BILINEAR", 0, "Bilinear", "Interpolate four image pixels"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  PropertyRNA *prop = RNA_def_property(srna, "uv_selection", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "uv_selection");
+  RNA_def_property_enum_items(prop, selection);
+  RNA_def_property_ui_text(prop, "UV Selection", "Choose the UV layer by index or name");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  static const EnumPropertyItem attribute_selection[] = {
+      {0, "INDEX", 0, "Index", "Color Attributes order in the object data, starting at zero"},
+      {1, "NAME", 0, "Name", "Select a color attribute by name"},
+      {0, nullptr, 0, nullptr, nullptr}};
+  prop = RNA_def_property(srna, "attribute_selection", PROP_ENUM, PROP_NONE);
+  /* Map nodes do not use brush curve flags; retain their independent attribute selector here. */
+  RNA_def_property_enum_sdna(prop, nullptr, "curve_flags");
+  RNA_def_property_enum_items(prop, attribute_selection);
+  RNA_def_property_ui_text(prop, "Attribute Selection", "Choose a mesh color attribute by index or name");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  for (const char *axis : {"wrap_u", "wrap_v"}) {
+    prop = RNA_def_property(srna, axis, PROP_ENUM, PROP_NONE);
+    RNA_def_property_enum_sdna(prop, nullptr, axis);
+    RNA_def_property_enum_items(prop, wraps);
+    RNA_def_property_ui_text(prop, STREQ(axis, "wrap_u") ? "Wrap U" : "Wrap V", "Texture boundary behavior");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  }
+  prop = RNA_def_property(srna, "filter_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "texture_filter");
+  RNA_def_property_enum_items(prop, filters);
+  RNA_def_property_ui_text(prop, "Filter", "Image sampling filter");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_eevee_filter_graph_stage_output(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem filter_execution_stage_items[] = {
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG,
+       "BEFORE_VOLUME_FOG",
+       0,
+       "Before Volume Fog",
+       "Run after deferred/background rendering and before Eevee volume fog is resolved"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX,
+       "BEFORE_POSTFX",
+       0,
+       "Before PostFX",
+       "Run after forward rendering and before Eevee post-processing"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD,
+       "BEFORE_DEPTH_OF_FIELD",
+       0,
+       "Before Depth of Field",
+       "Run after motion blur and before depth of field"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE,
+       "BEFORE_COMPOSITE",
+       0,
+       "Before Composite",
+       "Run after Eevee depth of field and before final film compositing"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop = RNA_def_property(srna, "execution_stage", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, filter_execution_stage_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, "rna_EeveeFilterGraphStageOutput_execution_stage_set", nullptr);
+  RNA_def_property_ui_text(prop, "Execution Stage", "Where this graph output runs in Eevee");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphStageOutput_update");
+
+  prop = RNA_def_property(srna, "is_active_output", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", NODE_DO_OUTPUT);
+  RNA_def_property_boolean_funcs(
+      prop, nullptr, "rna_EeveeFilterGraphStageOutput_is_active_output_set");
+  RNA_def_property_ui_text(
+      prop, "Active Output", "Use this output node for its selected execution stage");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphStageOutput_update");
+}
+
+static const EnumPropertyItem shader_portal_data_type_items[] = {
+    {SOCK_FLOAT, "FLOAT", ICON_NODE_SOCKET_FLOAT, "Float", "Transmit a floating-point value"},
+    {SOCK_VECTOR, "VECTOR", ICON_NODE_SOCKET_VECTOR, "Vector", "Transmit a vector value"},
+    {SOCK_RGBA, "RGBA", ICON_NODE_SOCKET_RGBA, "Color", "Transmit a color value"},
+    {SOCK_SHADER, "SHADER", ICON_NODE_SOCKET_SHADER, "Shader", "Transmit a shader closure"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem shader_derivative_data_type_items[] = {
+    {SOCK_FLOAT, "FLOAT", ICON_NODE_SOCKET_FLOAT, "Float", "Differentiate a floating-point value"},
+    {SOCK_VECTOR, "VECTOR", ICON_NODE_SOCKET_VECTOR, "Vector", "Differentiate a vector value"},
+    {SOCK_RGBA, "RGBA", ICON_NODE_SOCKET_RGBA, "Color", "Differentiate a color value"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem shader_script_expression_dimensions_items[] = {
+    {2, "VEC2", 0, "2D", "Two components (X, Y)"},
+    {0, "VEC3", 0, "3D", "Three components (X, Y, Z)"},
+    {4, "VEC4", 0, "4D", "Four components (XYZ vector and W)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem shader_script_expression_socket_type_items[] = {
+    {SOCK_FLOAT, "FLOAT", ICON_NODE_SOCKET_FLOAT, "Float", "Evaluate to a floating-point value"},
+    {SOCK_VECTOR, "VECTOR", ICON_NODE_SOCKET_VECTOR, "Vector", "Evaluate to a vector value"},
+    {SOCK_RGBA, "RGBA", ICON_NODE_SOCKET_RGBA, "Color", "Evaluate to a color value"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem shader_derivative_operation_items[] = {
+    {NODE_SHADER_DERIVATIVE_DDX,
+     "DDX",
+     0,
+     "DDX",
+     "Differentiate the input with respect to screen-space X"},
+    {NODE_SHADER_DERIVATIVE_DDY,
+     "DDY",
+     0,
+     "DDY",
+     "Differentiate the input with respect to screen-space Y"},
+    {NODE_SHADER_DERIVATIVE_DDXY,
+     "DDXY",
+     0,
+     "DDXY",
+     "Sum the screen-space X and Y derivatives of the input"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static void def_sh_input_aov(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderOutputAOV", "storage");
+
+  prop = RNA_def_property(srna, "aov_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_ui_text(prop, "Name", "Name of the AOV that this input reads from");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_portal_in(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderPortal", "storage");
+
+  prop = RNA_def_property(srna, "portal_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_ui_text(prop, "Name", "Portal identifier used to match portal outputs");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "paired_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_string_funcs(
+      prop, nullptr, nullptr, "rna_ShaderNodePortalIn_paired_name_set");
+  RNA_def_property_ui_text(
+      prop, "Name", "Set a unique, non-empty name and rename the paired Portal Out nodes");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "data_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "data_type");
+  RNA_def_property_enum_items(prop, shader_portal_data_type_items);
+  RNA_def_property_ui_text(prop, "Type", "Data type carried by this portal");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+  prop = RNA_def_property(srna, "portal_color", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_float_sdna(prop, nullptr, "color");
+  RNA_def_property_float_funcs(prop,
+                              "rna_ShaderNodePortalIn_portal_color_get",
+                              "rna_ShaderNodePortalIn_portal_color_set",
+                              nullptr);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Portal Color", "Header color shared with paired Portal Out nodes");
+  RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
+}
+
+static void def_sh_portal_out(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderPortal", "storage");
+
+  prop = RNA_def_property(srna, "portal_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_ui_text(prop, "Name", "Portal identifier used to resolve the source input");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "data_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "data_type");
+  RNA_def_property_enum_items(prop, shader_portal_data_type_items);
+  RNA_def_property_ui_text(prop, "Type", "Data type inherited from the matching Portal In");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_screen_derivative(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderDerivative", "storage");
+
+  prop = RNA_def_property(srna, "operation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "operation");
+  RNA_def_property_enum_items(prop, shader_derivative_operation_items);
+  RNA_def_property_ui_text(prop, "Operation", "Screen-space derivative direction");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "data_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "data_type");
+  RNA_def_property_enum_items(prop, shader_derivative_data_type_items);
+  RNA_def_property_ui_text(prop, "Type", "Input and output data type");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void rna_def_sh_glsl_define_value(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "ShaderNodeGLSLDefineValue", nullptr);
+  RNA_def_struct_ui_text(srna, "GLSL Function Define Value", "");
+  RNA_def_struct_sdna(srna, "NodeShaderGLSLDefineValue");
+
+  PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_ShaderNodeGLSLDefineValue_name_get",
+                                "rna_ShaderNodeGLSLDefineValue_name_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "GLSL preprocessor define name");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "type");
+  RNA_def_property_enum_items(prop, node_glsl_function_define_type_items);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Type", "GLSL preprocessor define value type");
+
+  prop = RNA_def_property(srna, "value", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "value");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Raw Value", "Stored integer value for the GLSL define");
+
+  prop = RNA_def_property(srna, "bool_value", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_ShaderNodeGLSLDefineValue_bool_get",
+                                 "rna_ShaderNodeGLSLDefineValue_bool_set");
+  RNA_def_property_ui_text(prop, "Value", "Boolean value for the GLSL define");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+
+  prop = RNA_def_property(srna, "int_value", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeGLSLDefineValue_int_get",
+                             "rna_ShaderNodeGLSLDefineValue_int_set",
+                             nullptr);
+  RNA_def_property_range(prop, INT_MIN, INT_MAX);
+  RNA_def_property_ui_text(prop, "Value", "Integer value for the GLSL define");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+
+  prop = RNA_def_property(srna, "choice_value", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_NULL_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeGLSLDefineValue_int_get",
+                              "rna_ShaderNodeGLSLDefineValue_int_set",
+                              "rna_ShaderNodeGLSLDefineValue_choice_itemf");
+  RNA_def_property_ui_text(prop, "Value", "Choice value for the GLSL define");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+  RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT);
+}
+
+static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  rna_def_sh_glsl_define_value(brna);
+
+  prop = RNA_def_property(srna, "script", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Text");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, "rna_ShaderNodeGLSLFunction_script_set", nullptr, nullptr);
+  RNA_def_property_ui_text(prop, "Script", "Internal text data-block that defines GLSL functions");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderGLSLFunction", "storage");
+
+  prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_ui_text(prop, "File Path", "External GLSL source path");
+  RNA_def_property_flag(prop, PROP_PATH_SUPPORTS_BLEND_RELATIVE);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_ShaderNodeGLSLFunction_filepath_set");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  prop = RNA_def_property(srna, "source_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "source_mode");
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_ShaderNodeGLSLFunction_source_mode_set", nullptr);
+  RNA_def_property_enum_items(prop, node_glsl_function_source_mode_items);
+  RNA_def_property_ui_text(prop, "Source", "Where the GLSL function source is loaded from");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "display_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, node_glsl_function_display_mode_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_ShaderNodeGLSLFunction_display_mode_get", "rna_ShaderNodeGLSLFunction_display_mode_set", nullptr);
+  RNA_def_property_ui_text(prop, "Display Mode", "Show node controls or edit source code");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_display_mode_update");
+
+  prop = RNA_def_property(srna, "source_code", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_ShaderNodeGLSLFunction_source_code_get",
+                                "rna_ShaderNodeGLSLFunction_source_code_length",
+                                "rna_ShaderNodeGLSLFunction_source_code_set");
+  RNA_def_property_ui_text(
+      prop, "Source Code", "GLSL source code stored directly in the selected Text data-block");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_source_code_update");
+
+  prop = RNA_def_property(srna, "function_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "function_name");
+  RNA_def_property_ui_text(
+      prop,
+      "Function",
+      "Exported GLSL function name; leave empty to automatically select the unique function "
+      "with metadata, or the unique entry function not called by other functions");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  prop = RNA_def_property(srna, "parse_status", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "parse_status");
+  RNA_def_property_enum_funcs(prop, "rna_ShaderNodeGLSLFunction_parse_status_get", nullptr, nullptr);
+  RNA_def_property_enum_items(prop, node_glsl_function_parse_status_items);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Parse Status", "Cached state of the GLSL function metadata");
+
+  prop = RNA_def_property(srna, "error_message", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_ShaderNodeGLSLFunction_error_message_get",
+                                "rna_ShaderNodeGLSLFunction_error_message_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Error", "Current source or revision-owned bundle interface diagnostic");
+
+  prop = RNA_def_property(srna, "signature_hash", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "signature_hash");
+  RNA_def_property_int_funcs(prop, "rna_ShaderNodeGLSLFunction_signature_hash_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Signature Hash", "Cached hash for the parsed GLSL function signature");
+
+  prop = RNA_def_property(srna, "define_values", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "define_values", "define_values_num");
+  RNA_def_property_struct_type(prop, "ShaderNodeGLSLDefineValue");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ShaderNodeGLSLFunction_define_values_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    "rna_ShaderNodeGLSLFunction_define_values_length",
+                                    "rna_ShaderNodeGLSLFunction_define_values_lookup_int",
+                                    "rna_ShaderNodeGLSLFunction_define_values_lookup_string",
+                                    nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Defines", "Compile-time GLSL define values");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void rna_def_sh_script_expression_variable(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "ShaderScriptExpressionVariable", nullptr);
+  RNA_def_struct_ui_text(srna, "Script Expression Variable", "");
+  RNA_def_struct_sdna(srna, "NodeShaderScriptExpressionVariable");
+
+  rna_def_node_item_array_socket_item_common(srna, "ShScriptExpressionVariablesAccessor", true);
+
+  PropertyRNA *prop = RNA_def_property(srna, "vector_dimensions", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shader_script_expression_dimensions_items);
+  RNA_def_property_ui_text(prop, "Dimensions", "Vector dimensions inside the expression");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED,
+                         "rna_Node_ItemArray_item_update<ShScriptExpressionVariablesAccessor>");
+
+  prop = RNA_def_property(srna, "separate_alpha", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "separate_alpha", 1);
+  RNA_def_property_ui_text(prop, "Separate Alpha", "Replace the color alpha with a separate input");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED,
+                         "rna_Node_ItemArray_item_update<ShScriptExpressionVariablesAccessor>");
+}
+
+static void rna_def_sh_script_expression_variables(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "NodeShaderScriptExpressionVariables", nullptr);
+  RNA_def_struct_ui_text(srna, "Script Expression Variables", "");
+  RNA_def_struct_sdna(srna, "bNode");
+
+  rna_def_node_item_array_new_with_socket_and_name(
+      srna, "ShaderScriptExpressionVariable", "ShScriptExpressionVariablesAccessor");
+  rna_def_node_item_array_common_functions(
+      srna, "ShaderScriptExpressionVariable", "ShScriptExpressionVariablesAccessor");
+}
+
+static void def_sh_script_expression(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  rna_def_sh_script_expression_variable(brna);
+  rna_def_sh_script_expression_variables(brna);
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderScriptExpression", "storage");
+
+  prop = RNA_def_property(srna, "error_message", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                               "rna_ShaderNodeScriptExpression_error_get",
+                               "rna_ShaderNodeScriptExpression_error_length",
+                               nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Error Message",
+      "Validation errors or compiler diagnostics belonging to this expression");
+
+  prop = RNA_def_property(srna, "expression", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "expression");
+  RNA_def_property_ui_text(prop, "Expression", "Single GLSL expression assigned to the output");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "output_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "output_socket_type");
+  RNA_def_property_enum_items(prop, shader_script_expression_socket_type_items);
+  RNA_def_property_ui_text(prop, "Output Type", "Data type of the single result output");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  prop = RNA_def_property(srna, "output_vector_dimensions", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shader_script_expression_dimensions_items);
+  RNA_def_property_ui_text(prop, "Dimensions", "Result vector dimensions; 2D is output as XYZ with Z zero");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  prop = RNA_def_property(srna, "variables", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "variables", "variables_num");
+  RNA_def_property_struct_type(prop, "ShaderScriptExpressionVariable");
+  RNA_def_property_ui_text(prop, "Variables", "Manual input variables exposed as node sockets");
+  RNA_def_property_srna(prop, "NodeShaderScriptExpressionVariables");
+
+  prop = RNA_def_property(srna, "active_variable_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_variable_index");
+  RNA_def_property_ui_text(prop, "Active Variable Index", "Index of the active variable");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "active_variable", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ShaderScriptExpressionVariable");
+  RNA_def_property_pointer_funcs(
+      prop,
+      "rna_Node_ItemArray_active_get<ShScriptExpressionVariablesAccessor>",
+      "rna_Node_ItemArray_active_set<ShScriptExpressionVariablesAccessor>",
+      nullptr,
+      nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_ui_text(prop, "Active Variable", "Active script expression variable");
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_cmp_lut(BlenderRNA *, StructRNA *srna)
+{
+  RNA_def_struct_sdna_from(srna, "NodeCompositorLUT", "storage");
+  static const EnumPropertyItem presets[] = {
+      {CMP_NODE_LUT_SRGB,
+       "SRGB",
+       0,
+       "sRGB Look",
+       "Look up sRGB values before the scene view transform"},
+      {CMP_NODE_LUT_LINEAR,
+       "LINEAR",
+       0,
+       "Scene Linear",
+       "LUT input and output use the scene working space"},
+      {CMP_NODE_LUT_CUSTOM,
+       "CUSTOM",
+       0,
+       "Custom",
+       "Specify the LUT input and output color spaces"},
+      {CMP_NODE_LUT_RAW, "RAW", 0, "Raw Lookup", "Apply the LUT without color space conversion"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem interpolations[] = {
+      {0, "AUTO", 0, "Automatic", "Linear for 1D LUTs and tetrahedral for 3D LUTs"},
+      {1, "LINEAR", 0, "Linear", "Linear interpolation (trilinear for 3D LUTs)"},
+      {2, "TETRAHEDRAL", 0, "Tetrahedral", "Tetrahedral interpolation for 3D LUTs"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem directions[] = {
+      {0, "FORWARD", 0, "Forward", "Apply the LUT in its authored direction"},
+      {1,
+       "INVERSE",
+       0,
+       "Inverse",
+       "Use the OCIO inverse; clipped or many-to-one colors cannot be recovered exactly"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_NodeLUT_filepath_set");
+  RNA_def_property_ui_text(prop, "LUT", "Path to a .cube or sliced PNG, TIFF, or EXR LUT file");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, presets);
+  RNA_def_property_ui_text(prop, "Color Preset", "Color space used to interpret the LUT");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "interpolation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, interpolations);
+  RNA_def_property_ui_text(
+      prop, "Interpolation", "LUT interpolation; unsupported choices use the format default");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "direction", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, directions);
+  RNA_def_property_ui_text(prop, "Direction", "LUT transform direction");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  for (int i = 0; i < 2; i++) {
+    prop = RNA_def_property(
+        srna, i == 0 ? "input_color_space" : "output_color_space", PROP_ENUM, PROP_NONE);
+    RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT);
+    RNA_def_property_enum_items(prop, rna_enum_color_space_convert_default_items);
+    RNA_def_property_enum_funcs(
+        prop,
+        i == 0 ? "rna_NodeLUT_input_color_space_get" : "rna_NodeLUT_output_color_space_get",
+        i == 0 ? "rna_NodeLUT_input_color_space_set" : "rna_NodeLUT_output_color_space_set",
+        "rna_NodeConvertColorSpace_color_space_itemf");
+    RNA_def_property_ui_text(prop, i == 0 ? "LUT Input" : "LUT Output", "LUT color space");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  }
+  prop = RNA_def_property(srna, "is_packed", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_NodeLUT_is_packed_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Packed", "The LUT is stored inside the blend file");
+  prop = RNA_def_property(srna, "use_same_color_space", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "output_matches_input", 0);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop, "Output Matches Input", "Use the LUT input color space for its output");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "image_flip_y", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "image_flags", CMP_NODE_LUT_IMAGE_FLIP_Y);
+  RNA_def_property_ui_text(prop,
+                           "Flip Image Vertically",
+                           "Read image LUT rows from bottom to top instead of top to bottom");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "image_flip_green", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "image_flags", CMP_NODE_LUT_IMAGE_FLIP_GREEN);
+  RNA_def_property_ui_text(prop,
+                           "Reverse Green Axis",
+                           "Reverse green within each image LUT slice, keeping slice order");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_image_sample(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem offset_type_items[] = {
+      {SHD_IMG_SAMPLE_OFFSET_VIEW, "VIEW", 0, "View", "Offset in View Space coordinates"},
+      {SHD_IMG_SAMPLE_OFFSET_PIXEL, "PIXEL", 0, "Pixel", "Offset in Pixel coordinates"},
+      {SHD_IMG_SAMPLE_OFFSET_UV, "UV", 0, "UV", "Use the offset vector as absolute image UVs"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "offset_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, offset_type_items);
+  RNA_def_property_ui_text(prop, "Type", "Type of the sampling offset");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
+static void def_sh_parallax(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem mode_items[] = {
+      {SHD_PARALLAX_PLANE_OFFSET,
+       "PLANE_OFFSET",
+       0,
+       "Plane Offset",
+       "Offset UVs by view direction and scale without a height source"},
+      {SHD_PARALLAX_OCCLUSION,
+       "OCCLUSION",
+       0,
+       "Parallax Occlusion",
+       "March through a closure-backed height source and refine low-angle intersections"},
+      {SHD_PARALLAX_RELIEF,
+       "RELIEF",
+       0,
+       "Relief Parallax Mapping",
+       "Linear relief search followed by binary refinement"},
+      {SHD_PARALLAX_SECANT_RELIEF,
+       "SECANT_RELIEF",
+       0,
+       "Secant Method Relief Mapping",
+       "Linear relief search followed by secant refinement"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, mode_items);
+  RNA_def_property_enum_default(prop, SHD_PARALLAX_OCCLUSION);
+  RNA_def_property_enum_funcs(
+      prop, "rna_ShaderNodeParallax_mode_get", "rna_ShaderNodeParallax_mode_set", nullptr);
+  RNA_def_property_ui_text(prop, "Mode", "Parallax offset algorithm");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+
+  prop = RNA_def_property(srna, "uv_map", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_ShaderNodeParallax_uv_map_get",
+                                "rna_ShaderNodeParallax_uv_map_length",
+                                "rna_ShaderNodeParallax_uv_map_set");
+  RNA_def_property_ui_text(prop, "UV Map", "UV Map used to compute the tangent basis");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_shadow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_ShaderNodeParallax_use_shadow_get",
+                                 "rna_ShaderNodeParallax_use_shadow_set");
+  RNA_def_property_ui_text(prop, "Shadow", "Output a single directional-light parallax shadow");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+}
+
+static void def_sh_tessellation_control(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem mode_items[] = {
+      {SHD_TESSELLATION_FIXED,
+       "FIXED",
+       0,
+       "Fixed",
+       "Subdivide every triangle edge the same number of times"},
+      {SHD_TESSELLATION_DISTANCE,
+       "DISTANCE",
+       0,
+       "Camera Distance",
+       "Reduce the subdivision level with the distance to the camera"},
+      {SHD_TESSELLATION_SCREEN_EDGE,
+       "SCREEN_EDGE",
+       0,
+       "Screen Edge Length",
+       "Subdivide edges until they reach a target length in pixels"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem normal_items[] = {
+      {SHD_TESSELLATION_NORMAL_BUMP,
+       "BUMP",
+       0,
+       "Bump",
+       "Shade the displaced surface using the material bump mapping"},
+      {SHD_TESSELLATION_NORMAL_GEOMETRY,
+       "GEOMETRY",
+       0,
+       "Geometry",
+       "Recompute the normal from the tessellated and displaced geometry"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, mode_items);
+  RNA_def_property_ui_text(prop, "Mode", "How the subdivision level of each edge is chosen");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "normal_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, normal_items);
+  RNA_def_property_ui_text(prop, "Normal", "Normal used to shade the tessellated surface");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_render_texture(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem render_texture_items[] = {
+      {-1, "NONE", 0, "None", "Do not sample a render texture"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "render_texture", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, render_texture_items);
+  RNA_def_property_enum_default(prop, -1);
+  RNA_def_property_enum_funcs(prop, nullptr, nullptr, "rna_ShaderNodeRenderTexture_itemf");
+  RNA_def_property_ui_text(prop, "Render Texture", "Scene render texture to sample");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem texture_type_items[] = {
+      {IMA_IMAGE_TO_CLOSURE_TEXTURE_2D,
+       "IMAGE_2D",
+       0,
+       "2D Image",
+       "Expose the image as a 2D sampler"},
+      {IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP,
+       "LUT_STRIP_3D",
+       0,
+       "3D LUT Strip",
+       "Convert a horizontal LUT strip into a real 3D texture sampler"},
+      {IMA_IMAGE_TO_CLOSURE_TEXTURE_CUBE_STRIP,
+       "CUBE_STRIP",
+       0,
+       "Cube Strip",
+       "Six square faces in a horizontal +X, -X, +Y, -Y, +Z, -Z strip; native cube sampling"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem texture_size_mode_items[] = {
+      {IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO,
+       "AUTO",
+       0,
+       "Auto",
+       "Infer cubic 3D LUT size from a strip where width = height * height"},
+      {IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL,
+       "MANUAL",
+       0,
+       "Manual",
+       "Use explicit 3D LUT width, height, and depth"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "Image", "");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
+
+  prop = RNA_def_property(srna, "colorspace", PROP_ENUM, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT);
+  RNA_def_property_enum_items(prop, rna_enum_color_space_convert_default_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeImageToClosure_colorspace_get",
+                              "rna_ShaderNodeImageToClosure_colorspace_set",
+                              "rna_ShaderNodeImageToClosure_colorspace_itemf");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Color Space", "Color space in the image file");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_colorspace_update");
+
+  prop = RNA_def_property(srna, "texture_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, texture_type_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeImageToClosure_texture_type_get",
+                              "rna_ShaderNodeImageToClosure_texture_type_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Texture Type", "Sampler texture type exposed by this closure");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "texture_size_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, texture_size_mode_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeImageToClosure_size_mode_get",
+                              "rna_ShaderNodeImageToClosure_size_mode_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Size Mode", "How 3D LUT strip dimensions are determined");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "texture_width", PROP_INT, PROP_NONE);
+  RNA_def_property_int_default(prop, 16);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeImageToClosure_width_get",
+                             "rna_ShaderNodeImageToClosure_width_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_range(prop, 1, 4096, 1, -1);
+  RNA_def_property_ui_text(prop, "Width", "Manual 3D LUT width");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "texture_height", PROP_INT, PROP_NONE);
+  RNA_def_property_int_default(prop, 16);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeImageToClosure_height_get",
+                             "rna_ShaderNodeImageToClosure_height_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_range(prop, 1, 4096, 1, -1);
+  RNA_def_property_ui_text(prop, "Height", "Manual 3D LUT height");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "texture_depth", PROP_INT, PROP_NONE);
+  RNA_def_property_int_default(prop, 16);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeImageToClosure_depth_get",
+                             "rna_ShaderNodeImageToClosure_depth_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_range(prop, 1, 4096, 1, -1);
+  RNA_def_property_ui_text(prop, "Depth", "Manual 3D LUT depth");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "interpolation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, sh_tex_prop_interpolation_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeImageToClosure_interpolation_get",
+                              "rna_ShaderNodeImageToClosure_interpolation_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Interpolation", "Texture interpolation");
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "extension", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, prop_image_extension);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeImageToClosure_extension_get",
+                              "rna_ShaderNodeImageToClosure_extension_set",
+                              nullptr);
+  RNA_def_property_ui_text(
+      prop, "Extension", "How the image is extrapolated past its original bounds");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_IMAGE);
+  RNA_def_property_update(
+      prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+}
+
+static void def_sh_outline_control(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem combine_items[] = {
+      {0, "LEGACY", 0, "Original", "Keep the original ID boundary detection"},
+      {1, "DEPTH", 0, "ID and Depth", "Keep ID boundaries only where depth also detects an edge"},
+      {2,
+       "NORMAL",
+       0,
+       "ID and Normal",
+       "Keep ID boundaries only where normals also detect an edge"},
+      {3,
+       "DEPTH_OR_NORMAL",
+       0,
+       "ID and (Depth or Normal)",
+       "Keep ID boundaries where depth or normals detect an edge"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem priority_items[] = {
+      {0, "LEGACY", 0, "Original", "Keep the original edge width selection"},
+      {1, "ID", 0, "Prefer ID", "Use the ID width when that edge contributes"},
+      {2, "DEPTH", 0, "Prefer Depth", "Use the depth width when that edge contributes"},
+      {3, "NORMAL", 0, "Prefer Normal", "Use the normal width when that edge contributes"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "id_combine", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, combine_items);
+  RNA_def_property_ui_text(prop,
+                           "ID Combine",
+                           "Conditions required for an ID boundary; independent depth and normal "
+                           "widths remain available");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "edge_priority", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, priority_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Edge Priority",
+      "Preferred width at a detected pixel; does not change neighboring line expansion");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_render_info(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  RNA_def_struct_ui_text(
+      srna,
+      "Render Info Node",
+      "Retrieve Eevee render dimensions, sample information, and normalized fragment coordinates");
+}
+
+static void def_sh_world_to_tangent(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderWorldToTangent", "storage");
+
+  prop = RNA_def_property(srna, "uv_map", PROP_STRING, PROP_NONE);
+  RNA_def_property_ui_text(prop, "UV Map", "UV map used to define the tangent basis");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_basis_transform(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem direction_items[] = {
+      {SHD_BASIS_TRANSFORM_DIRECTION_TO,
+       "TO_BASIS",
+       0,
+       "To Basis",
+       "Convert the input into the coordinates of the custom basis"},
+      {SHD_BASIS_TRANSFORM_DIRECTION_FROM,
+       "FROM_BASIS",
+       0,
+       "From Basis",
+       "Convert the input from the custom basis back into the surrounding space"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem basis_input_items[] = {
+      {SHD_BASIS_TRANSFORM_INPUT_XYZ,
+       "XYZ",
+       0,
+       "XYZ",
+       "Use all three input axes directly"},
+      {SHD_BASIS_TRANSFORM_INPUT_XY,
+       "XY",
+       0,
+       "XY",
+       "Build the basis from X and Y axes, deriving Z from their cross product"},
+      {SHD_BASIS_TRANSFORM_INPUT_XZ,
+       "XZ",
+       0,
+       "XZ",
+       "Build the basis from X and Z axes, deriving Y from their cross product"},
+      {SHD_BASIS_TRANSFORM_INPUT_YZ,
+       "YZ",
+       0,
+       "YZ",
+       "Build the basis from Y and Z axes, deriving X from their cross product"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem fallback_items[] = {
+      {SHD_BASIS_TRANSFORM_FALLBACK_PASS_THROUGH,
+       "PASS_THROUGH",
+       0,
+       "Pass Through",
+       "Return the input vector unchanged when the basis is invalid"},
+      {SHD_BASIS_TRANSFORM_FALLBACK_ZERO,
+       "ZERO",
+       0,
+       "Zero",
+       "Return a zero vector when the basis is invalid"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem vector_type_items[] = {
+      {SHD_VECT_TRANSFORM_TYPE_POINT,
+       "POINT",
+       0,
+       "Point",
+       "Transform a point and include the Origin input"},
+      {SHD_VECT_TRANSFORM_TYPE_VECTOR,
+       "VECTOR",
+       0,
+       "Vector",
+       "Transform a direction vector without applying the Origin input"},
+      {SHD_VECT_TRANSFORM_TYPE_NORMAL,
+       "NORMAL",
+       0,
+       "Normal",
+       "Transform a normal vector using the normal-specific basis conversion"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderBasisTransform", "storage");
+
+  prop = RNA_def_property(srna, "direction", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "direction");
+  RNA_def_property_enum_items(prop, direction_items);
+  RNA_def_property_ui_text(prop, "Direction", "Which way to transform relative to the custom basis");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "vector_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "vector_type");
+  RNA_def_property_enum_items(prop, vector_type_items);
+  RNA_def_property_ui_text(prop, "Type", "How the input should be interpreted during the transform");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "basis_input", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "basis_input");
+  RNA_def_property_enum_items(prop, basis_input_items);
+  RNA_def_property_ui_text(prop, "Basis Input", "Which axis inputs are used to construct the basis");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "orthonormalize", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "orthonormalize", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Orthonormalize",
+      "Normalize and orthogonalize the basis before transforming, ignoring axis scale");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "fallback", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "fallback");
+  RNA_def_property_enum_items(prop, fallback_items);
+  RNA_def_property_ui_text(prop, "Fallback", "Output to use when the basis axes do not form a valid transform");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void def_sh_shader_info(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem shadow_mode_items[] = {
+      {SHD_SHADER_INFO_SHADOW_TEMPORAL,
+       "TEMPORAL",
+       0,
+       "Built-in",
+       "Use Eevee's built-in shadow evaluation. PCF Radius -1 inherits the light's Filter "
+       "for shadow maps. For hardware shadows, only positive values enable the material filter"},
+      {SHD_SHADER_INFO_SHADOW_SOFT_FILTERED,
+       "SOFT_FILTERED",
+       0,
+       "Soft Filtered",
+       "Use native Eevee shadow ray tracing with the light's Filter and the node's Shadow Samples; "
+       "this is filtered sampling, not blocker-search PCSS"},
+      {SHD_SHADER_INFO_SHADOW_PCSS,
+       "PCSS",
+       0,
+       "PCSS",
+       "Search for blockers to estimate a contact-hardening penumbra. PCF Radius sets the "
+       "upper limit of the automatic penumbra radius in shadow-map texels"},
+      RNA_ENUM_ITEM_SEPR,
+      {SHD_SHADER_INFO_SHADOW_HARD, "HARD", 0, "Hard Shadow Map", "One virtual shadow-map depth comparison"},
+      {SHD_SHADER_INFO_SHADOW_PCF,
+       "PCF",
+       0,
+       "PCF (Fixed Radius)",
+       "Filter shadow-map depth comparisons with a fixed radius"},
+      {SHD_SHADER_INFO_SHADOW_VSM, "VSM", 0, "Variance (VSM)", "Estimate visibility using two filtered depth moments"},
+      {SHD_SHADER_INFO_SHADOW_VSSM, "VSSM", 0, "Variance Soft (VSSM)", "Estimate blocker depth and visibility using depth moments"},
+      {SHD_SHADER_INFO_SHADOW_MSM, "MSM", 0, "Four Moments (MSM)", "Estimate visibility using four filtered depth moments"},
+      {SHD_SHADER_INFO_SHADOW_CHS, "CHS", 0, "Contact Hardening (CHS)", "Contact-hardening depth comparisons with world-space extent and multiscale shadow tiles"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "shadow_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, shadow_mode_items);
+  RNA_def_property_enum_default(prop, SHD_SHADER_INFO_SHADOW_TEMPORAL);
+  RNA_def_property_ui_text(prop, "Shadow Mode", "How the Shadow output is evaluated");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "stable_shadow_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "custom2");
+  RNA_def_property_range(prop, 1, 32);
+  RNA_def_property_ui_range(prop, 1, 32, 1, 3);
+  RNA_def_property_ui_text(
+      prop, "Shadow Samples", "Shadow rays or filter samples per shading evaluation");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderShaderInfo", "storage");
+
+  prop = RNA_def_property(srna, "use_smooth_self_shadow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "flag", SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop,
+                           "Smooth Self Shadow Boundary",
+                           "Use the shading normal to shape the self-shadow boundary in the "
+                           "Shadow and Self Shadow outputs while retaining geometric occlusion");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "lightgroup_id", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeShaderInfo_lightgroup_id_get",
+                             "rna_ShaderNodeShaderInfo_lightgroup_id_set",
+                             nullptr);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_ui_text(
+      prop,
+      "Lightgroup",
+      "Only lights assigned to the same numeric lightgroup contribute to Shader Info; "
+      "a value of 0 matches only lights in group 0");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
+static void rna_def_principled_npr_ramp_point(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "ShaderNodePrincipledNPRRampPoint", nullptr);
+  RNA_def_struct_sdna(srna, "NodePrincipledNPRRampPoint");
+  RNA_def_struct_path_func(srna, "rna_PrincipledNPRRampPoint_path");
+  RNA_def_struct_ui_text(srna, "NPR Ramp Point", "Stable-identity NPR color mapping anchor");
+
+  PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_PrincipledNPRRampPoint_name_get",
+                                "rna_PrincipledNPRRampPoint_name_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_struct_name_property(srna, prop);
+  RNA_def_property_ui_text(
+      prop, "Identifier", "Persistent point identity, independent of position");
+
+  prop = RNA_def_property(srna, "identifier", PROP_INT, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Identifier", "Persistent point identity; never reused after deletion");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "enabled", 1);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Enabled", "Whether this point participates in mapping");
+
+  prop = RNA_def_property(srna, "color", PROP_FLOAT, PROP_COLOR);
+  RNA_def_property_array(prop, 4);
+  RNA_def_property_ui_text(prop, "Color", "Scene-linear color; alpha controls mapping influence");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_PrincipledNPRRampPoint_update");
+
+  prop = RNA_def_property(srna, "position", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Position", "Color anchor; 0.5 is the Lambert terminator in Full Range");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_PrincipledNPRRampPoint_update");
+
+  prop = RNA_def_property(srna, "offset", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, -0.5f, 0.5f);
+  RNA_def_property_ui_text(
+      prop, "Boundary Offset", "Offset the transition from the previous sorted color");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_PrincipledNPRRampPoint_update");
+
+  prop = RNA_def_property(srna, "softness", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(
+      prop, "Softness Multiplier", "Multiply global softness for the incoming transition");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_PrincipledNPRRampPoint_update");
+}
+
+static void def_sh_npr_rim(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem modes[] = {
+      {0, "FRESNEL", 0, "Fresnel", "Normal and view-angle rim"},
+      {1, "DEPTH", 0, "Depth", "Screen-space depth discontinuity rim"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "rim_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, modes);
+  RNA_def_property_ui_text(prop, "Mode", "Rim calculation method");
+  RNA_def_property_translation_context(prop, "NPR");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+}
+
+static void def_sh_principled_npr(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem diffuse_mapping_items[] = {
+      {SHD_PRINCIPLED_NPR_DIFFUSE_SIMPLE,
+       "SIMPLE",
+       0,
+       "Simple",
+       "Map the lighting coordinate between Shadow Color and Lit Color"},
+      {SHD_PRINCIPLED_NPR_DIFFUSE_RAMP,
+       "RAMP",
+       0,
+       "Color Ramp",
+       "Map the lighting coordinate through an embedded color ramp"},
+      {SHD_PRINCIPLED_NPR_DIFFUSE_DRIVEN_RAMP,
+       "DRIVEN_RAMP",
+       0,
+       "Driven Ramp",
+       "Map through stable Color and Position sockets that can be driven by the node graph"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem specular_mapping_items[] = {
+      {SHD_PRINCIPLED_NPR_SPECULAR_SIMPLE,
+       "SIMPLE",
+       0,
+       "Simple",
+       "Use Highlight Size and Softness to shape the artistic highlight"},
+      {SHD_PRINCIPLED_NPR_SPECULAR_RAMP,
+       "RAMP",
+       0,
+       "Color Ramp",
+       "Map the anisotropic highlight coordinate through an embedded color ramp"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem coordinate_range_items[] = {
+      {SHD_PRINCIPLED_NPR_RANGE_FRONT,
+       "FRONT",
+       0,
+       "Front",
+       "Use the unclamped N dot L coordinate directly"},
+      {SHD_PRINCIPLED_NPR_RANGE_FULL,
+       "FULL",
+       0,
+       "Full Range",
+       "Remap N dot L from -1..1 to 0..1 before subsequent operations"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem color_application_items[] = {
+      {SHD_PRINCIPLED_NPR_COLOR_MULTIPLY,
+       "MULTIPLY",
+       0,
+       "Multiply",
+       "Multiply Base Color by the mapped color, blended by mapped alpha"},
+      {SHD_PRINCIPLED_NPR_COLOR_REPLACE,
+       "REPLACE",
+       0,
+       "Replace",
+       "Replace Base Color with the mapped color, blended by mapped alpha"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem mapping_stage_items[] = {
+      {SHD_PRINCIPLED_NPR_MAPPING_PER_LIGHT,
+       "PER_LIGHT",
+       0,
+       "Per Light",
+       "Map every light coordinate independently before combining colors"},
+      {SHD_PRINCIPLED_NPR_MAPPING_COMBINED,
+       "COMBINED",
+       0,
+       "Combined",
+       "Legacy coordinate or shared-energy aggregation, depending on the saved model"},
+      {SHD_PRINCIPLED_NPR_MAPPING_TOTAL_LIGHTING,
+       "TOTAL_LIGHTING", 0, "Total Lighting",
+      "Sum diffuse lighting before one color map and GGX before highlight shaping (V2)"},
+      {SHD_PRINCIPLED_NPR_MAPPING_MAX_LIGHTING,
+       "MAX_LIGHTING", 0, "Maximum Contribution",
+       "Map maximum diffuse intensity once; smoothly blend light colors and sum GGX highlights"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem shadow_mode_items[] = {
+      {SHD_PRINCIPLED_NPR_SHADOW_NONE,
+       "NONE",
+       0,
+       "None",
+       "Ignore self shadows and shadows cast by other objects"},
+      {SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY,
+       "CAST_ONLY",
+       0,
+       "Cast Only",
+       "Receive shadows cast by other objects while ignoring self shadows"},
+      {SHD_PRINCIPLED_NPR_SHADOW_ALL,
+       "ALL",
+       0,
+       "All",
+       "Receive both self shadows and shadows cast by other objects"},
+      {SHD_PRINCIPLED_NPR_SHADOW_SELF_ONLY,
+       "SELF_ONLY",
+       0,
+       "Self Only",
+       "Receive only shadows cast by this object's own geometry (V2)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem shadow_quality_items[] = {
+      {SHD_SHADER_INFO_SHADOW_TEMPORAL,
+       "BUILT_IN",
+       0,
+       "Built-in",
+       "Use Eevee's built-in shadow sampling"},
+      {SHD_SHADER_INFO_SHADOW_SOFT_FILTERED,
+       "SOFT_FILTERED",
+       0,
+       "Soft Filtered",
+       "Use Shader Info's single-frame filtered shadow classification"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem mapping_interpolation_items[] = {
+      {SHD_PRINCIPLED_NPR_INTERP_LINEAR,
+       "LINEAR",
+       0,
+       "Linear",
+       "Linear transition inside the softness interval"},
+      {SHD_PRINCIPLED_NPR_INTERP_EASE,
+       "EASE",
+       0,
+       "Smooth",
+       "Smooth transition inside the softness interval"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem light_combine_items[] = {
+      {SHD_PRINCIPLED_NPR_LIGHT_ADD,
+       "ADD",
+       0,
+       "Add",
+       "Add light coordinates or mapped HDR colors without clamping the final color"},
+      {SHD_PRINCIPLED_NPR_LIGHT_STRONGEST,
+       "STRONGEST",
+       0,
+       "Strongest",
+       "Use the single light with the strongest scalar contribution"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem driven_interpolation_items[] = {
+      {SHD_PRINCIPLED_NPR_INTERP_CONSTANT,
+       "CONSTANT",
+       0,
+       "Constant",
+       "Keep each stop color until the next stop"},
+      {SHD_PRINCIPLED_NPR_INTERP_LINEAR,
+       "LINEAR",
+       0,
+       "Linear",
+       "Interpolate linearly between adjacent stops"},
+      {SHD_PRINCIPLED_NPR_INTERP_EASE,
+       "EASE",
+       0,
+       "Ease",
+       "Use a smooth eased transition between adjacent stops"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+  RNA_def_struct_sdna_from(srna, "NodeShaderPrincipledNPR", "storage");
+
+  prop = RNA_def_property(srna, "model_version", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_ShaderNodePrincipledNPR_model_version_get", nullptr, nullptr);
+  RNA_def_property_range(prop, 1, 2);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Model Version",
+      "1 is legacy V1; 2 is native NPR V2; upgrade by creating an explicit copy");
+
+  prop = RNA_def_property(srna, "energy_response_version", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "energy_response_version");
+  RNA_def_property_range(prop, 0, 2);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Energy Response Version",
+                           "0 preserves legacy bias; 1 preserves per-light energy response; "
+                           "2 uses unified sum/max lighting. Upgrade by creating an explicit copy");
+
+  static const EnumPropertyItem rim_mode_items[] = {
+      {SHD_PRINCIPLED_NPR_RIM_FRESNEL, "FRESNEL", 0, "Fresnel",
+       "View-normal rim using the existing thickness controls"},
+      {SHD_PRINCIPLED_NPR_RIM_DEPTH, "DEPTH", 0, "Depth",
+       "Depth-difference rim sampled from the HiZ buffer; opaque and binary cutout surfaces only, "
+       "not Blended, fractional Alpha or probe capture"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "rim_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rim_mode_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_RIM_FRESNEL);
+  RNA_def_property_ui_text(prop, "Rim Mode", "Rim construction method (V2)");
+  RNA_def_property_translation_context(prop, "NPR");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  static const EnumPropertyItem highlight_light_shape_items[] = {
+      {SHD_PRINCIPLED_NPR_HIGHLIGHT_DIRECTION, "DIRECTION", 0, "Direction (Fast)",
+       "Evaluate complete GGX once per light direction; roughness controls the lobe, without "
+       "integrating emitter radius or shape"},
+      {SHD_PRINCIPLED_NPR_HIGHLIGHT_INTEGRATED, "INTEGRATED", 0, "Emitter Shape (Advanced)",
+       "Progressively integrate GGX over the finite emitter. More expensive and needs render "
+       "samples to converge; hard remapping is applied to each sample"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "highlight_receive_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "highlight_ignore_shadow", 1);
+  RNA_def_property_ui_text(prop, "Receive Shadows", "Apply shadow visibility to direct highlights without changing diffuse shadows");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "highlight_light_shape", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, highlight_light_shape_items);
+  RNA_def_property_ui_text(prop, "Light Shape", "Finite emitter treatment for direct highlights only");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "shadow_quality", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shadow_quality_items);
+  RNA_def_property_enum_default(prop, SHD_SHADER_INFO_SHADOW_TEMPORAL);
+  RNA_def_property_ui_text(
+      prop, "Shadow Quality", "Sampling quality, independent of the received shadow type");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "shadow_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 32);
+  RNA_def_property_ui_text(prop, "Shadow Samples", "Spatial samples for Soft Filtered shadows");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_all_lights", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_all_lights", 1);
+  RNA_def_property_ui_text(
+      prop, "All Lights", "Include all light groups; disable to use the selected Lightgroup ID");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "mapping_interpolation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, mapping_interpolation_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_INTERP_EASE);
+  RNA_def_property_ui_text(
+      prop, "Transition Curve", "Shared by all three V2 color mapping editors");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  /* The active view is filtered and keyed by persistent ID, not a DNA array collection. */
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+  prop = RNA_def_property(srna, "ramp_points", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ShaderNodePrincipledNPRRampPoint");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ShaderNodePrincipledNPR_ramp_points_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    "rna_ShaderNodePrincipledNPR_ramp_points_length",
+                                    "rna_ShaderNodePrincipledNPR_ramp_points_lookup_int",
+                                    "rna_ShaderNodePrincipledNPR_ramp_points_lookup_string",
+                                    nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Ramp Points", "Active points; persistent ID keys also address suspended points");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_struct_sdna_from(srna, "NodeShaderPrincipledNPR", "storage");
+
+  prop = RNA_def_property(srna, "ramp_point_count", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 2, SHD_PRINCIPLED_NPR_MAX_RAMP_POINTS);
+  RNA_def_property_int_funcs(
+      prop, nullptr, "rna_ShaderNodePrincipledNPR_ramp_point_count_set", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop, "Point Count", "Suspend or restore points without deleting their animation or colors");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "ramp_active_index", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodePrincipledNPR_ramp_active_index_get",
+                             "rna_ShaderNodePrincipledNPR_ramp_active_index_set",
+                             nullptr);
+  RNA_def_property_range(prop, 0, SHD_PRINCIPLED_NPR_MAX_RAMP_POINTS - 1);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop, "Active Point", "Select a point without changing its persistent identity");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, nullptr);
+
+  prop = RNA_def_property(srna, "diffuse_mapping", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, diffuse_mapping_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_DIFFUSE_SIMPLE);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, "rna_ShaderNodePrincipledNPR_diffuse_mapping_set", nullptr);
+  RNA_def_property_ui_text(prop, "Diffuse Mapping", "Source used to map lighting into color");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "specular_mapping", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, specular_mapping_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_SPECULAR_SIMPLE);
+  RNA_def_property_ui_text(prop, "Specular Mapping", "Source used to map highlight shape");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "coordinate_range", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, coordinate_range_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_RANGE_FRONT);
+  RNA_def_property_ui_text(prop, "Coordinate Range", "Initial N dot L coordinate mapping");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "color_application", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, color_application_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_COLOR_MULTIPLY);
+  RNA_def_property_ui_text(prop, "Color Application", "How mapped colors affect Base Color");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "mapping_stage", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, mapping_stage_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, nullptr, "rna_ShaderNodePrincipledNPR_mapping_stage_itemf");
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_MAPPING_PER_LIGHT);
+  RNA_def_property_ui_text(prop, "Mapping Stage", "Whether color mapping runs per light or once");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "shadow_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shadow_mode_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, nullptr, "rna_ShaderNodePrincipledNPR_shadow_mode_itemf");
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_SHADOW_ALL);
+  RNA_def_property_ui_text(prop, "Shadow Mode", "Which classified Eevee shadows are received");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "light_combine", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, light_combine_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_LIGHT_ADD);
+  RNA_def_property_ui_text(prop, "Light Combine", "How multiple direct lights are combined");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "lightgroup_id", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_range(prop, 0, SHD_PRINCIPLED_NPR_LIGHTGROUP_MAX);
+  RNA_def_property_ui_text(
+      prop,
+      "Lightgroup",
+      "Only lights with the same Lightgroup ID affect this material; "
+      "0 matches only lights in group 0 (the default)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "driven_stop_count", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 2, 8);
+  RNA_def_property_int_funcs(
+      prop, nullptr, "rna_ShaderNodePrincipledNPR_driven_stop_count_set", nullptr);
+  RNA_def_property_ui_text(prop, "Stop Count", "Number of visible Driven Ramp stops");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "driven_interpolation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, driven_interpolation_items);
+  RNA_def_property_enum_default(prop, SHD_PRINCIPLED_NPR_INTERP_LINEAR);
+  RNA_def_property_ui_text(prop, "Interpolation", "Interpolation between Driven Ramp stops");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "diffuse_ramp", PROP_POINTER, PROP_NEVER_NULL);
+  RNA_def_property_pointer_sdna(prop, nullptr, "diffuse_ramp");
+  RNA_def_property_struct_type(prop, "ColorRamp");
+  RNA_def_property_ui_text(prop, "Diffuse Ramp", "Lighting-coordinate color mapping ramp");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "specular_ramp", PROP_POINTER, PROP_NEVER_NULL);
+  RNA_def_property_pointer_sdna(prop, nullptr, "specular_ramp");
+  RNA_def_property_struct_type(prop, "ColorRamp");
+  RNA_def_property_ui_text(prop, "Specular Ramp", "Highlight-coordinate color mapping ramp");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+
+  FunctionRNA *func = RNA_def_function(
+      srna, "evaluate_ramp", "rna_ShaderNodePrincipledNPR_evaluate_ramp");
+  RNA_def_function_ui_description(
+      func,
+      "Evaluate the V2 gradient editor analytically, using the same CPU function as its preview");
+  PropertyRNA *parm = RNA_def_float(func,
+                                    "coordinate",
+                                    0.5f,
+                                    -FLT_MAX,
+                                    FLT_MAX,
+                                    "Coordinate",
+                                    "Unclamped lighting coordinate",
+                                    -1.0f,
+                                    1.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_float(func,
+                "coordinate_scale",
+                1.0f,
+                -FLT_MAX,
+                FLT_MAX,
+                "Scale",
+                "Mapping coordinate scale",
+                -10.0f,
+                10.0f);
+  RNA_def_float(func,
+                "coordinate_offset",
+                0.0f,
+                -FLT_MAX,
+                FLT_MAX,
+                "Offset",
+                "Mapping coordinate offset",
+                -1.0f,
+                1.0f);
+  RNA_def_float(func,
+                "global_softness",
+                0.1f,
+                0.0f,
+                FLT_MAX,
+                "Softness",
+                "Global transition softness",
+                0.0f,
+                1.0f);
+  parm = RNA_def_float_color(func,
+                             "color",
+                             4,
+                             nullptr,
+                             -FLT_MAX,
+                             FLT_MAX,
+                             "Color",
+                             "Scene-linear mapped RGBA",
+                             -FLT_MAX,
+                             FLT_MAX);
+  RNA_def_parameter_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
+  RNA_def_function_output(func, parm);
+}
+
+static void def_sh_stencil_value(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem source_items[] = {
+      {0, "STENCIL_SNAPSHOT", 0, "Stencil Snapshot", "Read the immutable native stencil snapshot"},
+      {1,
+       "WRITER_SURFACE",
+       0,
+       "Writer Surface",
+       "Read the nearest enabled stencil writer's reference and linear depth, independently of "
+       "stencil operations"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, source_items);
+  RNA_def_property_enum_default(prop, 0);
+  RNA_def_property_ui_text(prop, "Source", "Data sampled by Stencil Value");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_scene_color(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem scene_source_items[] = {
+      {SHD_SCENE_SOURCE_COLOR,
+       "COLOR",
+       0,
+       "Color",
+       "Sample the resolved Eevee scene color"},
+      {SHD_SCENE_SOURCE_DEPTH,
+       "DEPTH",
+       0,
+       "Depth",
+       "Sample scene depth as linear distance from the camera"},
+      {SHD_SCENE_SOURCE_NORMAL,
+       "NORMAL",
+       0,
+       "Normal",
+       "Sample the Eevee scene normal render pass"},
+      {SHD_SCENE_SOURCE_POSITION,
+       "POSITION",
+       0,
+       "Position",
+       "Sample the Eevee scene world position render pass"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, scene_source_items);
+  RNA_def_property_enum_default(prop, SHD_SCENE_SOURCE_COLOR);
+  RNA_def_property_ui_text(prop, "Source", "Which scene buffer to sample");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_filter_mask_item(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "FilterMaskItem", nullptr);
+  RNA_def_struct_sdna(srna, "NodeFilterMaskItem");
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_pointer_funcs(
+      prop,
+      "rna_NodeFilterMaskItem_object_get",
+      "rna_NodeFilterMaskItem_object_set",
+      nullptr,
+      "rna_NodeFilterMask_renderable_object_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "Object", "Object included in the filter mask list");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeFilterMaskItem_update");
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(
+      prop, "rna_NodeFilterMaskItem_name_get", "rna_NodeFilterMaskItem_name_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "");
+  RNA_def_struct_name_property(srna, prop);
+}
+
+static void npr_field_inputs(StructRNA *srna)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "use_field_inputs", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "curve_flags", 1 << 7);
+  RNA_def_property_flag(prop, PROP_HIDDEN);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_brush_output(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_brush(brna, srna);
+  npr_field_inputs(srna);
+}
+
+static void def_npr_stroke_info(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  npr_field_inputs(srna);
+}
+
+static void def_npr_brush_closure_output(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  /* The field closure has no legacy effect properties or CurveMapping state. */
+  RNA_def_struct_sdna_from(srna, "NodeNPRLine", "storage");
+}
+
+static void def_npr_brush_closure_input(BlenderRNA *brna, StructRNA *srna)
+{
+  RNA_def_struct_sdna_from(srna, "NodeNPRLine", "storage");
+  def_common_zone_input(brna, srna);
+}
+
+static void def_npr_aov(BlenderRNA *brna, StructRNA *srna)
+{
+  def_npr_line_common(brna, srna);
+  static const EnumPropertyItem items[] = {
+    {0, "COLOR", 0, "Color", "Read a color AOV"},
+    {1, "VALUE", 0, "Value", "Read a value AOV"},
+    {0, nullptr, 0, nullptr, nullptr}};
+  npr_line_mode(srna, items);
+}
+
+static void def_sh_foreach_light_input(BlenderRNA *brna, StructRNA *srna)
+{
+  RNA_def_struct_sdna_from(srna, "NodeShaderForeachLightInput", "storage");
+
+  def_common_zone_input(brna, srna);
+}
+
+static void rna_def_sh_foreach_light_item(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "ShaderForeachLightItem", nullptr);
+  RNA_def_struct_ui_text(srna, "For Each Light Item", "");
+  RNA_def_struct_sdna(srna, "NodeShaderForeachLightItem");
+
+  rna_def_node_item_array_socket_item_common(srna, "ShForeachLightItemsAccessor", true);
+}
+
+static void rna_def_sh_foreach_light_output_items(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "NodeShaderForeachLightOutputItems", nullptr);
+  RNA_def_struct_ui_text(srna, "For Each Light Items", "");
+  RNA_def_struct_sdna(srna, "bNode");
+
+  rna_def_node_item_array_new_with_socket_and_name(
+      srna, "ShaderForeachLightItem", "ShForeachLightItemsAccessor");
+  rna_def_node_item_array_common_functions(
+      srna, "ShaderForeachLightItem", "ShForeachLightItemsAccessor");
+}
+
+static void def_sh_foreach_light_output(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  rna_def_sh_foreach_light_item(brna);
+  rna_def_sh_foreach_light_output_items(brna);
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderForeachLightOutput", "storage");
+
+  prop = RNA_def_property(srna, "foreach_light_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "items", "items_num");
+  RNA_def_property_struct_type(prop, "ShaderForeachLightItem");
+  RNA_def_property_ui_text(prop, "Items", "");
+  RNA_def_property_srna(prop, "NodeShaderForeachLightOutputItems");
+
+  prop = RNA_def_property(srna, "active_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_index");
+  RNA_def_property_ui_text(prop, "Active Item Index", "Index of the active item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "active_item", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ShaderForeachLightItem");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_Node_ItemArray_active_get<ShForeachLightItemsAccessor>",
+                                 "rna_Node_ItemArray_active_set<ShForeachLightItemsAccessor>",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_ui_text(prop, "Active Item", "Active for-each-light item");
+  RNA_def_property_update(prop, NC_NODE, nullptr);
+}
+
+static void rna_def_eevee_filter_graph_nodetree(BlenderRNA *brna)
+{
+  StructRNA *srna;
+
+  srna = RNA_def_struct(brna, "EeveeFilterGraphNodeTree", "NodeTree");
+  RNA_def_struct_ui_text(srna,
+                         "Eevee Filter Graph Node Tree",
+                         "Node tree for non-linear Eevee fullscreen filter material graphs");
+  RNA_def_struct_sdna(srna, "bNodeTree");
+  RNA_def_struct_ui_icon(srna, ICON_NODE_COMPOSITING);
+}
+
 static void rna_def_shader_node(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -3845,6 +8558,8 @@ static void rna_def_shader_node(BlenderRNA *brna)
   RNA_def_struct_ui_text(srna, "Shader Node", "Material shader node");
   RNA_def_struct_sdna(srna, "bNode");
   RNA_def_struct_register_funcs(srna, "rna_ShaderNode_register", "rna_Node_unregister", nullptr);
+
+  def_sh_filter_mask_item(brna);
 }
 
 static void rna_def_compositor_node(BlenderRNA *brna)
@@ -4277,6 +8992,20 @@ static void rna_def_node(BlenderRNA *brna)
   RNA_def_property_array(prop, 3);
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_text(prop, "Color", "Custom color of the node body");
+  RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
+
+  prop = RNA_def_property(srna, "use_custom_header_color", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Custom Header Color", "Use a custom color for the node header");
+  RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
+
+  prop = RNA_def_property(srna, "header_color", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Header Color", "Custom color of the node header");
   RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
 
   prop = RNA_def_property(srna, "color_tag", PROP_ENUM, PROP_NONE);
@@ -4735,6 +9464,12 @@ static void rna_def_nodetree(BlenderRNA *brna)
       {NTREE_TEXTURE, "TEXTURE", ICON_TEXTURE, "Texture", "Texture nodes"},
       {NTREE_COMPOSIT, "COMPOSITING", ICON_RENDERLAYERS, "Compositing", "Compositing nodes"},
       {NTREE_GEOMETRY, "GEOMETRY", ICON_GEOMETRY_NODES, "Geometry", "Geometry nodes"},
+      {NTREE_EEVEE_FILTER_GRAPH,
+       "FILTER_GRAPH",
+       ICON_NODE_COMPOSITING,
+       "Filter Graph",
+       "Eevee filter graph nodes"},
+      {NTREE_NPR_LINE, "NPR_LINE", ICON_GREASEPENCIL, "Geometry Lines", "Scene geometry line nodes"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -5188,6 +9923,82 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "NodeSeparateBundle", def_separate_bundle);
   define("NodeInternal", "NodeStoreBundleItem");
 
+
+  /* --- NPR Port Node Definitions --- */
+  define("NodeInternal", "EeveeFilterGraphNodeAOVInput", def_eevee_filter_graph_aov_input);
+  define("NodeInternal", "EeveeFilterGraphNodeAOVOutput", def_eevee_filter_graph_aov_output);
+  define("NodeInternal", "EeveeFilterGraphNodeFilterMaterial", def_eevee_filter_graph_filter_material);
+  define("NodeInternal", "EeveeFilterGraphNodeSceneColor");
+  define("NodeInternal", "NPRLineNodeObjects", def_npr_line_objects);
+  define("NodeInternal", "NPRLineNodeBrush", def_npr_line_brush);
+  define("NodeInternal", "NPRLineNodeBrushInput", def_npr_line_brush);
+  define("NodeInternal", "NPRLineNodeBrushOutput", def_npr_brush_output);
+  define("NodeInternal", "NPRLineNodeBrushClosureInput", def_npr_brush_closure_input);
+  define("NodeInternal", "NPRLineNodeBrushClosureOutput", def_npr_brush_closure_output);
+  define("NodeInternal", "NPRLineNodeSetPosition", def_npr_line_common);
+  define("NodeInternal", "NPRLineNodeStrokeInfo", def_npr_stroke_info);
+  define("NodeInternal", "NPRLineNodeResample", def_npr_line_common);
+  define("NodeInternal", "NPRLineNodeUVMap", def_npr_line_common);
+  define("NodeInternal", "NPRLineNodeColorAttribute", def_npr_line_common);
+  define("NodeInternal", "NPRLineNodeMaterialAOV", def_npr_aov);
+  define("NodeInternal", "NPRLineNodeSettings", def_npr_line_settings);
+  define("NodeInternal", "NPRLineNodeCombine", def_npr_line_combine);
+  define("NodeInternal", "NPRLineNodeOutput", def_npr_line_output);
+  define("NodeInternal", "NPRLineNodeOcclusion", def_npr_line_occlusion);
+  define("NodeInternal", "NPRLineNodeReduction", def_npr_line_reduction);
+  define("NodeInternal", "NPRLineNodeMap", def_npr_line_map);
+  define("NodeInternal", "NPRLineNodeGroup", def_group);
+  define("NodeInternal", "EeveeFilterGraphNodeStageOutput", def_eevee_filter_graph_stage_output);
+  define("ShaderNode", "ShaderNodePrincipledNPR", def_sh_principled_npr);
+  define("ShaderNode", "ShaderNodeNPRSurfaceDiffusion", nullptr);
+  define("ShaderNode", "ShaderNodeNPRRim", def_sh_npr_rim);
+  define("ShaderNode", "ShaderNodeScreenDerivative", def_sh_screen_derivative);
+  define("ShaderNode", "ShaderNodeImageToClosure", def_sh_image_to_closure);
+  define("ShaderNode", "ShaderNodeImageClosureSample", nullptr);
+  define("ShaderNode", "ShaderNodeNPR_ImageSample", def_sh_image_sample);
+  define("ShaderNode", "ShaderNodeForeachLightInput", def_sh_foreach_light_input);
+  define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
+  define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);
+  define("ShaderNode", "ShaderNodeNPR_Input");
+  define("ShaderNode", "ShaderNodeNPR_Output", def_group_output);
+  define("ShaderNode", "ShaderNodeNPR_Refraction");
+  define("ShaderNode", "ShaderNodeOutlineControl", def_sh_outline_control);
+  define("ShaderNode", "ShaderNodeOutputOutlineShell");
+  define("ShaderNode", "ShaderNodeEeveeLightShaderInfo");
+  define("ShaderNode", "ShaderNodeEeveeLightShaderOutput", def_sh_eevee_light_shader_output);
+  define("ShaderNode", "ShaderNodePortalIn", def_sh_portal_in);
+  define("ShaderNode", "ShaderNodePortalOut", def_sh_portal_out);
+  define("ShaderNode", "ShaderNodeRenderTexture", def_sh_render_texture);
+  define("ShaderNode", "ShaderNodeRenderInfo", def_sh_render_info);
+  define("ShaderNode", "ShaderNodeDrawInfo", nullptr);
+  define("ShaderNode", "ShaderNodeStencilValue", def_sh_stencil_value);
+  define("ShaderNode", "ShaderNodeWorldEnvironment");
+  define("ShaderNode", "ShaderNodeLightProbeColor");
+  define("ShaderNode", "ShaderNodePlanarProbe", def_sh_planar_probe);
+  define("ShaderNode", "ShaderNodeWorldToTangent", def_sh_world_to_tangent);
+  define("ShaderNode", "ShaderNodeBasisTransform", def_sh_basis_transform);
+  define("ShaderNode", "ShaderNodeSdfPrimitive", def_sh_sdf_primitive);
+  define("ShaderNode", "ShaderNodeSdfOp", def_sh_sdf_op);
+  define("ShaderNode", "ShaderNodeSdfVectorOp", def_sh_sdf_vector_op);
+  define("ShaderNode", "ShaderNodeCurvature", def_sh_curvature);
+  define("ShaderNode", "ShaderNodeShaderInfo", def_sh_shader_info);
+  define("ShaderNode", "ShaderNodeNPRLightInfo", def_sh_light_info);
+  define("ShaderNode", "ShaderNodeFilterObjectMask", def_sh_filter_object_mask);
+  define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_filter_object_info);
+  define("ShaderNode", "ShaderNodeGLSLFunction", def_sh_glsl_function);
+  define("ShaderNode", "ShaderNodeScriptExpression", def_sh_script_expression);
+  define("ShaderNode", "ShaderNodeScreenspaceInfo");
+  define("ShaderNode", "ShaderNodeSceneColor", def_sh_scene_color);
+  define("ShaderNode", "ShaderNodeInputAOV", def_sh_input_aov);
+  define("ShaderNode", "ShaderNodeOutputFilter", def_sh_output_filter);
+  define("ShaderNode", "ShaderNodeParallax", def_sh_parallax);
+  define("ShaderNode", "ShaderNodeTessellationControl", def_sh_tessellation_control);
+  define("ShaderNode", "ShaderNodeTwirl");
+  define("ShaderNode", "ShaderNodeWaterRipples", def_sh_water_ripples);
+  define("ShaderNode", "ShaderNodeTexHexagon", def_sh_tex_hexagon);
+  define("ShaderNode", "ShaderNodeOKLabColorRamp", def_colorramp);
+  define("CompositorNode", "CompositorNodeLUT", def_cmp_lut);
+
   /* Node group types are currently defined for each tree type individually. */
 
   /* clang-format on */
@@ -5195,6 +10006,7 @@ static void rna_def_nodes(BlenderRNA *brna)
 
 void RNA_def_nodetree(BlenderRNA *brna)
 {
+  rna_def_principled_npr_ramp_point(brna);
   rna_def_node_panel_state(brna);
   rna_def_node(brna);
   rna_def_node_internal_link(brna);
@@ -5210,6 +10022,44 @@ void RNA_def_nodetree(BlenderRNA *brna)
   rna_def_nodetree(brna);
 
   rna_def_composite_nodetree(brna);
+  rna_def_eevee_filter_graph_nodetree(brna);
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NPRLineNodeTree", "NodeTree");
+    RNA_def_struct_ui_text(srna, "Geometry Lines", "Scene-wide geometry line node tree");
+    RNA_def_struct_sdna(srna, "bNodeTree");
+    RNA_def_struct_ui_icon(srna, ICON_GREASEPENCIL);
+    PropertyRNA *prop = RNA_def_property(srna, "preview_solo_node", PROP_INT, PROP_NONE);
+    RNA_def_property_int_funcs(prop,
+                               "rna_NPRLineTree_preview_solo_node_get",
+                               "rna_NPRLineTree_preview_solo_node_set",
+                               nullptr);
+    RNA_def_property_range(prop, 0, INT_MAX);
+    RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+    RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+    RNA_def_property_ui_text(prop, "Solo Preview", "Temporarily isolate a line rule in the viewport only");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, nullptr);
+    prop = RNA_def_property(srna, "show_performance", PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_funcs(prop, "rna_NPRLineTree_timing_get", "rna_NPRLineTree_timing_set");
+    RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_NO_DEG_UPDATE);
+    RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+    RNA_def_property_ui_text(prop, "Line Timings", "Show CPU stage timings and drawing submission costs without blocking for GPU readback");
+    prop = RNA_def_property(srna, "performance_info", PROP_STRING, PROP_NONE);
+    RNA_def_property_string_funcs(prop, "rna_NPRLineTree_timing_info_get", "rna_NPRLineTree_timing_info_length", nullptr);
+    RNA_def_property_clear_flag(prop, PROP_EDITABLE | PROP_ANIMATABLE);
+    RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+    FunctionRNA *func = RNA_def_function(srna, "preview_pixels", "rna_NPRLineTree_preview_pixels");
+    RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_REPORTS);
+    RNA_def_function_ui_description(func, "Draw a disposable brush scene without changing Render Result");
+    PropertyRNA *parm = RNA_def_pointer(func, "scene", "Scene", "Scene", "Disposable local preview scene");
+    RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+    parm = RNA_def_int(func, "width", 320, 16, 4160, "Width", "Local scene width in pixels", 16, 4160);
+    RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+    parm = RNA_def_int(func, "height", 128, 16, 1024, "Height", "Local scene height in pixels", 16, 1024);
+    RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+    parm = RNA_def_float_array(func, "pixels", 1, nullptr, -FLT_MAX, FLT_MAX, "Pixels", "Linear premultiplied RGBA", -FLT_MAX, FLT_MAX);
+    RNA_def_parameter_flags(parm, PROP_DYNAMIC, PARM_OUTPUT);
+  }
+
   rna_def_shader_nodetree(brna);
   rna_def_texture_nodetree(brna);
   rna_def_geometry_nodetree(brna);

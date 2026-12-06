@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 
 #include "MEM_guardedalloc.h"
 
@@ -33,12 +34,17 @@
 #include "BKE_scene.hh"
 #include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
+#include "BKE_text.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
+#include "BLI_string_utils.hh"
+#include "BLI_set.hh"
 #include "BLI_utildefines.hh"
 
 #include "BLT_translation.hh"
@@ -76,6 +82,7 @@
 #include "NOD_composite.hh"
 #include "NOD_geometry.hh"
 #include "NOD_shader.h"
+#include "NOD_shader_glsl_bundle.hh"
 #include "NOD_socket.hh"
 #include "NOD_texture.h"
 #include "node_intern.hh" /* own include */
@@ -270,7 +277,9 @@ void ED_node_set_active(
              SH_NODE_OUTPUT_MATERIAL,
              SH_NODE_OUTPUT_WORLD,
              SH_NODE_OUTPUT_LIGHT,
-             SH_NODE_OUTPUT_LINESTYLE))
+             SH_NODE_EEVEE_LIGHT_SHADER_OUTPUT,
+             SH_NODE_OUTPUT_LINESTYLE,
+             SH_NODE_OUTPUT_OUTLINE_SHELL))
     {
       for (bNode *node_iter : ntree->all_nodes()) {
         if (node_iter->type_legacy == node->type_legacy) {
@@ -972,6 +981,99 @@ void remap_node_pairing(bNodeTree &dst_tree, const Map<const bNode *, bNode *> &
   }
 }
 
+static bool is_shader_portal_in_node(const bNode &node)
+{
+  return node.type_legacy == SH_NODE_PORTAL_IN && node.storage != nullptr;
+}
+
+static bool is_shader_portal_out_node(const bNode &node)
+{
+  return node.type_legacy == SH_NODE_PORTAL_OUT && node.storage != nullptr;
+}
+
+static NodeShaderPortal &shader_portal_storage(bNode &node)
+{
+  return *static_cast<NodeShaderPortal *>(node.storage);
+}
+
+static const NodeShaderPortal &shader_portal_storage(const bNode &node)
+{
+  return *static_cast<const NodeShaderPortal *>(node.storage);
+}
+
+static StringRefNull shader_portal_name(const bNode &node)
+{
+  return StringRefNull(static_cast<const NodeShaderPortal *>(node.storage)->name);
+}
+
+void remap_shader_portal_pairing(bNodeTree &dst_tree,
+                                 const Map<const bNode *, bNode *> &node_map)
+{
+  /* Portal In names are the source-side identity. Every copied input must be unique in the
+   * destination tree, even when the user copied only one side of a pair. Otherwise the copied
+   * input would invalidate the original pair by creating a duplicate name. */
+  for (const auto &item : node_map.items()) {
+    if (!is_shader_portal_in_node(*item.key) || !is_shader_portal_in_node(*item.value)) {
+      continue;
+    }
+    const StringRefNull source_name = shader_portal_name(*item.key);
+    if (source_name.is_empty()) {
+      continue;
+    }
+    /* The Portal In copy callback may have assigned a generic name for a same-tree copy. */
+    NodeShaderPortal &storage = shader_portal_storage(*item.value);
+    STRNCPY(storage.name, source_name.c_str());
+    BLI_uniquename_cb(
+        [&](const StringRefNull name) {
+          for (const bNode &node : dst_tree.nodes) {
+            if (&node != item.value && is_shader_portal_in_node(node) &&
+                shader_portal_name(node) == name)
+            {
+              return true;
+            }
+          }
+          return false;
+        },
+        "Portal",
+        '.',
+        storage.name);
+  }
+
+  for (const auto &item : node_map.items()) {
+    if (!is_shader_portal_out_node(*item.key) || !is_shader_portal_out_node(*item.value)) {
+      continue;
+    }
+    const NodeShaderPortal &source_storage = shader_portal_storage(*item.key);
+    NodeShaderPortal &destination_storage = shader_portal_storage(*item.value);
+    /* Do not query the destination topology cache here: while the copied nodes still have their
+     * authored names, duplicate names intentionally invalidate that cache. Match the source
+     * Portal Out to the copied Portal In by the source-name relation in the node map instead. */
+    const bNode *source_input = nullptr;
+    for (const auto &candidate : node_map.items()) {
+      if (!is_shader_portal_in_node(*candidate.key) ||
+          shader_portal_name(*candidate.key) != StringRefNull(source_storage.name))
+      {
+        continue;
+      }
+      if (source_input != nullptr) {
+        /* Multiple source inputs with the same name are already invalid, so do not guess which
+         * one a copied output should target. */
+        source_input = nullptr;
+        break;
+      }
+      source_input = candidate.key;
+    }
+    if (source_input != nullptr) {
+      if (bNode *destination_input = node_map.lookup_default(source_input, nullptr)) {
+        STRNCPY(destination_storage.name, shader_portal_name(*destination_input).c_str());
+        continue;
+      }
+    }
+    /* Keep an unmatched Portal Out's authored name and type. It will remain unresolved until the
+     * user supplies a matching Portal In. */
+  }
+}
+
 static wmOperatorStatus node_duplicate_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
@@ -1074,6 +1176,7 @@ static wmOperatorStatus node_duplicate_exec(bContext *C, wmOperator *op)
       const_node_map.add(item.key, item.value);
     }
     remap_node_pairing(*ntree, const_node_map);
+    remap_shader_portal_pairing(*ntree, const_node_map);
   }
 
   /* Deselect old nodes, select the copies instead. */
@@ -1963,6 +2066,388 @@ void NODE_OT_shader_script_update(wmOperatorType *ot)
   ot->poll = node_shader_script_update_poll;
 
   /* flags */
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLSL Function Refresh
+ * \{ */
+
+static bool node_tree_contains_node(const bNodeTree &ntree, const bNode &node)
+{
+  for (const bNode *tree_node = static_cast<const bNode *>(ntree.nodes.first());
+       tree_node != nullptr;
+       tree_node = tree_node->next)
+  {
+    if (tree_node == &node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static std::string node_glsl_function_socket_signature(const bNode &node)
+{
+  std::string signature;
+  auto append_sockets = [&](const ListBase &sockets, const char direction) {
+    for (const bNodeSocket *socket = static_cast<const bNodeSocket *>(sockets.first_);
+         socket != nullptr;
+         socket = socket->next)
+    {
+      signature.push_back(direction);
+      signature.push_back(':');
+      signature.append(socket->identifier);
+      signature.push_back(':');
+      signature.append(socket->idname);
+      signature.push_back(':');
+      signature.append(socket->name);
+      signature.push_back(':');
+      signature.append(std::to_string(socket->type));
+      signature.push_back(':');
+      signature.append(std::to_string(socket->flag & SOCK_HIDE_VALUE));
+      signature.push_back(';');
+    }
+  };
+
+  append_sockets(node.inputs, 'I');
+  append_sockets(node.outputs, 'O');
+  return signature;
+}
+
+static bool node_glsl_function_context_get(bContext *C,
+                                           bNodeTree **r_ntree,
+                                           PointerRNA *r_nodeptr,
+                                           bNode **r_node)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  PointerRNA nodeptr = CTX_data_pointer_get_type(C, "node", RNA_ShaderNodeGLSLFunction);
+
+  bNodeTree *ntree = nullptr;
+  bNode *node = nullptr;
+  if (nodeptr.data) {
+    ntree = id_cast<bNodeTree *>(nodeptr.owner_id);
+    node = static_cast<bNode *>(nodeptr.data);
+    if (snode && snode->edittree && node_tree_contains_node(*snode->edittree, *node)) {
+      ntree = snode->edittree;
+    }
+  }
+  else if (snode && snode->edittree) {
+    ntree = snode->edittree;
+    node = bke::node_get_active(*snode->edittree);
+    if (node != nullptr && node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+      nodeptr = RNA_pointer_create_discrete(&ntree->id, RNA_ShaderNodeGLSLFunction, node);
+    }
+  }
+
+  if (node == nullptr || ntree == nullptr || node->type_legacy != SH_NODE_GLSL_FUNCTION) {
+    return false;
+  }
+
+  *r_ntree = ntree;
+  *r_nodeptr = nodeptr;
+  *r_node = node;
+  return true;
+}
+
+static bool node_glsl_function_refresh_poll(bContext *C)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  return node_glsl_function_context_get(C, &ntree, &nodeptr, &node) && ED_operator_node_editable(C);
+}
+
+static void node_glsl_function_refresh_node(Main &bmain, bNodeTree &ntree, bNode &node)
+{
+  const std::string old_socket_signature = node_glsl_function_socket_signature(node);
+
+  if (NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node.storage)) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+    data->signature_hash = 0;
+  }
+
+  BKE_ntree_update_tag_node_property(&ntree, &node);
+  nodes::update_node_declaration_and_sockets(ntree, node);
+  if (old_socket_signature != node_glsl_function_socket_signature(node) &&
+      GS(ntree.id.name) == ID_NT)
+  {
+    ntree.tree_interface.tag_items_changed_generic();
+  }
+  BKE_main_ensure_invariants(bmain, ntree.id);
+}
+
+static wmOperatorStatus node_glsl_function_refresh_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  bool source_changed = false;
+  std::string error;
+  if (!node_shader_glsl_function_code_source_ensure(
+        *CTX_data_main(C), *node, source_changed, error))
+  {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  if (!node_shader_glsl_function_refresh_text_users(*CTX_data_main(C), *ntree, *node, error))
+  {
+    if (!error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+    }
+    return OPERATOR_CANCELLED;
+  }
+  if (source_changed) {
+    WM_event_add_notifier(C, NC_TEXT | NA_EDITED, node->id);
+  }
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, nullptr);
+
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_new_text_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  if (node->id != nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  bool changed = false;
+  std::string error;
+  if (!node_shader_glsl_function_code_source_ensure(
+        *CTX_data_main(C), *node, changed, error))
+  {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  node_glsl_function_refresh_node(*CTX_data_main(C), *ntree, *node);
+
+  WM_event_add_notifier(C, NC_TEXT | NA_ADDED, node->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_toggle_code_mode_exec(bContext *C,
+                                                                  wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+  if (data == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  const bool enter_code_mode = (data->flags & SHD_GLSL_FUNCTION_CODE_MODE) == 0;
+  if (enter_code_mode && data->source_mode == SHD_GLSL_FUNCTION_SOURCE_INTERNAL) {
+    const bool created_text = node->id == nullptr;
+    bool changed = false;
+    std::string error;
+    if (!node_shader_glsl_function_code_source_ensure(
+          *CTX_data_main(C), *node, changed, error))
+    {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+      return OPERATOR_CANCELLED;
+    }
+    if (changed) {
+      node_glsl_function_refresh_node(*CTX_data_main(C), *ntree, *node);
+      WM_event_add_notifier(
+          C, NC_TEXT | (created_text ? NA_ADDED : NA_EDITED), node->id);
+    }
+  }
+
+  SET_FLAG_FROM_TEST(data->flags, enter_code_mode, SHD_GLSL_FUNCTION_CODE_MODE);
+  BKE_ntree_update_tag_node_property(ntree, node);
+  nodes::update_node_declaration_and_sockets(*ntree, *node);
+  BKE_main_ensure_invariants(*CTX_data_main(C), ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_make_internal_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+  if (data == nullptr || data->source_mode != SHD_GLSL_FUNCTION_SOURCE_EXTERNAL) {
+    return OPERATOR_CANCELLED;
+  }
+
+  std::string source;
+  std::string error;
+  if (!node_shader_glsl_function_source_get(*node, source, error)) {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+
+  char function_name[sizeof(data->function_name)];
+  STRNCPY(function_name, data->function_name);
+  const char *text_name = data->filepath[0] != '\0' ? BLI_path_basename(data->filepath) :
+                                                      DATA_("GLSL Function.glsl");
+  Text *text = BKE_text_add(CTX_data_main(C), text_name);
+  BKE_text_write(text, source.c_str(), int(source.size()));
+
+  PropertyRNA *source_mode_prop = RNA_struct_find_property(&nodeptr, "source_mode");
+  PropertyRNA *script_prop = RNA_struct_find_property(&nodeptr, "script");
+  PropertyRNA *function_prop = RNA_struct_find_property(&nodeptr, "function_name");
+  if (source_mode_prop == nullptr || script_prop == nullptr || function_prop == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  RNA_property_enum_set(&nodeptr, source_mode_prop, SHD_GLSL_FUNCTION_SOURCE_INTERNAL);
+  RNA_property_update(C, &nodeptr, source_mode_prop);
+  RNA_property_pointer_set(&nodeptr, script_prop, RNA_id_pointer_create(&text->id), nullptr);
+  RNA_property_update(C, &nodeptr, script_prop);
+  RNA_property_string_set(&nodeptr, function_prop, function_name);
+  RNA_property_update(C, &nodeptr, function_prop);
+
+  node_glsl_function_refresh_node(*CTX_data_main(C), *ntree, *node);
+  WM_event_add_notifier(C, NC_TEXT | NA_ADDED, text);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_reset_defaults_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  std::string error;
+  if (!node_shader_glsl_function_reset_defaults(*node, error)) {
+    if (!error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+    }
+    return OPERATOR_CANCELLED;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*CTX_data_main(C), ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+
+  return OPERATOR_FINISHED;
+}
+
+void NODE_OT_glsl_function_new_text(wmOperatorType *ot)
+{
+  ot->name = "New GLSL Function Text";
+  ot->description = "Create a new Text datablock and assign it to the active GLSL Function node";
+  ot->idname = "NODE_OT_glsl_function_new_text";
+
+  ot->poll = node_glsl_function_refresh_poll;
+  ot->exec = node_glsl_function_new_text_exec;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_function_toggle_code_mode(wmOperatorType *ot)
+{
+  ot->name = "Toggle GLSL Function Code Editor";
+  ot->description = "Switch between node controls and inline GLSL source editing";
+  ot->idname = "NODE_OT_glsl_function_toggle_code_mode";
+  ot->poll = node_glsl_function_refresh_poll;
+  ot->exec = node_glsl_function_toggle_code_mode_exec;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_function_make_internal(wmOperatorType *ot)
+{
+  ot->name = "Convert GLSL Function Source to Internal";
+  ot->description = "Copy the external GLSL source into an internal Text data-block";
+  ot->idname = "NODE_OT_glsl_function_make_internal";
+  ot->poll = node_glsl_function_refresh_poll;
+  ot->exec = node_glsl_function_make_internal_exec;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_function_refresh(wmOperatorType *ot)
+{
+  ot->name = "Refresh GLSL Function Node";
+  ot->description = "Refresh every GLSL Function node using this Text without changing their "
+                    "independent function selections";
+  ot->idname = "NODE_OT_glsl_function_refresh";
+
+  ot->exec = node_glsl_function_refresh_exec;
+  ot->poll = node_glsl_function_refresh_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static wmOperatorStatus node_glsl_bundle_input_exec(bContext *C, wmOperator *op)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  if (!snode || !snode->edittree) {
+    return OPERATOR_CANCELLED;
+  }
+  bNodeTree &tree = *snode->edittree;
+  tree.ensure_topology_cache();
+  bNode *node = tree.node_by_id(RNA_int_get(op->ptr, "node_identifier"));
+  if (!node) {
+    node = bke::node_get_active(tree);
+  }
+  if (!node || !node->is_type("ShaderNodeGLSLFunction"_ustr)) {
+    return OPERATOR_CANCELLED;
+  }
+  const std::string identifier = RNA_string_get(op->ptr, "socket_identifier");
+  const std::string path = RNA_string_get(op->ptr, "member_path");
+  std::string error;
+  if (!nodes::shader_glsl_bundle_create_input(
+          *CTX_data_main(C), tree, *node, identifier, path, error))
+  {
+    BKE_report(op->reports, RPT_ERROR, error.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &tree);
+  return OPERATOR_FINISHED;
+}
+
+void NODE_OT_glsl_bundle_input(wmOperatorType *ot)
+{
+  ot->name = "Create GLSL Input Bundle";
+  ot->idname = "NODE_OT_glsl_bundle_input";
+  ot->description =
+      "Create required fields or explicitly override a GLSL default; changes to a shared source "
+      "bundle affect all its consumers";
+  ot->poll = ED_operator_node_editable;
+  ot->exec = node_glsl_bundle_input_exec;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+  RNA_def_int(ot->srna, "node_identifier", 0, 0, INT_MAX, "Node", "", 0, INT_MAX);
+  RNA_def_string(ot->srna, "socket_identifier", nullptr, 0, "Input", "Bundle input identifier");
+  RNA_def_string(
+      ot->srna, "member_path", nullptr, 0, "Override", "Optional member path to override");
+}
+
+void NODE_OT_glsl_function_reset_defaults(wmOperatorType *ot)
+{
+  ot->name = "Reset GLSL Function Parameters";
+  ot->description = "Reset GLSL Function parameters and defines to their declared defaults";
+  ot->idname = "NODE_OT_glsl_function_reset_defaults";
+
+  ot->exec = node_glsl_function_reset_defaults_exec;
+  ot->poll = node_glsl_function_refresh_poll;
+
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 }
 

@@ -46,4 +46,17 @@ struct Sampling {
 
 }  // namespace eevee
 
+/* Value accessors for legacy material GLSL, whose context has no resource-table fields. */
+float eevee_sampling_rng_1D_get(eSamplingDimension dim)
+{
+  [[resource_table]] const eevee::Sampling &sampling = resource_table_get(eevee::Sampling);
+  return sampling.rng_1D_get(dim);
+}
+
+float2 eevee_sampling_rng_2D_get(eSamplingDimension dim)
+{
+  [[resource_table]] const eevee::Sampling &sampling = resource_table_get(eevee::Sampling);
+  return sampling.rng_2D_get(dim);
+}
+
 /** \} */

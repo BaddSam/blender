@@ -13,24 +13,38 @@
  */
 
 #include "BLI_hash_c.hh"
+#include "BLI_listbase.hh"
 #include "BLI_rect.hh"
 #include "BLI_set.hh"
 
+#include "DNA_camera_types.h"
+#include "DNA_layer_types.h"
+
 #include "BKE_compositor.hh"
+#include "BKE_main.hh"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
 #include "BKE_scene.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "GPU_framebuffer.hh"
 #include "GPU_texture.hh"
 
 #include "DRW_render.hh"
+#include "NOD_shader.h"
 #include "RE_pipeline.h"
 
 #include "draw_view_data.hh"
 
 #include "eevee_film.hh"
 #include "eevee_instance.hh"
+#include "eevee_native_postfx_output.hh"
 
 namespace blender::eevee {
+
+static_assert(EEVEE_RENDER_PASS_PRE_FX <= (1u << EEVEE_RENDER_PASS_MAX_BIT),
+              "Film pass iteration must include Pre-FX");
 
 /* -------------------------------------------------------------------- */
 /** \name Arbitrary Output Variables
@@ -43,6 +57,7 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
   aovs_info.display_id = -1;
   aovs_info.display_is_value = false;
   aovs_info.value_len = aovs_info.color_len = 0;
+  aovs_info.sr_nearest = uint4(0);
 
   if (inst_.is_viewport()) {
     /* Viewport case. */
@@ -59,14 +74,23 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
       }
     }
 
-    if (inst_.is_viewport_compositor_used) {
+    /* Material NPR trees can sample AOVs in the rendered viewport, but regular material
+     * dependencies are only known after Film::sync() has initialized the render buffers.
+     * Keep all view-layer AOVs available here so viewport AOV Input matches final render.
+     * Filter graph usage is still tracked by name, but it is not the only viewport AOV user. */
+    const bool request_all_viewport_aovs = true;
+    const bool request_filter_aovs = inst_.filter_materials.uses_aov();
+
+    if (request_all_viewport_aovs || request_filter_aovs || inst_.is_viewport_compositor_used) {
       for (ViewLayerAOV &aov : inst_.view_layer->aovs) {
         /* Already added as a display pass. No need to add again. */
         if (!aovs.is_empty() && aovs.last() == &aov) {
           continue;
         }
 
-        if (passes_used_by_viewport_compositor.contains(aov.name)) {
+        if (request_all_viewport_aovs || inst_.filter_materials.uses_aov_name(aov.name) ||
+            passes_used_by_viewport_compositor.contains(aov.name))
+        {
           aovs.append(&aov);
         }
       }
@@ -89,20 +113,25 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
    * separate passes to avoid collisions when a value AOV precedes a color AOV. */
   for (ViewLayerAOV *aov : aovs) {
     if (aov->type == AOV_TYPE_VALUE) {
-      continue;
+      aovs_info.value_len++;
     }
-    int &index = aovs_info.color_len;
-    aovs_info.hash[index / 4][index % 4] = BLI_hash_string(aov->name);
-    index++;
+    else {
+      aovs_info.color_len++;
+    }
   }
+
+  int color_index = 0;
+  int value_index = 0;
   for (ViewLayerAOV *aov : aovs) {
-    if (aov->type == AOV_TYPE_COLOR) {
-      continue;
-    }
-    int &index = aovs_info.value_len;
-    int combined_index = aovs_info.color_len + index;
+    const bool is_value = (aov->type == AOV_TYPE_VALUE);
+    const int index = is_value ? value_index++ : color_index++;
+
+    /* Value hashes live after all color hashes, so the split must use the final color count. */
+    const int combined_index = is_value ? aovs_info.color_len + index : index;
     aovs_info.hash[combined_index / 4][combined_index % 4] = BLI_hash_string(aov->name);
-    index++;
+    if (aov->flag & AOV_SR_NEAREST) {
+      aovs_info.sr_nearest[combined_index / 32] |= 1u << (combined_index % 32);
+    }
   }
 
   if (!aovs.is_empty()) {
@@ -152,6 +181,57 @@ gpu::Texture *Film::get_aov_texture(ViewLayerAOV *aov)
 
   int index = aov_index + (is_value ? data_.aov_value_id : data_.aov_color_id);
   return accum_tx.layer_view(index);
+}
+
+float *Film::read_native_postfx_output(ViewLayerNativePostFXOutput *output)
+{
+  gpu::Texture *pass_tx = this->get_native_postfx_output_texture(output);
+
+  if (pass_tx == nullptr) {
+    return nullptr;
+  }
+
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+  float *result = static_cast<float *>(GPU_texture_read(pass_tx, GPU_DATA_FLOAT, 0));
+  int channels = 4;
+  const char *chan_id = "RGBA";
+  eNodeSocketDatatype socket_type = SOCK_RGBA;
+  NativePostFXOutputModule::output_render_pass_info(
+      *output, inst_.view_layer, channels, chan_id, socket_type);
+  if (channels == 3) {
+    for (const int px : IndexRange(GPU_texture_width(pass_tx) * GPU_texture_height(pass_tx))) {
+      float3 tmp = *(reinterpret_cast<float3 *>(result + px * 4));
+      *(reinterpret_cast<float3 *>(result) + px) = tmp;
+    }
+  }
+
+  return result;
+}
+
+gpu::Texture *Film::get_native_postfx_output_texture(ViewLayerNativePostFXOutput *output)
+{
+  for (const NativePostFXOutputModule::RuntimeOutput &runtime :
+       inst_.native_postfx_outputs.outputs_get())
+  {
+    if (runtime.data != output) {
+      continue;
+    }
+
+    Texture &accum_tx = runtime.storage_type == PASS_STORAGE_VALUE ? value_accum_tx_ :
+                                                                     color_accum_tx_;
+    const int index = runtime.storage_type == PASS_STORAGE_VALUE ?
+                          data_.native_postfx_value_id + runtime.value_index :
+                          data_.native_postfx_color_id + runtime.color_index;
+    if (index < 0) {
+      return nullptr;
+    }
+
+    accum_tx.ensure_layer_views();
+    return accum_tx.layer_view(index);
+  }
+
+  return nullptr;
 }
 
 /** \} */
@@ -300,6 +380,7 @@ static eViewLayerEEVEEPassType with_light_pass_color_dependencies(eViewLayerEEVE
 
 void Film::init(const int2 &extent, const rcti *output_rect)
 {
+  inst_.geometry_lines.reset_accumulation();
   using namespace math;
 
   Sampling &sampling = inst_.sampling;
@@ -310,6 +391,13 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     const View3DShading &shading = inst_.v3d->shading;
     int update = 0;
     update += assign_if_different(ui_render_pass_, eViewLayerEEVEEPassType(shading.render_pass));
+    if (ui_render_pass_ == EEVEE_RENDER_PASS_STENCIL_VALUE) {
+      if (assign_if_different(ui_stencil_preview_source_, int(shading.stencil_preview_source))) {
+        update++;
+        /* Do not blend labels from different stages, even during interactive reprojection. */
+        data_.use_history = false;
+      }
+    }
     update += assign_if_different(ui_aov_name_, std::string(shading.aov_name));
     if (update) {
       inst_.sampling.reset();
@@ -320,52 +408,118 @@ void Film::init(const int2 &extent, const rcti *output_rect)
 
   /* Compute the passes needed by the viewport compositor. */
   Set<std::string> passes_used_by_viewport_compositor;
+  viewport_compositor_enabled_passes_ = eViewLayerEEVEEPassType(0);
   if (inst_.is_viewport_compositor_used) {
     passes_used_by_viewport_compositor = bke::compositor::get_used_passes(
         scene, inst_.view_layer, bke::compositor::ExecutionMode::Preview);
     viewport_compositor_enabled_passes_ = get_viewport_compositor_enabled_passes(
         passes_used_by_viewport_compositor, inst_.view_layer);
   }
-  else {
-    viewport_compositor_enabled_passes_ = eViewLayerEEVEEPassType(0);
+  const bool pre_fx_requested =
+      (inst_.view_layer->eevee.render_passes & EEVEE_RENDER_PASS_PRE_FX) &&
+      passes_used_by_viewport_compositor.contains(Instance::pre_fx_pass_name);
+  if (assign_if_different(pre_fx_compositor_requested_, pre_fx_requested)) {
+    inst_.sampling.reset();
   }
 
   enabled_categories_ = PassCategory(0);
   init_aovs(passes_used_by_viewport_compositor);
+  nr_mask_aov_ = nullptr;
+  std::string mask_signature = scene.eevee.dlss5_mask_aov;
+  mask_signature += scene.eevee.dlss5_mask_invert ? "!" : ":";
+  for (ViewLayerAOV &aov : inst_.view_layer->aovs) {
+    mask_signature += std::string(aov.name) + std::to_string(aov.type) + std::to_string(aov.flag);
+    if (STREQ(aov.name, scene.eevee.dlss5_mask_aov) && aov.type == AOV_TYPE_VALUE &&
+        !(aov.flag & AOV_CONFLICT))
+    {
+      nr_mask_aov_ = &aov;
+    }
+  }
+  if (assign_if_different(nr_mask_signature_, mask_signature)) {
+    data_.use_history = false;
+    inst_.dlss5.invalidate();
+    if (inst_.is_viewport()) {
+      sampling.reset();
+    }
+  }
+  if (assign_if_different(native_postfx_outputs_hash_,
+                          inst_.native_postfx_outputs.outputs_hash_get()))
+  {
+    sampling.reset();
+  }
 
   {
     /* Enable passes that need to be rendered. */
+    eViewLayerEEVEEPassType needed_passes = eViewLayerEEVEEPassType(0);
     if (inst_.is_viewport()) {
       /* Viewport Case. */
-      eViewLayerEEVEEPassType enabled_passes = eViewLayerEEVEEPassType(
-                                                   inst_.v3d->shading.render_pass) |
-                                               viewport_compositor_enabled_passes_;
+      const eViewLayerEEVEEPassType selected_pass = eViewLayerEEVEEPassType(
+          inst_.v3d->shading.render_pass);
+      const eViewLayerEEVEEPassType scene_enabled_passes = enabled_passes(inst_.view_layer);
+      needed_passes = viewport_compositor_enabled_passes_;
+      if (pre_fx_compositor_requested_) {
+        needed_passes |= EEVEE_RENDER_PASS_COMBINED;
+      }
+
+      if (selected_pass == EEVEE_RENDER_PASS_STENCIL_VALUE) {
+        needed_passes |= EEVEE_RENDER_PASS_COMBINED;
+      }
+      else if (!ELEM(selected_pass,
+                     EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT,
+                     EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET,
+                     EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL) ||
+               (scene_enabled_passes & selected_pass))
+      {
+        needed_passes |= selected_pass;
+      }
 
       if (inst_.overlays_enabled() || inst_.gpencil_engine_enabled()) {
         /* Overlays and Grease Pencil needs the depth for correct compositing.
          * Using the render pass ensure we store the center depth. */
-        enabled_passes |= EEVEE_RENDER_PASS_DEPTH;
-      }
-
-      enabled_passes = with_light_pass_color_dependencies(enabled_passes);
-
-      if (assign_if_different(enabled_passes_, enabled_passes)) {
-        inst_.sampling.reset();
+        needed_passes |= EEVEE_RENDER_PASS_DEPTH;
       }
     }
     else {
       /* Render Case. */
-      enabled_passes_ = enabled_passes(inst_.view_layer);
+      needed_passes = enabled_passes(inst_.view_layer);
     }
 
-    enabled_passes_ = with_light_pass_color_dependencies(enabled_passes_);
+    if (inst_.filter_materials.uses_scene_normal()) {
+      needed_passes |= EEVEE_RENDER_PASS_NORMAL;
+    }
+    if (inst_.filter_materials.uses_scene_depth()) {
+      needed_passes |= EEVEE_RENDER_PASS_DEPTH;
+    }
+    if (inst_.filter_materials.uses_scene_position()) {
+      needed_passes |= EEVEE_RENDER_PASS_POSITION;
+    }
+    if (inst_.filter_materials.uses_cryptomatte_object() &&
+        (inst_.view_layer->cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_OBJECT))
+    {
+      needed_passes |= EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT;
+    }
+
+    needed_passes = with_light_pass_color_dependencies(needed_passes);
 
     /* Filter obsolete passes. */
-    enabled_passes_ &= ~(EEVEE_RENDER_PASS_UNUSED_8 | EEVEE_RENDER_PASS_UNUSED_14);
+    needed_passes &= ~(EEVEE_RENDER_PASS_UNUSED_8 | EEVEE_RENDER_PASS_UNUSED_14);
+
+    if (!scene.eevee.use_outline) {
+      needed_passes &= ~EEVEE_RENDER_PASS_OUTLINE;
+    }
 
     if (scene.r.mode & R_MBLUR) {
       /* Disable motion vector pass if motion blur is enabled. */
-      enabled_passes_ &= ~EEVEE_RENDER_PASS_VECTOR;
+      needed_passes &= ~EEVEE_RENDER_PASS_VECTOR;
+    }
+
+    if (inst_.is_viewport()) {
+      if (assign_if_different(enabled_passes_, needed_passes)) {
+        inst_.sampling.reset();
+      }
+    }
+    else {
+      enabled_passes_ = needed_passes;
     }
   }
   {
@@ -388,7 +542,34 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.extent = int2(BLI_rcti_size_x(output_rect), BLI_rcti_size_y(output_rect));
     data_.offset = int2(output_rect->xmin, output_rect->ymin);
     data_.extent_inv = 1.0f / float2(data_.extent);
+    const bool was_sr = data_.sr_active;
+    const float2 old_ratio = data_.sr_render_ratio;
+    inst_.dlss_sr.init(data_.extent);
+    data_.sr_active = inst_.dlss_sr.active();
+    data_.sr_render_ratio = data_.sr_active ?
+                                float2(inst_.dlss_sr.input_extent()) / float2(data_.extent) :
+                                float2(0.0f);
+    if (was_sr != bool(data_.sr_active) || old_ratio != data_.sr_render_ratio) {
+      data_.use_history = false;
+      inst_.dlss5.invalidate();
+      if (inst_.is_viewport()) {
+        sampling.reset();
+      }
+    }
+    if (data_.sr_active) {
+      if (inst_.is_viewport() && data_.scaling_factor > 1) {
+        /* SR replaces pixel-size rendering, including its minimum sample count. */
+        sampling.init(&scene, 1);
+      }
+      data_.scaling_factor = 1;
+      /* This scales texture gradients, not mip levels. The lower render resolution already
+       * increases derivatives; shrink them to retain the native-resolution texture detail. */
+      data_.texture_lod_bias = math::reduce_min(data_.sr_render_ratio) / 1.5f;
+    }
     data_.render_extent = divide_ceil(data_.extent, int2(data_.scaling_factor));
+    if (data_.sr_active) {
+      data_.render_extent = inst_.dlss_sr.input_extent();
+    }
     /* Panoramic overscan widens each face FOV (see `Camera::sync`). */
     data_.overscan = inst_.camera.is_panoramic() ?
                          0 :
@@ -500,6 +681,10 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.combined_id = (enabled_passes_ & EEVEE_RENDER_PASS_COMBINED) ? 0 : -1;
     /* Depth is in a separate buffer. */
     data_.depth_id = (enabled_passes_ & EEVEE_RENDER_PASS_DEPTH) ? 0 : -1;
+    if (inst_.is_viewport() && inst_.v3d->shading.render_pass == EEVEE_RENDER_PASS_DEPTH) {
+      data_.display_id = data_.depth_id;
+      data_.display_storage_type = PASS_STORAGE_DEPTH;
+    }
 
     data_.color_len = 0;
     data_.value_len = 0;
@@ -545,6 +730,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.shadow_id = pass_index_get(EEVEE_RENDER_PASS_SHADOW);
     data_.ambient_occlusion_id = pass_index_get(EEVEE_RENDER_PASS_AO);
     data_.transparent_id = pass_index_get(EEVEE_RENDER_PASS_TRANSPARENT);
+    outline_id_ = pass_index_get(EEVEE_RENDER_PASS_OUTLINE);
 
     data_.denoising_depth_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_DEPTH);
     data_.denoising_normal_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_NORMAL);
@@ -562,12 +748,64 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.color_len += data_.aov_color_len;
     data_.value_len += data_.aov_value_len;
 
+    data_.native_postfx_color_id = data_.color_len;
+    data_.native_postfx_value_id = data_.value_len;
+    data_.native_postfx_color_len = inst_.native_postfx_outputs.color_len_get();
+    data_.native_postfx_value_len = inst_.native_postfx_outputs.value_len_get();
+    if (data_.native_postfx_color_len > 0 || data_.native_postfx_value_len > 0) {
+      enabled_categories_ |= PASS_CATEGORY_NATIVE_POSTFX;
+    }
+    data_.color_len += data_.native_postfx_color_len;
+    data_.value_len += data_.native_postfx_value_len;
+
+    /* Decide from immutable frame settings, not last frame's effect-module state. */
+    const blender::Camera *camera_data = inst_.camera_eval_object &&
+                                                 inst_.camera_eval_object->type == OB_CAMERA ?
+                                             reinterpret_cast<const blender::Camera *>(
+                                                 inst_.camera_eval_object->data) :
+                                             nullptr;
+    const bool camera_dof = camera_data && (camera_data->dof.flag & CAM_DOF_ENABLED);
+    const bool motion_fx = (scene.r.mode & R_MBLUR) &&
+                           (inst_.view_layer->layflag & SCE_LAY_MOTION_BLUR) &&
+                           (inst_.is_image_render || inst_.is_playback);
+    const bool later_filters =
+        inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD) ||
+        inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE);
+    const bool nr_requested = scene.eevee.dlss5_mode == SCE_EEVEE_DLSSNR &&
+                              scene.eevee.dlss5_intensity != 0.0f;
+    /* Line composition occurs after Film. Keep a stage layer when lines are
+     * requested so Pre-FX includes their raw samples, without camera effects.
+     * Do not inspect the line module's state from the previous frame here. */
+    const bool geometry_lines_requested = scene.eevee.use_geometry_lines &&
+                                          scene.eevee.geometry_line_tree &&
+                                          !inst_.view_layer->eevee.geometry_lines_disabled;
+    const bool alias = (enabled_passes_ & EEVEE_RENDER_PASS_PRE_FX) && !camera_dof && !motion_fx &&
+                       !later_filters && !data_.sr_active && !nr_requested &&
+                       !geometry_lines_requested && !inst_.is_dlss_guide_render &&
+                       (!inst_.is_viewport() ||
+                        ui_render_pass_ != EEVEE_RENDER_PASS_STENCIL_VALUE);
+    if (assign_if_different(pre_fx_alias_combined_, alias)) {
+      sampling.reset();
+    }
+    data_.pre_fx_id = -1;
+    if ((enabled_passes_ & EEVEE_RENDER_PASS_PRE_FX) && !pre_fx_alias_combined_ &&
+        !inst_.is_dlss_guide_render)
+    {
+      data_.pre_fx_id = data_.color_len++;
+      enabled_categories_ |= PASS_CATEGORY_PRE_FX;
+    }
+
     data_.cryptomatte_object_id = pass_index_get(EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT);
     data_.cryptomatte_asset_id = pass_index_get(EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET);
     data_.cryptomatte_material_id = pass_index_get(EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
   }
+  /* Guides use Film metadata for camera/material setup, but never accumulate an image. */
+  if (inst_.is_dlss_guide_render) {
+    return;
+  }
   {
-    int2 weight_extent = (inst_.camera.is_panoramic() || (data_.scaling_factor > 1)) ?
+    int2 weight_extent = (data_.sr_active || inst_.camera.is_panoramic() ||
+                          (data_.scaling_factor > 1)) ?
                              data_.extent :
                              int2(1);
 
@@ -581,6 +819,11 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     reset += depth_tx_.ensure_2d(depth_format, data_.extent);
     reset += combined_tx_.current().ensure_2d(color_format, data_.extent);
     reset += combined_tx_.next().ensure_2d(color_format, data_.extent);
+    reset += combined_output_tx_.ensure_2d(color_format, data_.extent);
+    reset += dummy_outline_tx_.ensure_2d(color_format, int2(1));
+    if (!pre_fx_needs_capture()) {
+      pre_fx_input_tx_.free();
+    }
     /* Two layers, one for nearest sample weight and one for weight accumulation. */
     reset += weight_tx_.current().ensure_2d_array(weight_format, weight_extent, 2);
     reset += weight_tx_.next().ensure_2d_array(weight_format, weight_extent, 2);
@@ -609,6 +852,8 @@ void Film::init(const int2 &extent, const rcti *output_rect)
       color_accum_tx_.clear(float4(0.0f));
       value_accum_tx_.clear(float4(0.0f));
       combined_tx_.current().clear(float4(0.0f));
+      combined_output_tx_.clear(float4(0.0f));
+      dummy_outline_tx_.clear(float4(0.0f));
       weight_tx_.current().clear(float4(0.0f));
       depth_tx_.clear(float4(0.0f));
       cryptomatte_tx_.clear(float4(0.0f));
@@ -619,6 +864,21 @@ void Film::init(const int2 &extent, const rcti *output_rect)
 
 void Film::sync()
 {
+  if (inst_.is_dlss_guide_render) {
+    return;
+  }
+  pre_fx_sample_tx_ = dummy_outline_tx_.gpu_texture();
+  nr_mask_id_ = -1;
+  if (nr_mask_aov_) {
+    const uint hash = BLI_hash_string(nr_mask_aov_->name);
+    for (int i = 0; i < aovs_info.value_len; i++) {
+      const int slot = aovs_info.color_len + i;
+      if (aovs_info.hash[slot / 4][slot % 4] == hash) {
+        nr_mask_id_ = data_.aov_value_id + i;
+        break;
+      }
+    }
+  }
   /* We use a fragment shader for viewport because we need to output the depth.
    *
    * Compute shader is also used to work around Metal/Intel iGPU issues concerning
@@ -707,19 +967,27 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
   pass.bind_texture("combined_tx", &combined_final_tx_, filter);
   pass.bind_texture("vector_tx", &rbuffers.vector_tx);
   pass.bind_texture("rp_color_tx", &rbuffers.rp_color_tx);
+  pass.bind_texture("pre_fx_tx", &pre_fx_sample_tx_);
   pass.bind_texture("rp_value_tx", &rbuffers.rp_value_tx);
   pass.bind_texture("cryptomatte_tx", &rbuffers.cryptomatte_tx);
+  pass.bind_texture("in_combined_tx", &history_display_tx_, filter);
+  pass.bind_texture("outline_resolved_tx", &outline_resolved_input_tx_);
+  pass.push_constant("outline_id", &outline_id_, 1);
+  pass.push_constant("use_outline_in_combined", &use_outline_in_combined_, 1);
+  pass.push_constant("has_outline_input", &has_outline_input_, 1);
+  pass.push_constant("nr_mask_id", &nr_mask_id_, 1);
+  pass.push_constant("sr_offline", inst_.is_image_render);
   /* NOTE(@fclem): 16 is the max number of sampled texture in many implementations.
    * If we need more, we need to pack more of the similar passes in the same textures as arrays or
    * use image binding instead. */
-  pass.bind_image("in_weight_img", &weight_tx_.current());
+  pass.bind_texture("in_weight_tx", &weight_tx_.current());
   pass.bind_image("out_weight_img", &weight_tx_.next());
-  pass.bind_texture("in_combined_tx", &combined_tx_.current(), filter);
   pass.bind_image("out_combined_img", &combined_tx_.next());
   pass.bind_image("depth_img", &depth_tx_);
   pass.bind_image("color_accum_img", &color_accum_tx_);
   pass.bind_image("value_accum_img", &value_accum_tx_);
   pass.bind_image("cryptomatte_img", &cryptomatte_tx_);
+  pass.bind_image("combined_output_img", &combined_output_tx_);
   pass.bind_image("denoising_depth_img", &denoising_depth_tx_);
   pass.bind_resources(inst_.uniform_data);
   pass.bind_resources(inst_.sampling);
@@ -727,12 +995,24 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
 
 void Film::end_sync()
 {
+  if (inst_.is_dlss_guide_render) {
+    /* Render Texture captures can still bind AOV metadata while producing guide dependencies. */
+    aovs_info.push_update();
+    return;
+  }
   use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic();
 
-  /* Just bypass the reprojection and reset the accumulation. */
-  if (inst_.is_viewport() && !use_reprojection_ && inst_.sampling.is_reset()) {
-    use_reprojection_ = false;
-    data_.use_history = false;
+  if (inst_.is_viewport()) {
+    /* Bypass history for scene-content updates even during interactive reprojection. */
+    if (inst_.discard_viewport_history()) {
+      use_reprojection_ = false;
+      data_.use_history = false;
+    }
+    /* Just bypass the reprojection and reset the accumulation. */
+    else if (!use_reprojection_ && inst_.sampling.is_reset()) {
+      use_reprojection_ = false;
+      data_.use_history = false;
+    }
   }
 
   aovs_info.push_update();
@@ -751,6 +1031,22 @@ void Film::end_sync()
 
 float2 Film::pixel_jitter_get() const
 {
+  if (data_.sr_active) {
+    return inst_.sampling.rng_2d_get(SAMPLING_FILTER_U) - 0.5f;
+  }
+  const bool has_time_dependent_shading = inst_.materials.has_time_dependent_materials() ||
+                                          inst_.world.uses_scene_time() ||
+                                          inst_.filter_materials.uses_scene_time() ||
+                                          inst_.lights.has_time_dependent_light_shaders();
+  if (inst_.is_viewport() && (inst_.discard_viewport_history() || has_time_dependent_shading) &&
+      inst_.sampling.interactive_mode() && !inst_.sampling.use_custom_pixel_jitter_sample())
+  {
+    /* Without reprojection history, sub-pixel jitter is exposed as whole-image motion. Keep the
+     * jitter deterministic for time-dependent shading too: an extra redraw of the same timeline
+     * frame can temporarily re-enable history while playback is still invalidating it. */
+    return float2(0.0f);
+  }
+
   float2 jitter = inst_.sampling.rng_2d_get(SAMPLING_FILTER_U);
 
   if (!use_box_filter && data_.filter_radius < M_SQRT1_2 && !inst_.camera.is_panoramic() &&
@@ -793,11 +1089,17 @@ float2 Film::pixel_jitter_get() const
 
 eViewLayerEEVEEPassType Film::enabled_passes_get() const
 {
-  if (inst_.is_viewport() && use_reprojection_) {
+  if (inst_.is_dlss_guide_render || data_.sr_active || (inst_.is_viewport() && use_reprojection_))
+  {
     /* Enable motion vector rendering but not the accumulation buffer. */
     return enabled_passes_ | EEVEE_RENDER_PASS_VECTOR;
   }
   return enabled_passes_;
+}
+
+eViewLayerEEVEEPassType Film::render_buffer_passes_get() const
+{
+  return enabled_passes_get() | inst_.native_postfx_outputs.required_passes_get();
 }
 
 int Film::cryptomatte_layer_len_get() const
@@ -827,6 +1129,11 @@ void Film::update_sample_table()
   if (inst_.camera.is_panoramic()) {
     /* Samples are jittered and weighted on the GPU (see `panoramic_sample_get`). */
     data_.samples_len = FILM_PANORAMIC_SAMPLE_LEN;
+  }
+  else if (data_.sr_active) {
+    /* Fractional SR ratios need per-output-pixel bilinear weights on the GPU. */
+    data_.samples_len = 4;
+    data_.samples_weight_total = 1.0f;
   }
   else if (data_.scaling_factor > 1) {
     /* For this case there might be no valid samples for some pixels.
@@ -935,7 +1242,10 @@ void Film::update_sample_table()
   }
 }
 
-void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
+void Film::accumulate(View &view,
+                      gpu::Texture *combined_final_tx,
+                      gpu::Texture *outline_raw_tx,
+                      gpu::Texture *outline_combined_tx)
 {
   if (inst_.is_viewport()) {
     DefaultFramebufferList *dfbl = inst_.draw_ctx->viewport_framebuffer_list_get();
@@ -949,10 +1259,69 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
   }
 
   combined_final_tx_ = combined_final_tx;
-
+  if (data_.sr_active) {
+    combined_final_tx_ = inst_.dlss_sr.process(combined_final_tx, outline_combined_tx, view);
+    if (!combined_final_tx_) {
+      /* Do not accumulate or publish interpolated output as an SR frame. Offline caller
+       *
+       * restarts this frame natively; viewport redraw reinitializes at native size. */
+      inst_.dlss5.invalidate();
+      if (inst_.is_viewport()) {
+        inst_.sampling.reset();
+        DRW_viewport_request_redraw();
+      }
+      return;
+    }
+    if (inst_.is_viewport()) {
+      DefaultFramebufferList *dfbl = inst_.draw_ctx->viewport_framebuffer_list_get();
+      GPU_framebuffer_bind(dfbl->default_fb);
+      GPU_framebuffer_viewport_set(dfbl->default_fb, UNPACK2(data_.offset), UNPACK2(data_.extent));
+    }
+  }
+  history_display_tx_ = combined_tx_.current();
+  gpu::Texture *outline_input_tx = (outline_combined_tx != nullptr) ? outline_combined_tx :
+                                                                      outline_raw_tx;
+  outline_resolved_input_tx_ = (outline_input_tx != nullptr) ? outline_input_tx :
+                                                               dummy_outline_tx_.gpu_texture();
+  has_outline_input_ = outline_input_tx != nullptr;
+  use_outline_in_combined_ = outline_combined_tx != nullptr;
   display_only_ = false;
+  inst_.geometry_lines.accumulate(view);
+  gpu::Texture *dlss_display_tx = nullptr;
   inst_.manager->submit(accumulate_ps_, view);
+  const bool dlss_live_viewport = inst_.is_viewport() && !inst_.is_image_render;
+  /* Viewport image renders have no offline RenderEngine. Keep their single-frame path,
+   * and report the ordinary unsupported-backend status without allocating a guide instance. */
+  const bool dlss_legacy_image = inst_.is_image_render && inst_.sampling.finished() &&
+                                 (inst_.is_viewport() ||
+                                  GPU_backend_get_type() != GPU_BACKEND_VULKAN);
+  if (dlss_live_viewport || dlss_legacy_image) {
+    dlss_display_tx = process_dlss(view, inst_);
+  }
+  const bool dlss_active = dlss_display_tx != nullptr &&
+                           inst_.dlss5.display_texture() == dlss_display_tx;
+  if (inst_.is_viewport()) {
+    /* Conversion passes bind their own framebuffer. Present through the same Film
+     * shader for active sampling and cached display, including borders and passes.
+     * Keep native Combined intact so disabling NR never exposes a stale result. */
+    DefaultFramebufferList *dfbl = inst_.draw_ctx->viewport_framebuffer_list_get();
+    GPU_framebuffer_bind(dfbl->default_fb);
+    GPU_framebuffer_viewport_set(dfbl->default_fb, UNPACK2(data_.offset), UNPACK2(data_.extent));
+    if (dlss_active) {
+      history_display_tx_ = dlss_display_tx;
+      display_only_ = true;
+      inst_.manager->submit(use_compute_ ? copy_ps_ : accumulate_ps_, view);
+    }
+    else {
+      /* The normal fragment accumulation already presented the native image.
+       * Only the compute path needs the original copy pass. */
+      inst_.manager->submit(copy_ps_, view);
+    }
+  }
 
+  if (inst_.is_viewport() && data_.display_id == -1) {
+    inst_.geometry_lines.present(view);
+  }
   combined_tx_.swap();
   weight_tx_.swap();
 
@@ -963,6 +1332,55 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
   if (data_.use_history == 0) {
     data_.use_history = 1;
   }
+}
+
+bool Film::dlss_mask_valid()
+{
+  return !inst_.scene->eevee.dlss5_mask_aov[0] || (nr_mask_aov_ && get_aov_texture(nr_mask_aov_));
+}
+
+gpu::Texture *Film::process_dlss(View &view, Instance &guides)
+{
+  gpu::Texture *color = combined_output_tx_.gpu_texture();
+  gpu::Texture *depth = guides.render_buffers.depth_tx;
+  gpu::Texture *velocity = guides.render_buffers.vector_tx;
+  if (!color || !depth || !velocity) {
+    return nullptr;
+  }
+  const bool viewport = inst_.is_viewport() && !inst_.is_image_render;
+  const int2 extent(GPU_texture_width(color), GPU_texture_height(color));
+  const int2 guide_extent(GPU_texture_width(depth), GPU_texture_height(depth));
+  const int2 guide_film_extent = guides.film.film_extent_get();
+  const float2 ratio = viewport && data_.sr_active ? data_.sr_render_ratio :
+                                                     float2(guide_film_extent) / float2(extent);
+  gpu::Texture *output = inst_.dlss5.process(
+      {color,
+       color,
+       depth,
+       velocity,
+       extent,
+       extent,
+       guide_extent,
+       guides.film.render_overscan_get(),
+       guides.film.scaling_factor_get(),
+       viewport ? pixel_jitter_get() : float2(0.0f),
+       viewport ? inst_.dlss5_reset() : inst_.is_viewport(),
+       viewport,
+       true,
+       true,
+       true,
+       false,
+       exp2f(inst_.scene->view_settings.exposure),
+       nr_mask_aov_ ? get_aov_texture(nr_mask_aov_) : nullptr,
+       dlss_mask_valid(),
+       viewport ? (data_.sr_active ? data_.sr_render_ratio : float2(0.0f)) : ratio},
+      view,
+      guides.velocity);
+  if (inst_.is_image_render && output && inst_.dlss5.display_texture() == output) {
+    GPU_texture_copy(color, output);
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_TEXTURE_UPDATE);
+  }
+  return output;
 }
 
 void Film::display()
@@ -977,11 +1395,24 @@ void Film::display()
   GPU_framebuffer_viewport_set(dfbl->default_fb, UNPACK2(data_.offset), UNPACK2(data_.extent));
 
   combined_final_tx_ = inst_.render_buffers.combined_tx;
+  /* Cached display does not sample the stage, but still needs a valid descriptor. */
+  pre_fx_sample_tx_ = dummy_outline_tx_.gpu_texture();
+  gpu::Texture *dlss_display_tx = inst_.dlss5.display_texture();
+  history_display_tx_ = dlss_display_tx ? dlss_display_tx : combined_output_tx_.gpu_texture();
+  /* The outline result is transient and may have been released when viewport sampling
+   * converged or the material graph stopped producing outline output. Refresh the optional
+   * binding here as well, otherwise the display-only pass can keep a dangling texture pointer. */
+  outline_resolved_input_tx_ = inst_.outline.resolved_texture_or(dummy_outline_tx_.gpu_texture());
+  has_outline_input_ = inst_.outline.has_result();
+  use_outline_in_combined_ = has_outline_input_ && inst_.outline.use_in_combined();
 
   draw::View &drw_view = draw::View::default_get();
 
   display_only_ = true;
   DRW_manager_get()->submit(use_compute_ ? copy_ps_ : accumulate_ps_, drw_view);
+  if (data_.display_id == -1) {
+    inst_.geometry_lines.present(drw_view);
+  }
 
   inst_.render_buffers.release();
 
@@ -995,11 +1426,25 @@ void Film::cryptomatte_sort()
 
 float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 {
+  /* DLSS writes its reconstructed result back into combined_output_tx_. Keep the
+   * normal pass lookup here so render readback and viewport display share one
+   * authoritative Combined texture. */
   gpu::Texture *pass_tx = this->get_pass_texture(pass_type, layer_offset);
+  if (pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0 && pass_tx) {
+    pass_tx = inst_.geometry_lines.composite(draw::View::default_get(), pass_tx);
+  }
+  if (pass_tx == nullptr) {
+    return nullptr;
+  }
 
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
 
   float *result = static_cast<float *>(GPU_texture_read(pass_tx, GPU_DATA_FLOAT, 0));
+
+  if (inst_.is_image_render && pass_type == EEVEE_RENDER_PASS_COMBINED) {
+    inst_.dlss5.render_readback_complete();
+    inst_.dlss_sr.readback_complete();
+  }
 
   if (pass_is_float3(pass_type)) {
     /* Convert result in place as we cannot do this conversion on GPU. */
@@ -1014,12 +1459,20 @@ float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 
 gpu::Texture *Film::get_pass_texture(eViewLayerEEVEEPassType pass_type, int layer_offset)
 {
+  if (pass_type == EEVEE_RENDER_PASS_PRE_FX && pre_fx_alias_combined_) {
+    return combined_output_tx_.gpu_texture();
+  }
+  if (inst_.is_viewport() && pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0) {
+    if (gpu::Texture *output = inst_.dlss5.display_texture()) {
+      return output;
+    }
+  }
   ePassStorageType storage_type = pass_storage_type(pass_type);
   const bool is_value = storage_type == PASS_STORAGE_VALUE;
   const bool is_cryptomatte = storage_type == PASS_STORAGE_CRYPTOMATTE;
 
   Texture &accum_tx = (pass_type == EEVEE_RENDER_PASS_COMBINED) ?
-                          combined_tx_.current() :
+                          combined_output_tx_ :
                       (pass_type == EEVEE_RENDER_PASS_DEPTH) ?
                           depth_tx_ :
                       (pass_type == EEVEE_RENDER_PASS_DENOISING_DEPTH) ?
@@ -1057,6 +1510,8 @@ static eShaderType get_write_pass_shader_type(eViewLayerEEVEEPassType pass_type)
       return FILM_PASS_CONVERT_COLOR;
     case PASS_STORAGE_CRYPTOMATTE:
       return FILM_PASS_CONVERT_CRYPTOMATTE;
+    case PASS_STORAGE_DEPTH:
+      return FILM_PASS_CONVERT_DEPTH;
   }
 
   return FILM_PASS_CONVERT_VALUE;
@@ -1075,6 +1530,62 @@ static eShaderType get_aov_write_pass_shader_type(const ViewLayerAOV *aov)
   return FILM_PASS_CONVERT_VALUE;
 }
 
+void Film::capture_pre_fx(View &view, gpu::Texture *input_tx, gpu::Texture *outline_tx)
+{
+  gpu::Texture *line_tx = inst_.geometry_lines.use_in_combined() ? inst_.geometry_lines.texture() :
+                                                                   nullptr;
+  /* Only two camera effects can ping-pong back into their input. A later Filter may reuse
+   * its stage input, and raw outlines must be composited before Film reconstruction. */
+  const bool snapshot =
+      pre_fx_needs_capture() &&
+      ((inst_.depth_of_field.postfx_enabled() && inst_.motion_blur.postfx_enabled()) ||
+       inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD) ||
+       inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE) ||
+       outline_tx != nullptr || line_tx != nullptr ||
+       (inst_.is_viewport() && ui_render_pass_ == EEVEE_RENDER_PASS_STENCIL_VALUE));
+  if (pre_fx_needs_capture()) {
+    if (snapshot) {
+      pre_fx_input_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, render_extent_get());
+      PassSimple pass("Film.CapturePreFX");
+      pass.init();
+      pass.shader_set(inst_.shaders.static_shader_get(FILM_PRE_FX_CAPTURE));
+      pass.bind_texture("input_tx", input_tx);
+      pass.bind_texture("outline_tx", outline_tx ? outline_tx : input_tx);
+      pass.bind_texture("line_tx", line_tx ? line_tx : input_tx);
+      pass.bind_image("output_img", &pre_fx_input_tx_);
+      pass.push_constant("has_outline", outline_tx != nullptr);
+      pass.push_constant("has_line", line_tx != nullptr);
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      pass.dispatch(math::divide_ceil(render_extent_get(), int2(FILM_GROUP_SIZE)));
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      inst_.manager->submit(pass, view);
+      pre_fx_sample_tx_ = pre_fx_input_tx_.gpu_texture();
+    }
+    else {
+      /* The input stays alive through Film submission; no copy or private input texture. */
+      pre_fx_sample_tx_ = input_tx;
+      pre_fx_input_tx_.free();
+    }
+  }
+  if (inst_.sampling.sample_index() == 1) {
+    CLOG_INFO(&Instance::log,
+              "Pre-FX resources: requested=%d split=%d snapshot=%d input=%dx%d film=%dx%d "
+              "extra_image_bytes=%llu",
+              (enabled_passes_ & EEVEE_RENDER_PASS_PRE_FX) != 0,
+              pre_fx_needs_capture(),
+              snapshot,
+              snapshot ? data_.render_extent.x : 0,
+              snapshot ? data_.render_extent.y : 0,
+              pre_fx_needs_capture() ? data_.extent.x : 0,
+              pre_fx_needs_capture() ? data_.extent.y : 0,
+              pre_fx_needs_capture() ?
+                  8ULL *
+                      ((snapshot ? uint64_t(data_.render_extent.x) * data_.render_extent.y : 0) +
+                       uint64_t(data_.extent.x) * data_.extent.y) :
+                  0ULL);
+  }
+}
+
 void Film::write_viewport_compositor_passes()
 {
   this->cryptomatte_sort();
@@ -1090,6 +1601,9 @@ void Film::write_viewport_compositor_passes()
     Vector<std::string> pass_names = Film::pass_to_render_pass_names(pass_type, inst_.view_layer);
     for (const int64_t pass_offset : IndexRange(pass_names.size())) {
       gpu::Texture *pass_texture = this->get_pass_texture(pass_type, pass_offset);
+      if (pass_type == EEVEE_RENDER_PASS_COMBINED && pass_texture) {
+        pass_texture = inst_.geometry_lines.composite(draw::View::default_get(), pass_texture);
+      }
       if (!pass_texture) {
         continue;
       }
@@ -1105,7 +1619,10 @@ void Film::write_viewport_compositor_passes()
       output_pass_texture.acquire_2d(this->display_extent, GPU_texture_format(pass_texture));
 
       PassSimple write_pass_ps = {"Film.WriteViewportCompositorPass"};
-      const eShaderType write_shader_type = get_write_pass_shader_type(pass_type);
+      const eShaderType write_shader_type = pass_type == EEVEE_RENDER_PASS_PRE_FX &&
+                                                    pre_fx_alias_combined_ ?
+                                                FILM_PASS_CONVERT_COMBINED :
+                                                get_write_pass_shader_type(pass_type);
       write_pass_ps.shader_set(inst_.shaders.static_shader_get(write_shader_type));
       write_pass_ps.push_constant("offset", data_.offset);
       write_pass_ps.bind_texture("input_tx", pass_texture);
@@ -1113,6 +1630,21 @@ void Film::write_viewport_compositor_passes()
       write_pass_ps.barrier(GPU_BARRIER_TEXTURE_FETCH);
       write_pass_ps.dispatch(math::divide_ceil(this->display_extent, int2(FILM_GROUP_SIZE)));
       inst_.manager->submit(write_pass_ps);
+    }
+  }
+
+  if (inst_.view_layer->eevee.use_pass_geometry_line) {
+    if (gpu::Texture *line = inst_.geometry_lines.texture()) {
+      draw::TextureFromPool &output = DRW_viewport_pass_texture_get("Geometry Line");
+      output.acquire_2d(this->display_extent, GPU_texture_format(line));
+      PassSimple pass("Film.WriteGeometryLine");
+      pass.shader_set(inst_.shaders.static_shader_get(FILM_PASS_CONVERT_COMBINED));
+      pass.push_constant("offset", data_.offset);
+      pass.bind_texture("input_tx", line);
+      pass.bind_image("output_img", output);
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+      pass.dispatch(math::divide_ceil(this->display_extent, int2(FILM_GROUP_SIZE)));
+      inst_.manager->submit(pass);
     }
   }
 
@@ -1132,6 +1664,37 @@ void Film::write_viewport_compositor_passes()
 
     PassSimple write_pass_ps = {"Film.WriteViewportCompositorPass"};
     const eShaderType write_shader_type = get_aov_write_pass_shader_type(&aov);
+    write_pass_ps.shader_set(inst_.shaders.static_shader_get(write_shader_type));
+    write_pass_ps.push_constant("offset", data_.offset);
+    write_pass_ps.bind_texture("input_tx", pass_texture);
+    write_pass_ps.bind_image("output_img", output_pass_texture);
+    write_pass_ps.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    write_pass_ps.dispatch(math::divide_ceil(this->display_extent, int2(FILM_GROUP_SIZE)));
+    inst_.manager->submit(write_pass_ps);
+  }
+
+  /* Write generated native camera post-FX outputs. */
+  for (ViewLayerNativePostFXOutput &output : inst_.view_layer->native_postfx_outputs) {
+    if ((output.flag & VIEW_LAYER_NATIVE_POSTFX_OUTPUT_ENABLED) == 0 ||
+        (output.flag & (VIEW_LAYER_NATIVE_POSTFX_OUTPUT_CONFLICT |
+                        VIEW_LAYER_NATIVE_POSTFX_OUTPUT_SOURCE_INVALID)) != 0)
+    {
+      continue;
+    }
+    gpu::Texture *pass_texture = this->get_native_postfx_output_texture(&output);
+    if (!pass_texture) {
+      continue;
+    }
+
+    draw::TextureFromPool &output_pass_texture = DRW_viewport_pass_texture_get(output.name);
+    output_pass_texture.acquire_2d(this->display_extent, GPU_texture_format(pass_texture));
+
+    PassSimple write_pass_ps = {"Film.WriteViewportCompositorNativePostFXPass"};
+    const ePassStorageType storage_type = NativePostFXOutputModule::output_storage_type(
+        output, inst_.view_layer);
+    const eShaderType write_shader_type = storage_type == PASS_STORAGE_VALUE ?
+                                              FILM_PASS_CONVERT_VALUE :
+                                              FILM_PASS_CONVERT_COLOR;
     write_pass_ps.shader_set(inst_.shaders.static_shader_get(write_shader_type));
     write_pass_ps.push_constant("offset", data_.offset);
     write_pass_ps.bind_texture("input_tx", pass_texture);

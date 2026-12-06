@@ -288,10 +288,13 @@ class SocketUsageInferencerImpl {
         break;
       }
       case SH_NODE_OUTPUT_AOV:
+      case SH_NODE_OUTLINE_CONTROL:
+      case SH_NODE_EEVEE_LIGHT_SHADER_OUTPUT:
       case SH_NODE_OUTPUT_LIGHT:
       case SH_NODE_OUTPUT_WORLD:
       case SH_NODE_OUTPUT_LINESTYLE:
       case SH_NODE_OUTPUT_MATERIAL:
+      case SH_NODE_OUTPUT_OUTLINE_SHELL:
       case CMP_NODE_OUTPUT_FILE:
       case TEX_NODE_OUTPUT: {
         this->usage_task__input__output_node(socket);

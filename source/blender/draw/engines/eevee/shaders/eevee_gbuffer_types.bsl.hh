@@ -26,6 +26,7 @@
 #include "eevee_thickness_lib.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
 #include "gpu_shader_math_octahedral.bsl.hh"
+#include "gpu_shader_shared_exponent.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
 #include "gpu_shader_math_vector_reduce.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
@@ -150,6 +151,11 @@ bool color_is_grayscale(float3 color)
   return all(equal(color.rgb, color.gbr));
 }
 
+bool closure_is_empty(ClosureUndetermined cl)
+{
+  return (cl.weight() <= CLOSURE_WEIGHT_CUTOFF && !closure_has_surface_diffusion(cl)) ||
+         cl.type == CLOSURE_NONE_ID;
+}
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -208,6 +214,20 @@ Thickness thickness_unpack(float thickness_packed)
   /* Retrieve mode. */
   return (thickness_packed > 0.5f) ? Thickness::from(thickness, ThicknessMode::Slab) :
                                      Thickness::from(thickness, ThicknessMode::Sphere);
+}
+
+float surface_depth_pack(float surface_depth)
+{
+  /* Stored in a 16-bit UNORM channel. Screen depth needs extra precision near 1.0 when the
+   * camera near clip is very small, otherwise reconstructing the original surface position can
+   * drift enough for local light shadow tests to self-shadow depth-offset materials. */
+  return 1.0f - sqrt(saturate(1.0f - surface_depth));
+}
+
+float surface_depth_unpack(float surface_depth_packed)
+{
+  float inv_depth = 1.0f - saturate(surface_depth_packed);
+  return 1.0f - inv_depth * inv_depth;
 }
 
 /**
@@ -308,13 +328,16 @@ struct Header {
   static constexpr int GBUFFER_HEADER_BITS_PER_BIN = 4;
 
  private:
+  static constexpr uint HYBRID_LIGHT_PASSES_BIT = 1u << 29u;
+
   /**
    * Bit packed header.
    *
    *  Use Object ID
    *    |
-   *    |
-   * |  v |         UNUSED         |       Geometric normal      |       UNUSED      |
+   *    |Use Surface Depth
+   *    | | |Hybrid Light Passes
+   * |  v v v |     UNUSED       |       Geometric normal      |       UNUSED      |
    * |....|....|....|....|....|....|....|....|....|....|....|....|....|....|....|....|
    *   31   30   29   28   27   26   25   24   23   22   21   20   19   18   17   16
    *
@@ -342,7 +365,16 @@ struct Header {
 
   bool is_empty() const
   {
-    return this->header_ == 0;
+    return (this->header_ & ~HYBRID_LIGHT_PASSES_BIT) == 0u;
+  }
+
+  bool has_hybrid_light_passes() const
+  {
+    return flag_test(this->header_, HYBRID_LIGHT_PASSES_BIT);
+  }
+  void mark_hybrid_light_passes()
+  {
+    this->header_ |= HYBRID_LIGHT_PASSES_BIT;
   }
 
   void closure_set(uint bin, GBufferMode mode)
@@ -362,6 +394,49 @@ struct Header {
   void use_object_id_set(bool value)
   {
     set_flag_from_test(this->header_, value, 1u << 31u);
+  }
+  bool use_surface_depth() const
+  {
+    return flag_test(this->header_, 1u << 30u);
+  }
+  void use_surface_depth_set(bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << 30u);
+  }
+
+  bool has_npr_payload() const
+  {
+    return flag_test(this->header_, 1u << 19u);
+  }
+  bool has_surface_diffusion() const
+  {
+    return flag_test(this->header_, 1u << 27u);
+  }
+  void surface_diffusion_set(bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << 27u);
+  }
+  void npr_payload_set(bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << 19u);
+  }
+  bool npr_direct_enabled(uint bin) const
+  {
+    return flag_test(this->header_, 1u << (16u + bin));
+  }
+  void npr_direct_set(uint bin, bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << (16u + bin));
+  }
+  /* SSS can carry precolored light from a neighboring NPR surface into an ordinary SSS pixel
+   * on the same object. This flag does not replace its native direct illumination. */
+  bool has_npr_sss_additive() const
+  {
+    return flag_test(this->header_, 1u << 26u);
+  }
+  void npr_sss_additive_set(bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << 26u);
   }
 
   /**
@@ -453,7 +528,7 @@ struct Header {
 
   uchar normal_len() const
   {
-    if (this->header_ == 0u) {
+    if (this->is_empty()) {
       return 0;
     }
     /* Count implicit first layer. */
@@ -481,8 +556,8 @@ struct Header {
 
   bool has_additional_data() const
   {
-    /* For now, this is true. Only the transmission closures use the thickness data. */
-    return this->has_transmission();
+    /* Transmission closures use thickness. Depth-offset materials can store un-offset depth. */
+    return this->has_transmission() || this->use_surface_depth();
   }
 
   /* For a given bin index, return the associated layer index.
@@ -504,15 +579,16 @@ struct Header {
 /* Added data inside the Tangent Space layers. */
 struct AdditionalInfo {
   Thickness thickness;
+  float surface_depth;
 
-  static float2 pack(Thickness thickness)
+  static float2 pack(Thickness thickness, float surface_depth = 0.0f)
   {
-    return float2(thickness_pack(thickness), 0.0f /* UNUSED */);
+    return float2(thickness_pack(thickness), surface_depth_pack(surface_depth));
   }
 
   static AdditionalInfo unpack(float2 data)
   {
-    return AdditionalInfo{thickness_unpack(data.x)};
+    return AdditionalInfo{thickness_unpack(data.x), surface_depth_unpack(data.y)};
   }
 };
 
@@ -578,12 +654,16 @@ struct Subsurface {
 struct Reflection {
   static void pack_additional(ClosurePacking &cl_packed, BsdfClosure cl)
   {
-    cl_packed.data1 = float4(cl.data.x, 0.0f, 0.0f, 0.0f);
+    cl_packed.data1 = float4(cl.data.x,
+                            cl.data.y,
+                            (closure_is_anisotropic(cl) || closure_is_npr_reflection(cl)) ?
+                                closure_tangent_angle_pack(cl) : 0.0f,
+                            0.0f);
   }
 
   static void unpack_additional(BsdfClosure &cl, float4 data1)
   {
-    cl.data.x = data1.x; /* Roughness. */
+    cl.data = float4(data1.xy, closure_tangent_angle_unpack(cl.N, data1.z));
   }
 };
 

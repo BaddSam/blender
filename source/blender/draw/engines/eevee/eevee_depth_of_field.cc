@@ -50,8 +50,8 @@ void DepthOfField::init()
                                           camera_object_eval->data) :
                                       nullptr;
 
-  /* TODO: Support depth of field for panoramic camera. */
-  enabled_ = camera && (camera->dof.flag & CAM_DOF_ENABLED) != 0 && camera->type != CAM_PANO;
+  enabled_ = !inst_.is_dlss_guide_render && camera &&
+             (camera->dof.flag & CAM_DOF_ENABLED) != 0 && camera->type != CAM_PANO;
 
   if (enabled_ == false) {
     /* Set to invalid value for update detection */
@@ -241,12 +241,10 @@ void DepthOfField::bokeh_lut_pass_sync()
 
 void DepthOfField::setup_pass_sync()
 {
-  RenderBuffers &render_buffers = inst_.render_buffers;
-
   setup_ps_.init();
   setup_ps_.shader_set(inst_.shaders.static_shader_get(DOF_SETUP));
   setup_ps_.bind_texture("color_tx", &input_color_tx_, no_filter);
-  setup_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  setup_ps_.bind_texture("depth_tx", &depth_tx_, no_filter);
   setup_ps_.bind_ubo("dof_buf", data_);
   setup_ps_.bind_image("out_color_img", &setup_color_tx_);
   setup_ps_.bind_image("out_coc_img", &setup_coc_tx_);
@@ -256,7 +254,6 @@ void DepthOfField::setup_pass_sync()
 
 void DepthOfField::stabilize_pass_sync()
 {
-  RenderBuffers &render_buffers = inst_.render_buffers;
   VelocityModule &velocity = inst_.velocity;
 
   stabilize_ps_.init();
@@ -267,9 +264,9 @@ void DepthOfField::stabilize_pass_sync()
   stabilize_ps_.bind_ubo("camera_next", &(*velocity.camera_steps[STEP_PREVIOUS]));
   stabilize_ps_.bind_texture("coc_tx", &setup_coc_tx_, no_filter);
   stabilize_ps_.bind_texture("color_tx", &setup_color_tx_, no_filter);
-  stabilize_ps_.bind_texture("velocity_tx", &render_buffers.vector_tx, no_filter);
+  stabilize_ps_.bind_texture("velocity_tx", &velocity_tx_, no_filter);
   stabilize_ps_.bind_texture("in_history_tx", &stabilize_input_, with_filter);
-  stabilize_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  stabilize_ps_.bind_texture("depth_tx", &depth_tx_, no_filter);
   stabilize_ps_.bind_ubo("dof_buf", data_);
   stabilize_ps_.push_constant("u_use_history", &stabilize_valid_history_, 1);
   stabilize_ps_.bind_image("out_coc_img", &reduced_coc_mip_views_[0]);
@@ -442,7 +439,6 @@ void DepthOfField::hole_fill_pass_sync()
 void DepthOfField::resolve_pass_sync()
 {
   GPUSamplerState with_filter = {GPU_SAMPLER_FILTERING_LINEAR};
-  RenderBuffers &render_buffers = inst_.render_buffers;
   gpu::Shader *sh = inst_.shaders.static_shader_get(use_bokeh_lut_ ? DOF_RESOLVE_LUT :
                                                                      DOF_RESOLVE);
 
@@ -450,7 +446,7 @@ void DepthOfField::resolve_pass_sync()
   resolve_ps_.specialize_constant(sh, "do_debug_color", inst_.debug_mode == DEBUG_DOF_PLANES);
   resolve_ps_.shader_set(sh);
   resolve_ps_.bind_ubo("dof_buf", data_);
-  resolve_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  resolve_ps_.bind_texture("depth_tx", &depth_tx_, no_filter);
   resolve_ps_.bind_texture("color_tx", &input_color_tx_, no_filter);
   resolve_ps_.bind_texture("stable_color_tx", &resolve_stable_color_tx_, no_filter);
   resolve_ps_.bind_texture("color_bg_tx", &color_bg_tx_.current(), with_filter);
@@ -496,12 +492,16 @@ void DepthOfField::update_sample_table()
 void DepthOfField::render(View &view,
                           gpu::Texture **input_tx,
                           gpu::Texture **output_tx,
-                          DepthOfFieldBuffer &dof_buffer)
+                          DepthOfFieldBuffer &dof_buffer,
+                          gpu::Texture *depth_tx,
+                          gpu::Texture *velocity_tx)
 {
   if (fx_radius_ == 0.0f) {
     return;
   }
 
+  depth_tx_ = (depth_tx != nullptr) ? depth_tx : inst_.render_buffers.depth_tx;
+  velocity_tx_ = (velocity_tx != nullptr) ? velocity_tx : inst_.render_buffers.vector_tx;
   input_color_tx_ = *input_tx;
   output_color_tx_ = *output_tx;
   extent_ = {GPU_texture_width(input_color_tx_), GPU_texture_height(input_color_tx_)};
@@ -538,12 +538,25 @@ void DepthOfField::render(View &view,
 
     update_sample_table();
 
+    /* Native outputs can have Film resolution while the main scene is rendered smaller.
+     * Use the actual input for reduction coordinates and retain a large enough scatter list. */
+    const int2 max_extent = math::max(inst_.film.render_extent_get(), extent_);
+    const int2 reduce_extent = math::ceil_to_multiple(math::divide_ceil(max_extent, int2(2)),
+                                                      int2(DOF_REDUCE_GROUP_SIZE));
+    data_.gather_uv_fac = 1.0f / float2(reduce_extent);
+    data_.scatter_max_rect = (reduce_extent.x * reduce_extent.y / 4) / 2;
+    if (scatter_fg_list_buf_.size() < data_.scatter_max_rect) {
+      scatter_fg_list_buf_.resize(data_.scatter_max_rect);
+      scatter_bg_list_buf_.resize(data_.scatter_max_rect);
+    }
+
     data_.push_update();
   }
 
   /* Acquire reduce texture mip chains, and views for each mip level. */
   {
-    int2 max_render_res = inst_.film.render_extent_get();
+    /* TODO(fclem): Once we render into multiple view, we'll need to use the maximum resolution. */
+    int2 max_render_res = math::max(inst_.film.render_extent_get(), extent_);
     int2 half_render_res = math::divide_ceil(max_render_res, int2(2));
     int2 reduce_size = math::ceil_to_multiple(half_render_res, int2(DOF_REDUCE_GROUP_SIZE));
 
@@ -595,6 +608,7 @@ void DepthOfField::render(View &view,
   constexpr eGPUTextureUsage usage_readwrite_attach = usage_readwrite |
                                                       GPU_TEXTURE_USAGE_ATTACHMENT;
   {
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::DOFSetup);
     GPU_debug_group_begin("Setup");
     {
       bokeh_gather_lut_tx_.acquire_2d(int2(DOF_BOKEH_LUT_SIZE), gpu::TextureFormat::SFLOAT_16_16);
@@ -637,6 +651,7 @@ void DepthOfField::render(View &view,
     }
     {
       GPU_debug_group_begin("Tile Prepare");
+      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::DOFTilePrepare);
 
       /* WARNING: If format changes, make sure dof_tile_* GLSL constants are properly encoded. */
       tiles_fg_tx_.previous().acquire_2d(
@@ -705,6 +720,10 @@ void DepthOfField::render(View &view,
 
   for (int is_background = 0; is_background < 2; is_background++) {
     GPU_debug_group_begin(is_background ? "Background Convolution" : "Foreground Convolution");
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry,
+                                           is_background ?
+                                               TelemetryStageId::DOFBackgroundConvolution :
+                                               TelemetryStageId::DOFForegroundConvolution);
 
     SwapChain<TextureFromPool, 2> &color_tx = is_background ? color_bg_tx_ : color_fg_tx_;
     SwapChain<TextureFromPool, 2> &weight_tx = is_background ? weight_bg_tx_ : weight_fg_tx_;
@@ -757,6 +776,7 @@ void DepthOfField::render(View &view,
   }
   {
     GPU_debug_group_begin("Hole Fill");
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::DOFHoleFill);
 
     bokeh_gather_lut_tx_.release();
     bokeh_scatter_lut_tx_.release();
@@ -776,6 +796,7 @@ void DepthOfField::render(View &view,
   }
   {
     GPU_debug_group_begin("Resolve");
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::DOFResolve);
 
     resolve_stable_color_tx_ = dof_buffer.stabilize_history_tx_;
 

@@ -16,8 +16,9 @@ namespace blender::gpu::render_graph {
  * Information stored inside the render graph node. See `VKRenderGraphNode`.
  */
 struct VKSynchronizationData {
-  /** Reset the tracked image layout to VK_IMAGE_LAYOUT_UNDEFINED after the barrier. */
-  bool reset_layout_to_undefined;
+  uint32_t src_queue_family = VK_QUEUE_FAMILY_IGNORED;
+  uint32_t dst_queue_family = VK_QUEUE_FAMILY_IGNORED;
+  bool reset_layout_to_undefined = false;
 };
 
 /**
@@ -27,6 +28,8 @@ struct VKSynchronizationCreateInfo {
   VkImage vk_image;
   VkImageLayout vk_image_layout;
   VkImageAspectFlags vk_image_aspect;
+  uint32_t src_queue_family = VK_QUEUE_FAMILY_IGNORED;
+  uint32_t dst_queue_family = VK_QUEUE_FAMILY_IGNORED;
   /** Access flags the synchronization node waits for. */
   VkAccessFlags vk_access_flags;
   /**
@@ -55,7 +58,8 @@ class VKSynchronizationNode : public VKNodeInfo<VKNodeType::SYNCHRONIZATION,
   template<typename Node, typename Storage>
   static void set_node_data(Node &node, Storage & /* storage */, const CreateInfo &create_info)
   {
-    node.synchronization = {create_info.reset_layout_to_undefined};
+    node.synchronization = {create_info.src_queue_family, create_info.dst_queue_family,
+                            create_info.reset_layout_to_undefined};
   }
 
   /**

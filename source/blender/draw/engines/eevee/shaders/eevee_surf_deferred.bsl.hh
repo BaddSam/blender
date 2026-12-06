@@ -13,9 +13,11 @@
 #include "eevee_cryptomatte.bsl.hh"
 #include "eevee_gbuffer_write.bsl.hh"
 #include "eevee_nodetree_frag_lib.bsl.hh"
+#include "eevee_outline_shell_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 #include "eevee_thickness_lib.bsl.hh"
+#include "eevee_transparency.bsl.hh"
 
 float4 closure_to_rgba(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
 {
@@ -75,56 +77,72 @@ struct DeferredFragOut {
   [[frag_color(2)]] float2 gbuf_normal;
   [[frag_color(3)]] float4 gbuf_closure1;
   [[frag_color(4)]] float4 gbuf_closure2;
+  [[frag_color(5)]] uint npr_layer_coverage;
 };
 
-/* NOTE: This removes the possibility of using gl_FragDepth. */
-[[fragment]] [[early_fragment_tests]]
-void surf_deferred([[resource_table]] KernelGlobals &kg,
-                   [[resource_table]] PipelineConstants &pipe,
-                   [[resource_table]] SurfaceDeferred &srt,
-                   [[resource_table]] gbuffer::PackParameters &gbuf_params,
-                   [[resource_table]] RenderPassOutput &render_passes,
-                   [[resource_table]] CryptomatteOutput &cryptomatte,
-                   [[resource_table]] const draw::Infos &infos,
-                   [[resource_table]] const draw::View &views,
-                   [[resource_table]] const Uniform &uni,
-                   [[resource_table]] const Sampling &sampling,
-                   [[resource_table]] const UtilityTexture &util_tx,
-                   [[in]] const VertOutCommon &interp,
-                   [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
-                   [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
-                   [[frag_coord]] const float4 frag_co,
-                   [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
-                   [[out]] DeferredFragOut &frag_out,
-                   [[front_facing]] const bool front_face)
+void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
+                        [[resource_table]] PipelineConstants &pipe,
+                        [[resource_table]] SurfaceDeferred &srt,
+                        [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                        [[resource_table]] RenderPassOutput &render_passes,
+                        [[resource_table]] CryptomatteOutput &cryptomatte,
+                        [[resource_table]] const draw::Infos &infos,
+                        [[resource_table]] const draw::View &views,
+                        [[resource_table]] const Uniform &uni,
+                        [[resource_table]] const Sampling &sampling,
+                        [[resource_table]] const UtilityTexture &util_tx,
+                        const VertOutCommon &interp,
+                        const float4 frag_co,
+                        DeferredFragOut &frag_out,
+                        float &out_depth,
+                        ShadingData &sd)
 {
+#ifdef MAT_OUTLINE_SHELL_SELF_OCCLUSION
+  if (outline_shell_self_occluded(interp.resource_id_raw, frag_co)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
   draw::ID id{interp.resource_id_raw};
   const uint resource_id = id.resource_id<1>();
-
-  float3 barycentric_co = float3(0.0f);
-  if (pipe.use_barycentric) [[static_branch]] {
-    barycentric_co = bary_co;
-  }
-
-  const ViewMatrices view = views.get(0);
-
-  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
-  if (pipe.is_mesh) [[static_branch]] {
-    init_globals_mesh(interp, sd, barycentric_co);
-  }
-  else if (pipe.is_curves) [[static_branch]] {
-    init_globals_curves(interp, curves_interp, sd, view);
-  }
-  else if (pipe.is_pointcloud) [[static_branch]] {
-    init_globals_pointcloud(ptcloud_interp, sd);
-  }
 
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float closure_rand = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
 
+#ifdef MAT_DEPTH_OFFSET
+  float depth_offset = nodetree_depth_offset(kg, sd);
+  if (!material_depth_offset_fragment_matches_prepass(kg, sd, depth_offset)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
+
+  bool use_surface_depth = false;
+  float surface_depth = 0.0f;
+#ifdef MAT_DEPTH_OFFSET_NO_LIGHTING
+  use_surface_depth = !material_depth_offset_is_zero(kg, sd, depth_offset);
+  surface_depth = use_surface_depth ? reverse_z::read(frag_co.z) : 0.0f;
+#endif
+
+#ifdef MAT_DEPTH_OFFSET
+  material_depth_offset_write(kg, sd, depth_offset, out_depth);
+  material_depth_offset_apply_nodetree_position(kg, sd, depth_offset);
+#endif
+
   fragment_displacement(kg, sd);
 
   nodetree_surface(kg, sd, closure_rand);
+
+#ifdef MAT_OUTLINE_SHELL
+  if (hashed_transparency::should_discard(average(sd.transmittance),
+                                          uni.pipeline_buf.alpha_hash_scale,
+                                          sampling.rng_1D_get(SAMPLING_TRANSPARENCY),
+                                          sd.P))
+  {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
 
   sd.holdout = saturate(sd.holdout);
 
@@ -150,7 +168,10 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
   int2 out_texel = int2(frag_co.xy);
 
   ObjectInfos object_infos = infos.get(resource_id);
-  bool use_light_linking = receiver_light_set_get(object_infos) != 0;
+  /* NPR: `world_environment_disabled` must force object-id storage so the deferred light eval can
+   * read the flag back and suppress environment lighting for the excluded object. */
+  bool use_light_linking = receiver_light_set_get(object_infos) != 0 ||
+                           world_environment_disabled_get(object_infos);
   bool use_terminator_offset = object_infos.shadow_terminator_normal_offset > 0.0f;
 
   /* ----- Render Passes output ----- */
@@ -172,11 +193,62 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
-  const bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+  bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+#ifdef MAT_PRINCIPLED_NPR_V2
+  use_object_id = true;
+#endif
 
   float3 gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);
-  gbuffer::Packed gbuf = gbuffer::pack(
-      gbuf_params, gbuf_data, sd.Ng, sd.N, thickness, use_object_id);
+  gbuffer::Packed gbuf = gbuffer::pack(gbuf_params,
+                                       gbuf_data,
+                                       sd.Ng,
+                                       sd.N,
+                                       thickness,
+                                       use_object_id,
+                                       use_surface_depth,
+                                       surface_depth);
+
+#ifdef MAT_PRINCIPLED_NPR_V2
+  /* Keep HDR compensation for every selected candidate, including ordinary BSDFs sharing a
+   * reservoir with NPR. The compact UNORM closure color cannot hold this compensation. */
+  gbuffer::Header npr_header = gbuffer::Header::from_data(gbuf.header);
+  npr_header.npr_payload_set(true);
+#  ifdef MAT_NPR_SURFACE_DIFFUSION
+  npr_header.surface_diffusion_set(true);
+#  endif
+  float3 npr_indirect_weights = float3(1.0f);
+  float3 npr_shadow_strengths = float3(1.0f);
+  float3 npr_direct_gains = float3(1.0f);
+  for (uint i = 0u; i < 3u; i++) [[unroll]] {
+    if (pipe.closure_bin_count > i) [[static_branch]] {
+      ClosureUndetermined cl = gbuf_data.closure[i];
+#  ifdef MAT_NPR_SURFACE_DIFFUSION
+      srt.write_header_data(
+          out_texel, GBUF_DIFFUSION_RADIUS_LAYER + int(i), rgb9e5_encode(cl.npr.diffusion.xyz));
+      srt.write_header_data(
+          out_texel, GBUF_DIFFUSION_STRENGTH_LAYER + int(i), floatBitsToUint(cl.npr.diffusion.w));
+#  endif
+      npr_indirect_weights[i] = cl.npr.indirect_weight;
+      npr_shadow_strengths[i] = cl.npr.light_policy.strength;
+      npr_direct_gains[i] = cl.npr.light_policy.direct_gain;
+      srt.write_header_data(
+          out_texel, GBUF_NPR_LIGHT_POLICY_LAYER + int(i), cl.npr.light_policy.code);
+      npr_header.npr_direct_set(i, cl.npr.enabled && !gbuffer::closure_is_empty(cl));
+      srt.write_header_data(out_texel, GBUF_NPR_COLOR_LAYER + int(i), rgb9e5_encode(cl.color));
+      srt.write_header_data(
+          out_texel, GBUF_NPR_MULTIPLIER_LAYER + int(i), rgb9e5_encode(cl.npr.multiplier));
+      srt.write_header_data(
+          out_texel, GBUF_NPR_ADDITIVE_LAYER + int(i), rgb9e5_encode(cl.npr.additive));
+    }
+  }
+  srt.write_header_data(out_texel, GBUF_NPR_RIM_LAYER, rgb9e5_encode(sd.npr_rim * alpha_rcp));
+  srt.write_header_data(
+      out_texel, GBUF_NPR_INDIRECT_WEIGHT_LAYER, rgb9e5_encode(npr_indirect_weights));
+  srt.write_header_data(
+      out_texel, GBUF_NPR_SHADOW_STRENGTH_LAYER, rgb9e5_encode(npr_shadow_strengths));
+  srt.write_header_data(out_texel, GBUF_NPR_DIRECT_GAIN_LAYER, rgb9e5_encode(npr_direct_gains));
+  gbuf.header = npr_header.raw();
+#endif
 
   /* Output header and first closure using frame-buffer attachment. */
   frag_out.gbuf_header = gbuf.header;
@@ -237,10 +309,141 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
 
   /* ----- Radiance output ----- */
 
+  frag_out.npr_layer_coverage = 1u;
+
   /* Only output emission during the gbuffer pass. */
   frag_out.radiance = float4(sd.emission, 0.0f);
   frag_out.radiance.rgb *= 1.0f - sd.holdout;
   frag_out.radiance.a = sd.holdout;
+
+#ifdef MAT_OUTLINE_SHELL_AOV
+  /* Execute side outputs only after the visible shell sample survived all coverage tests. */
+  nodetree_outline_shell_aov(kg, sd, closure_rand);
+#endif
+
+  return;
+}
+
+/* NOTE: This removes the possibility of using gl_FragDepth. Depth Offset materials use the
+ * sibling entry-points below so they can keep late depth tests and write gl_FragDepth. */
+[[fragment]] [[early_fragment_tests]]
+void surf_deferred([[resource_table]] KernelGlobals &kg,
+                   [[resource_table]] PipelineConstants &pipe,
+                   [[resource_table]] SurfaceDeferred &srt,
+                   [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                   [[resource_table]] RenderPassOutput &render_passes,
+                   [[resource_table]] CryptomatteOutput &cryptomatte,
+                   [[resource_table]] const draw::Infos &infos,
+                   [[resource_table]] const draw::View &views,
+                   [[resource_table]] const Uniform &uni,
+                   [[resource_table]] const Sampling &sampling,
+                   [[resource_table]] const UtilityTexture &util_tx,
+                   [[in]] const VertOutCommon &interp,
+                   [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+                   [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+                   [[frag_coord]] const float4 frag_co,
+                   [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+                   [[out]] DeferredFragOut &frag_out,
+                   [[front_facing]] const bool front_face)
+{
+  float out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  const ViewMatrices view = views.get(0);
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_deferred_impl(kg,
+                     pipe,
+                     srt,
+                     gbuf_params,
+                     render_passes,
+                     cryptomatte,
+                     infos,
+                     views,
+                     uni,
+                     sampling,
+                     util_tx,
+                     interp,
+                     frag_co,
+                     frag_out,
+                     out_depth,
+                     sd);
+}
+
+[[fragment]]
+void surf_deferred_depth_offset(
+    [[resource_table]] KernelGlobals &kg,
+    [[resource_table]] PipelineConstants &pipe,
+    [[resource_table]] SurfaceDeferred &srt,
+    [[resource_table]] gbuffer::PackParameters &gbuf_params,
+    [[resource_table]] RenderPassOutput &render_passes,
+    [[resource_table]] CryptomatteOutput &cryptomatte,
+    [[resource_table]] const draw::Infos &infos,
+    [[resource_table]] const draw::View &views,
+    [[resource_table]] const Uniform &uni,
+    [[resource_table]] const Sampling &sampling,
+    [[resource_table]] const UtilityTexture &util_tx,
+    [[in]] const VertOutCommon &interp,
+    [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+    [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+    [[frag_coord]] const float4 frag_co,
+    [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+    [[out]] DeferredFragOut &frag_out,
+    [[front_facing]] const bool front_face,
+    [[frag_depth(any)]] float &out_depth)
+{
+  out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  const ViewMatrices view = views.get(0);
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_deferred_impl(kg,
+                     pipe,
+                     srt,
+                     gbuf_params,
+                     render_passes,
+                     cryptomatte,
+                     infos,
+                     views,
+                     uni,
+                     sampling,
+                     util_tx,
+                     interp,
+                     frag_co,
+                     frag_out,
+                     out_depth,
+                     sd);
 }
 
 }  // namespace eevee

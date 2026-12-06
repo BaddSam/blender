@@ -60,12 +60,15 @@ const EnumPropertyItem rna_enum_node_socket_type_items[] = {
 
 #  include <fmt/format.h>
 
+#  include <string>
+
 #  include "DNA_material_types.h"
 
 #  include "BLI_listbase.hh"
 #  include "BLI_math_vector_c.hh"
 #  include "BLI_string.hh"
 #  include "BLI_string_ref.hh"
+#  include "BLI_vector.hh"
 
 #  include "BKE_context.hh"
 #  include "BKE_main_invariants.hh"
@@ -89,6 +92,70 @@ extern FunctionRNA *rna_NodeSocket_draw_color_func;
 extern FunctionRNA *rna_NodeSocket_draw_color_simple_func;
 
 /* ******** Node Socket ******** */
+
+static std::string rna_glsl_int_choice_identifier(const int value)
+{
+  std::string value_text = std::to_string(value);
+  if (!value_text.empty() && value_text[0] == '-') {
+    value_text.replace(0, 1, "NEG_");
+  }
+  return "VALUE_" + value_text;
+}
+
+static bool rna_glsl_int_choice_items_equal(const Vector<bke::GLSLIntChoiceItem> &items,
+                                            const int *values,
+                                            const char *const *labels,
+                                            const int choices_num)
+{
+  if (items.size() != choices_num) {
+    return false;
+  }
+  for (const int i : IndexRange(choices_num)) {
+    if (items[i].value != values[i]) {
+      return false;
+    }
+    if (items[i].label != StringRefNull(labels[i] != nullptr ? labels[i] : "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RNA_node_socket_glsl_int_choices_register(bNodeSocket *socket,
+                                               const int *values,
+                                               const char *const *labels,
+                                               const int choices_num)
+{
+  if (socket == nullptr || socket->runtime == nullptr) {
+    return;
+  }
+  Vector<bke::GLSLIntChoiceItem> &items = socket->runtime->glsl_int_choices;
+  if (values == nullptr || labels == nullptr || choices_num <= 0) {
+    items.clear();
+    return;
+  }
+  if (rna_glsl_int_choice_items_equal(items, values, labels, choices_num)) {
+    return;
+  }
+
+  items.clear();
+  items.reserve(choices_num);
+  for (const int i : IndexRange(choices_num)) {
+    bke::GLSLIntChoiceItem item;
+    item.value = values[i];
+    item.label = labels[i] != nullptr ? labels[i] : "";
+    item.identifier = rna_glsl_int_choice_identifier(item.value);
+    items.append(std::move(item));
+  }
+}
+
+void RNA_node_socket_glsl_int_choices_unregister(bNodeSocket *socket)
+{
+  if (socket == nullptr || socket->runtime == nullptr) {
+    return;
+  }
+  socket->runtime->glsl_int_choices.clear();
+}
 
 static void rna_NodeSocket_draw(
     bContext *C, ui::Layout *layout, PointerRNA *ptr, PointerRNA *node_ptr, const StringRef text)
@@ -540,6 +607,13 @@ void rna_NodeSocketStandard_float_range(
     PointerRNA *ptr, float *min, float *max, float *softmin, float *softmax)
 {
   bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
+  if (sock == nullptr || sock->typeinfo == nullptr || sock->default_value == nullptr) {
+    *min = -FLT_MAX;
+    *max = FLT_MAX;
+    *softmin = 0.0f;
+    *softmax = 0.0f;
+    return;
+  }
   bNodeSocketValueFloat *dval = static_cast<bNodeSocketValueFloat *>(sock->default_value);
   int subtype = sock->typeinfo->subtype;
 
@@ -565,6 +639,13 @@ void rna_NodeSocketStandard_int_range(
     PointerRNA *ptr, int *min, int *max, int *softmin, int *softmax)
 {
   bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
+  if (sock == nullptr || sock->typeinfo == nullptr || sock->default_value == nullptr) {
+    *min = INT_MIN;
+    *max = INT_MAX;
+    *softmin = 0;
+    *softmax = 0;
+    return;
+  }
   bNodeSocketValueInt *dval = static_cast<bNodeSocketValueInt *>(sock->default_value);
   int subtype = sock->typeinfo->subtype;
 
@@ -582,6 +663,13 @@ void rna_NodeSocketStandard_vector_range(
     PointerRNA *ptr, float *min, float *max, float *softmin, float *softmax)
 {
   bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
+  if (sock == nullptr || sock->default_value == nullptr) {
+    *min = -FLT_MAX;
+    *max = FLT_MAX;
+    *softmin = 0.0f;
+    *softmax = 0.0f;
+    return;
+  }
   bNodeSocketValueVector *dval = static_cast<bNodeSocketValueVector *>(sock->default_value);
 
   if (dval->max < dval->min) {
@@ -629,6 +717,24 @@ int rna_NodeSocketStandard_int_default(PointerRNA *ptr, PropertyRNA * /*prop*/)
   }
   auto *decl = static_cast<const nodes::decl::Int *>(sock->runtime->declaration);
   return decl->default_value;
+}
+
+int rna_NodeSocketStandard_int_value_get(PointerRNA *ptr)
+{
+  const bNodeSocket *sock = static_cast<const bNodeSocket *>(ptr->data);
+  if (sock == nullptr || sock->default_value == nullptr) {
+    return 0;
+  }
+  return static_cast<const bNodeSocketValueInt *>(sock->default_value)->value;
+}
+
+void rna_NodeSocketStandard_int_value_set(PointerRNA *ptr, const int value)
+{
+  bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
+  if (sock == nullptr || sock->default_value == nullptr) {
+    return;
+  }
+  static_cast<bNodeSocketValueInt *>(sock->default_value)->value = value;
 }
 
 bool rna_NodeSocketStandard_boolean_default(PointerRNA *ptr, PropertyRNA * /*prop*/)
@@ -773,6 +879,40 @@ const EnumPropertyItem *RNA_node_socket_menu_itemf(bContext * /*C*/,
   const char *socket_translation_context = bke::node_socket_translation_context(*socket);
   RNA_def_property_translation_context(prop, socket_translation_context);
   return RNA_node_enum_definition_itemf(*data->enum_items, r_free);
+}
+
+const EnumPropertyItem *RNA_node_socket_glsl_int_choice_itemf(bContext * /*C*/,
+                                                              PointerRNA *ptr,
+                                                              PropertyRNA * /*prop*/,
+                                                              bool *r_free)
+{
+  if (ptr == nullptr || ptr->data == nullptr) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+
+  bNodeSocket *socket = static_cast<bNodeSocket *>(ptr->data);
+  if (socket->runtime == nullptr || socket->runtime->glsl_int_choices.is_empty()) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+  const Vector<bke::GLSLIntChoiceItem> &choices = socket->runtime->glsl_int_choices;
+
+  EnumPropertyItem tmp = {0};
+  EnumPropertyItem *result = nullptr;
+  int totitem = 0;
+  for (const bke::GLSLIntChoiceItem &choice : choices) {
+    tmp.value = choice.value;
+    tmp.identifier = choice.identifier.c_str();
+    tmp.icon = ICON_NONE;
+    tmp.name = choice.label.c_str();
+    tmp.description = choice.label.c_str();
+    RNA_enum_item_add(&result, &totitem, &tmp);
+  }
+
+  RNA_enum_item_end(&result, &totitem);
+  *r_free = true;
+  return result;
 }
 
 std::optional<std::string> rna_NodeSocketString_filepath_filter(const bContext * /*C*/,
@@ -1280,6 +1420,18 @@ static void rna_def_node_socket_int(BlenderRNA *brna,
   RNA_def_property_ui_description_func(prop, "rna_NodeSocketStandard_description_func");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeSocketStandard_value_update");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+
+  prop = RNA_def_property(srna, "glsl_int_choice_value", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_NULL_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_NodeSocketStandard_int_value_get",
+                              "rna_NodeSocketStandard_int_value_set",
+                              "RNA_node_socket_glsl_int_choice_itemf");
+  RNA_def_property_enum_default_func(prop, "rna_NodeSocketStandard_int_default");
+  RNA_def_property_ui_name_func(prop, "rna_NodeSocketStandard_name_func");
+  RNA_def_property_ui_description_func(prop, "rna_NodeSocketStandard_description_func");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeSocketStandard_value_update");
+  RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT | PROP_CONTEXT_UPDATE);
 
   RNA_def_struct_sdna_from(srna, "bNodeSocket", nullptr);
 }
@@ -2651,6 +2803,42 @@ static void rna_def_node_socket_subtypes(BlenderRNA *brna)
 
 void rna_def_node_socket_interface_subtypes(BlenderRNA *brna)
 {
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLineObjects", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Line Objects", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLineBrush", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Line Brush", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLinePlan", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Line Plan", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLineOcclusion", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Line Occlusion", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLineReduction", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Distance Reduction", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeTreeInterfaceSocketNPRLineMap", "NodeTreeInterfaceSocket");
+    RNA_def_struct_ui_text(srna, "Line Map", "Geometry line graph interface");
+    RNA_def_struct_sdna(srna, "bNodeTreeInterfaceSocket");
+    rna_def_node_tree_interface_socket_builtin(srna);
+  }
   /* NOTE: interface items are defined outside this file.
    * The subtypes must be defined after the base type, so this function
    * is called from the interface rna file to ensure correct order. */
@@ -2760,6 +2948,40 @@ void RNA_def_node_socket_subtypes(BlenderRNA *brna)
 
   rna_def_node_socket_standard(brna);
   rna_def_node_socket_subtypes(brna);
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLineObjects", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Line Objects", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLineBrush", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Line Brush", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLinePlan", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Line Plan", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLineOcclusion", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Line Occlusion", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLineReduction", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Distance Reduction", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NodeSocketNPRLineMap", "NodeSocketStandard");
+    RNA_def_struct_ui_text(srna, "Line Map", "Geometry line graph descriptor");
+    RNA_def_struct_sdna(srna, "bNodeSocket");
+  }
+
 }
 
 }  // namespace blender

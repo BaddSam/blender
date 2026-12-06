@@ -422,6 +422,16 @@ class TreeDisplayDataAPI final : public AbstractTreeDisplay {
 };
 
 /* -------------------------------------------------------------------- */
+/* Eevee Performance Tree-Display */
+
+class TreeDisplayEeveePerformance final : public AbstractTreeDisplay {
+ public:
+  TreeDisplayEeveePerformance(SpaceOutliner &space_outliner);
+
+  ListBaseT<TreeElement> build_tree(const TreeSourceData &source_data) override;
+};
+
+/* -------------------------------------------------------------------- */
 /* Tree-Element Creation (needs the complete #AbstractTreeDisplay above) */
 
 template<typename ElementType, typename... Args>

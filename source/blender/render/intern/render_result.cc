@@ -588,8 +588,12 @@ static int order_render_passes(const void *a, const void *b)
   return (rpa->view_id < rpb->view_id);
 }
 
-RenderResult *render_result_new_from_exr(
-    ExrReadHandle *exrhandle, const char *colorspace, bool predivide, int rectx, int recty)
+RenderResult *render_result_new_from_exr(ExrReadHandle *exrhandle,
+                                         const char *colorspace,
+                                         bool predivide,
+                                         int rectx,
+                                         int recty,
+                                         bool use_part_colorspaces)
 {
   RenderResult *rr = MEM_new<RenderResult>(__func__);
 
@@ -612,7 +616,7 @@ RenderResult *render_result_new_from_exr(
   }
 
   /* Read all passes. */
-  IMB_exr_read_passes(exrhandle, entries, colorspace, predivide);
+  IMB_exr_read_passes(exrhandle, entries, colorspace, predivide, use_part_colorspaces);
 
   /* Create corresponding render layers and render passes. */
   for (ExrPassInfo &entry : entries) {

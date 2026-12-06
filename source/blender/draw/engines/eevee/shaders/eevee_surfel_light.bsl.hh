@@ -46,12 +46,16 @@ void eval_light([[resource_table]] EvalLight & /*srt*/,
   ctx.texel = float2(0.0f);
   ctx.thickness = Thickness::zero();
   ctx.receiver_light_set = surfel.receiver_light_set;
+  ctx.receiver_id = 0u;
   ctx.terminator_normal_offset = 0.0f;
   ctx.terminator_geometry_offset = 0.0f;
+  ctx.light_shader_surfel_index = index;
+  ctx.light_shader_surfel_len = int(surfels.capture_info_buf.surfel_len);
   ctx.ray_count = uni.uniform_buf.shadow.ray_count;
   ctx.ray_step_count = uni.uniform_buf.shadow.step_count;
 
-  BsdfClosure cl_reflect;
+  BsdfClosure cl_reflect = {};
+  cl_reflect.npr = closure_npr_direct_default();
   cl_reflect.N = surfel.normal;
   cl_reflect.type = CLOSURE_BSDF_DIFFUSE_ID;
   ctx.stack.cl[0] = light_eval_context_create(util_tx, cl_reflect, V);
@@ -62,7 +66,8 @@ void eval_light([[resource_table]] EvalLight & /*srt*/,
                                                            surfel.albedo_front;
   }
 
-  BsdfClosure cl_transmit;
+  BsdfClosure cl_transmit = {};
+  cl_transmit.npr = closure_npr_direct_default();
   cl_transmit.N = -surfel.normal;
   cl_transmit.type = CLOSURE_BSDF_DIFFUSE_ID;
   ctx.stack.cl[0] = light_eval_context_create(util_tx, cl_transmit, -V);
@@ -86,6 +91,7 @@ PipelineCompute eevee_surfel_light(eevee::surfel::eval_light,
                                        .shadow_random = false,
                                    },
                                    eevee::LightEvalConstants{
+                                       .use_light_shader_surfel_eval = true,
                                        .light_closure_eval_count_reflect = 1,
                                        .light_closure_eval_count_transmit = 0,
                                        .light_closure_count_reflect = 1,

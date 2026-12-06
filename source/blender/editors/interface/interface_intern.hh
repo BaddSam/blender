@@ -558,6 +558,8 @@ struct ButtonHSVCube : public Button {
 /** Derived struct for #ButtonType::ColorBand. */
 struct ButtonColorBand : public Button {
   ColorBand *edit_coba = nullptr;
+  bool use_oklab = false;
+  std::shared_ptr<CustomColorRampData> custom;
 };
 
 /** Derived struct for #ButtonType::CurveProfile. */

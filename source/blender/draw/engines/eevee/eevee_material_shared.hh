@@ -21,6 +21,7 @@ namespace blender::eevee {
 enum eMaterialPipeline {
   /* G-Buffer pass, lighting is calculated in a separate pass. */
   MAT_PIPE_DEFERRED = 0,
+  MAT_PIPE_DEFERRED_NPR,
   /* Main shading pass where lighting is calculated per-pixel during geometry submission. */
   MAT_PIPE_FORWARD,
 
@@ -50,6 +51,15 @@ enum eMaterialPipeline {
 
   /* Pipeline for surfel capture. */
   MAT_PIPE_CAPTURE,
+  MAT_PIPE_FILTER,
+  MAT_PIPE_BAKE_COLOR,
+  /* Marked mesh edges, using the material's vertex displacement. */
+  MAT_PIPE_OUTLINE_FREESTYLE,
+  /* Undithered body coverage for the optional outline shell self-occlusion test. */
+  MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH,
+  MAT_PIPE_HIT_EVAL,
+  MAT_PIPE_SHADOW_TINT,
+  MAT_PIPE_HARDWARE_SHELL_GEOMETRY,
 };
 
 /**
@@ -61,6 +71,9 @@ enum eMaterialGeometry {
   MAT_GEOM_MESH = 0,
   MAT_GEOM_POINTCLOUD,
   MAT_GEOM_CURVES,
+  /* Mesh with material tessellation. Each triangle is subdivided inside the vertex shader using
+   * primitive expansion. The mesh data is read from storage buffers. */
+  MAT_GEOM_MESH_TESS,
 
   /* GSplats are a type of point-clouds . */
   MAT_GEOM_GSPLAT,

@@ -18,15 +18,19 @@
 #include "eevee_nodetree_frag_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
+#include "eevee_transparency.bsl.hh"
 
 float4 closure_to_rgba_hybrid(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
 {
+  [[resource_table]] const eevee::PipelineConstants &pipe = kg.pipe;
   if (!kg.pipe.is_occupancy_pipe) [[static_branch]] {
     draw::ID id{sd.resource_id_raw};
     const uint resource_id = id.resource_id<1>();
     const float2 frag_co = sd.frag_co.xy;
 
     float3 radiance, transmittance;
+    float3 nodetree_P = sd.P;
+    sd.P = sd.forward_lighting_P;
     eevee::forward_lighting_eval(
         kg, sd, kg.view.get(0), resource_id, sd.thickness, frag_co, radiance, transmittance);
 
@@ -35,21 +39,26 @@ float4 closure_to_rgba_hybrid(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/
     float closure_rand = fract(noise + kg.sampling.rng_1D_get(SAMPLING_CLOSURE));
     closure_weights_reset(kg, sd, closure_rand);
 
-    if (kg.pipe.use_forward_lighting && kg.pipe.use_transparency) [[static_branch]] {
+    if (pipe.use_forward_lighting && pipe.use_transparency) [[static_branch]] {
+      [[resource_table]] eevee::PreviousLayerHiZ &prev_hiz = kg.previous_layer_hiz;
+      [[resource_table]] eevee::PreviousLayerRadiance &prev_radiance = kg.previous_layer_radiance;
       float3 V = -kg.view.get(0).world_incident_vector(sd.P);
-      eevee::LightProbeSample samp = kg.lightprobes.load(frag_co, sd.P, sd.N, V);
-      float3 radiance_behind = kg.lightprobes.spheres.spherical_sample_normalized_with_parallax(
-          samp, sd.P, V, 0.0f);
+      float3 radiance_behind = float3(0.0f);
+      if (pipe.use_forward_lighting || pipe.use_lightprobe_data) [[static_branch]] {
+        eevee::LightProbeSample samp = kg.lightprobes.load(frag_co, sd.P, sd.N, V);
+        radiance_behind = kg.lightprobes.spheres.spherical_sample_normalized_with_parallax(
+            samp, sd.P, V, 0.0f);
+      }
 
       int2 texel = int2(frag_co);
-      if (texelFetchExtend(kg.previous_layer_hiz.hiz_prev_tx, texel, 0).x != 1.0f) {
-        radiance_behind =
-            texelFetch(kg.previous_layer_radiance.previous_layer_radiance_tx, texel, 0).xyz;
+      if (texelFetchExtend(prev_hiz.hiz_prev_tx, texel, 0).x != 1.0f) {
+        radiance_behind = texelFetch(prev_radiance.previous_layer_radiance_tx, texel, 0).xyz;
       }
 
       radiance += radiance_behind * saturate(transmittance);
     }
 
+    sd.P = nodetree_P;
     return float4(radiance, saturate(1.0f - average(transmittance)));
   }
   return float4(0);
@@ -97,53 +106,56 @@ struct HybridFragOut {
   [[frag_color(4)]] float4 gbuf_closure2;
 };
 
-/* NOTE: This removes the possibility of using gl_FragDepth. */
-[[fragment]] [[early_fragment_tests]]
-void surf_hybrid([[resource_table]] KernelGlobals &kg,
-                 [[resource_table]] PipelineConstants &pipe,
-                 [[resource_table]] SurfaceHybrid &srt,
-                 [[resource_table]] gbuffer::PackParameters &gbuf_params,
-                 [[resource_table]] LightEvalIterator & /*lights*/,
-                 [[resource_table]] LightprobeRenderData & /*lightprobes*/,
-                 [[resource_table]] LightprobePlaneRenderData & /*lightprobe_planes*/,
-                 [[resource_table]] CryptomatteOutput &cryptomatte,
-                 [[resource_table]] RenderPassOutput &render_passes,
-                 [[resource_table]] const draw::View &views,
-                 [[resource_table]] const draw::Infos & /*infos*/,
-                 [[resource_table]] const Uniform &uni,
-                 [[resource_table]] const Sampling &sampling,
-                 [[resource_table]] const UtilityTexture &util_tx,
-                 [[in]] const VertOutCommon &interp,
-                 [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
-                 [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
-                 [[frag_coord]] const float4 frag_co,
-                 [[out]] HybridFragOut &frag_out,
-                 [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
-                 [[front_facing]] const bool front_face)
+void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
+                      [[resource_table]] PipelineConstants &pipe,
+                      [[resource_table]] SurfaceHybrid &srt,
+                      [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                      [[resource_table]] LightEvalIterator &lights,
+                      [[resource_table]] LightprobeRenderData &lightprobes,
+                      [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+                      [[resource_table]] CryptomatteOutput &cryptomatte,
+                      [[resource_table]] RenderPassOutput &render_passes,
+                      [[resource_table]] const draw::View &views,
+                      [[resource_table]] const draw::Infos &infos,
+                      [[resource_table]] const Uniform &uni,
+                      [[resource_table]] const Sampling &sampling,
+                      [[resource_table]] const UtilityTexture &util_tx,
+                      const VertOutCommon &interp,
+                      const float4 frag_co,
+                      HybridFragOut &frag_out,
+                      float &out_depth,
+                      ShadingData &sd)
 {
   draw::ID id{interp.resource_id_raw};
   const uint resource_id = id.resource_id<1>();
 
-  const ViewMatrices view = views.get(0);
-
-  float3 barycentric_co = float3(0.0f);
-  if (pipe.use_barycentric) [[static_branch]] {
-    barycentric_co = bary_co;
-  }
-
-  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
-  if (pipe.is_mesh) [[static_branch]] {
-    init_globals_mesh(interp, sd, barycentric_co);
-  }
-  else if (pipe.is_curves) [[static_branch]] {
-    init_globals_curves(interp, curves_interp, sd, view);
-  }
-  else if (pipe.is_pointcloud) [[static_branch]] {
-    init_globals_pointcloud(ptcloud_interp, sd);
-  }
-
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float closure_rand = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+
+#ifdef MAT_DEPTH_OFFSET
+  float depth_offset = nodetree_depth_offset(kg, sd);
+  if (!material_depth_offset_fragment_matches_prepass(kg, sd, depth_offset)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
+
+  bool use_surface_depth = false;
+  float surface_depth = 0.0f;
+#ifdef MAT_DEPTH_OFFSET_NO_LIGHTING
+  use_surface_depth = !material_depth_offset_is_zero(kg, sd, depth_offset);
+  surface_depth = use_surface_depth ? reverse_z::read(frag_co.z) : 0.0f;
+#endif
+
+#ifdef MAT_DEPTH_OFFSET
+  if (!material_depth_offset_is_zero(kg, sd, depth_offset)) {
+    float3 depth_offset_P = material_depth_offset_apply_nodetree_position(kg, sd, depth_offset);
+#  ifndef MAT_DEPTH_OFFSET_NO_LIGHTING
+    sd.forward_lighting_P = depth_offset_P;
+#  endif
+  }
+  material_depth_offset_write(kg, sd, depth_offset, out_depth);
+#endif
 
   sd.thickness = Thickness::from(nodetree_thickness(kg, sd),
                                  ThicknessMode(kg.nt.node_tree.thickness_mode));
@@ -151,6 +163,17 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
   fragment_displacement(kg, sd);
 
   nodetree_surface(kg, sd, closure_rand);
+
+#ifdef MAT_OUTLINE_SHELL
+  if (hashed_transparency::should_discard(average(sd.transmittance),
+                                          uni.pipeline_buf.alpha_hash_scale,
+                                          sampling.rng_1D_get(SAMPLING_TRANSPARENCY),
+                                          sd.P))
+  {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
 
   sd.holdout = saturate(sd.holdout);
 
@@ -174,7 +197,8 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
 
   int2 out_texel = int2(frag_co.xy);
 
-  bool use_light_linking = receiver_light_set_get(object_infos) != 0;
+  bool use_light_linking = receiver_light_set_get(object_infos) != 0 ||
+                           world_environment_disabled_get(object_infos);
   bool use_terminator_offset = object_infos.shadow_terminator_normal_offset > 0.0f;
 
   /* ----- Render Passes output ----- */
@@ -184,6 +208,7 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
   render_passes.store_color(
       out_texel, uni.uniform_buf.render_pass.emission_id, float4(sd.emission, 1.0f));
 
+  bool has_light_passes = false;
   if (pipe.use_lighting_nodes) [[static_branch]] {
     float light_sample_rcp = safe_rcp(float(sd.light_accum.light_accumulation_count));
     sd.light_accum.diffuse_color *= light_sample_rcp;
@@ -196,6 +221,7 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
     if (uni.uniform_buf.render_pass.diffuse_light_id >= 0 &&
         uni.uniform_buf.render_pass.diffuse_color_id >= 0)
     {
+      has_light_passes = true;
       render_passes.store_color(out_texel,
                                 uni.uniform_buf.render_pass.diffuse_light_id,
                                 float4(sd.light_accum.diffuse_light, 1.0f));
@@ -210,6 +236,7 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
     if (uni.uniform_buf.render_pass.specular_light_id >= 0 &&
         uni.uniform_buf.render_pass.specular_color_id >= 0)
     {
+      has_light_passes = true;
       render_passes.store_color(
           out_texel,
           uni.uniform_buf.render_pass.specular_light_id,
@@ -254,11 +281,68 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
-  const bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+  bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+#ifdef MAT_PRINCIPLED_NPR_V2
+  use_object_id = true;
+#endif
 
   float3 gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);
-  gbuffer::Packed gbuf = gbuffer::pack(
-      gbuf_params, gbuf_data, sd.Ng, sd.N, sd.thickness, use_object_id);
+  gbuffer::Packed gbuf = gbuffer::pack(gbuf_params,
+                                       gbuf_data,
+                                       sd.Ng,
+                                       sd.N,
+                                       sd.thickness,
+                                       use_object_id,
+                                       use_surface_depth,
+                                       surface_depth);
+
+#ifdef MAT_PRINCIPLED_NPR_V2
+  /* Keep HDR compensation for every selected candidate, including ordinary BSDFs sharing a
+   * reservoir with NPR. The compact UNORM closure color cannot hold this compensation. */
+  gbuffer::Header npr_header = gbuffer::Header::from_data(gbuf.header);
+  npr_header.npr_payload_set(true);
+#  ifdef MAT_NPR_SURFACE_DIFFUSION
+  npr_header.surface_diffusion_set(true);
+#  endif
+  float3 npr_indirect_weights = float3(1.0f);
+  float3 npr_shadow_strengths = float3(1.0f);
+  float3 npr_direct_gains = float3(1.0f);
+  for (uint i = 0u; i < 3u; i++) [[unroll]] {
+    if (pipe.closure_bin_count > i) [[static_branch]] {
+      ClosureUndetermined cl = gbuf_data.closure[i];
+#  ifdef MAT_NPR_SURFACE_DIFFUSION
+      srt.write_header_data(
+          out_texel, GBUF_DIFFUSION_RADIUS_LAYER + int(i), rgb9e5_encode(cl.npr.diffusion.xyz));
+      srt.write_header_data(
+          out_texel, GBUF_DIFFUSION_STRENGTH_LAYER + int(i), floatBitsToUint(cl.npr.diffusion.w));
+#  endif
+      npr_indirect_weights[i] = cl.npr.indirect_weight;
+      npr_shadow_strengths[i] = cl.npr.light_policy.strength;
+      npr_direct_gains[i] = cl.npr.light_policy.direct_gain;
+      srt.write_header_data(
+          out_texel, GBUF_NPR_LIGHT_POLICY_LAYER + int(i), cl.npr.light_policy.code);
+      npr_header.npr_direct_set(i, cl.npr.enabled && !gbuffer::closure_is_empty(cl));
+      srt.write_header_data(out_texel, GBUF_NPR_COLOR_LAYER + int(i), rgb9e5_encode(cl.color));
+      srt.write_header_data(
+          out_texel, GBUF_NPR_MULTIPLIER_LAYER + int(i), rgb9e5_encode(cl.npr.multiplier));
+      srt.write_header_data(
+          out_texel, GBUF_NPR_ADDITIVE_LAYER + int(i), rgb9e5_encode(cl.npr.additive));
+    }
+  }
+  srt.write_header_data(out_texel, GBUF_NPR_RIM_LAYER, rgb9e5_encode(sd.npr_rim * alpha_rcp));
+  srt.write_header_data(
+      out_texel, GBUF_NPR_INDIRECT_WEIGHT_LAYER, rgb9e5_encode(npr_indirect_weights));
+  srt.write_header_data(
+      out_texel, GBUF_NPR_SHADOW_STRENGTH_LAYER, rgb9e5_encode(npr_shadow_strengths));
+  srt.write_header_data(out_texel, GBUF_NPR_DIRECT_GAIN_LAYER, rgb9e5_encode(npr_direct_gains));
+  gbuf.header = npr_header.raw();
+#endif
+
+  if (has_light_passes) {
+    gbuffer::Header header = gbuffer::Header::from_data(gbuf.header);
+    header.mark_hybrid_light_passes();
+    gbuf.header = header.raw();
+  }
 
   /* Output header and first closure using frame-buffer attachment. */
   frag_out.gbuf_header = gbuf.header;
@@ -323,5 +407,144 @@ void surf_hybrid([[resource_table]] KernelGlobals &kg,
   frag_out.radiance = float4(sd.emission, 0.0f);
   frag_out.radiance.rgb *= 1.0f - sd.holdout;
   frag_out.radiance.a = sd.holdout;
+#ifdef MAT_OUTLINE_SHELL_AOV
+  /* Shader to RGB in an AOV selects Hybrid even when the shell color is unlit. */
+  nodetree_outline_shell_aov(kg, sd, closure_rand);
+#endif
+
+  return;
 }
+
+/* NOTE: This removes the possibility of using gl_FragDepth. Depth Offset materials use the
+ * sibling entry-point below so they can keep late depth tests and write gl_FragDepth. */
+[[fragment]] [[early_fragment_tests]]
+void surf_hybrid([[resource_table]] KernelGlobals &kg,
+                 [[resource_table]] PipelineConstants &pipe,
+                 [[resource_table]] SurfaceHybrid &srt,
+                 [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                 [[resource_table]] LightEvalIterator &lights,
+                 [[resource_table]] LightprobeRenderData &lightprobes,
+                 [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+                 [[resource_table]] CryptomatteOutput &cryptomatte,
+                 [[resource_table]] RenderPassOutput &render_passes,
+                 [[resource_table]] const draw::View &views,
+                 [[resource_table]] const draw::Infos &infos,
+                 [[resource_table]] const Uniform &uni,
+                 [[resource_table]] const Sampling &sampling,
+                 [[resource_table]] const UtilityTexture &util_tx,
+                 [[in]] const VertOutCommon &interp,
+                 [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+                 [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+                 [[frag_coord]] const float4 frag_co,
+                 [[out]] HybridFragOut &frag_out,
+                 [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+                 [[front_facing]] const bool front_face)
+{
+  float out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  const ViewMatrices view = views.get(0);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_hybrid_impl(kg,
+                   pipe,
+                   srt,
+                   gbuf_params,
+                   lights,
+                   lightprobes,
+                   lightprobe_planes,
+                   cryptomatte,
+                   render_passes,
+                   views,
+                   infos,
+                   uni,
+                   sampling,
+                   util_tx,
+                   interp,
+                   frag_co,
+                   frag_out,
+                   out_depth,
+                   sd);
+}
+
+[[fragment]]
+void surf_hybrid_depth_offset(
+    [[resource_table]] KernelGlobals &kg,
+    [[resource_table]] PipelineConstants &pipe,
+    [[resource_table]] SurfaceHybrid &srt,
+    [[resource_table]] gbuffer::PackParameters &gbuf_params,
+    [[resource_table]] LightEvalIterator &lights,
+    [[resource_table]] LightprobeRenderData &lightprobes,
+    [[resource_table]] LightprobePlaneRenderData &lightprobe_planes,
+    [[resource_table]] CryptomatteOutput &cryptomatte,
+    [[resource_table]] RenderPassOutput &render_passes,
+    [[resource_table]] const draw::View &views,
+    [[resource_table]] const draw::Infos &infos,
+    [[resource_table]] const Uniform &uni,
+    [[resource_table]] const Sampling &sampling,
+    [[resource_table]] const UtilityTexture &util_tx,
+    [[in]] const VertOutCommon &interp,
+    [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+    [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+    [[frag_coord]] const float4 frag_co,
+    [[out]] HybridFragOut &frag_out,
+    [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+    [[front_facing]] const bool front_face,
+    [[frag_depth(any)]] float &out_depth)
+{
+  out_depth = frag_co.z;
+  material_surface_cull_discard(front_face);
+  const ViewMatrices view = views.get(0);
+  float3 barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) [[static_branch]] {
+    barycentric_co = bary_co;
+  }
+
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  sd.forward_lighting_P = sd.P;
+  if (pipe.is_mesh) [[static_branch]] {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) [[static_branch]] {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) [[static_branch]] {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  surf_hybrid_impl(kg,
+                   pipe,
+                   srt,
+                   gbuf_params,
+                   lights,
+                   lightprobes,
+                   lightprobe_planes,
+                   cryptomatte,
+                   render_passes,
+                   views,
+                   infos,
+                   uni,
+                   sampling,
+                   util_tx,
+                   interp,
+                   frag_co,
+                   frag_out,
+                   out_depth,
+                   sd);
+}
+
 }  // namespace eevee

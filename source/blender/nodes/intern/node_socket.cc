@@ -652,6 +652,10 @@ static void refresh_node(
     Main *bmain, bNodeTree &ntree, bNode &node, nodes::NodeDeclaration &node_decl, bool do_id_user)
 {
   if (node_decl.skip_updating_sockets) {
+    /* The declaration object may have been rebuilt even when sockets stay untouched.
+     * Clear per-socket declaration pointers so UI/runtime code never dereferences
+     * stale callbacks from the previous declaration instance. */
+    bke::node_socket_declarations_update(&node);
     return;
   }
   if (!node_decl.matches(node)) {

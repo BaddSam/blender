@@ -37,6 +37,9 @@ struct LightEvalContext {
   /* Output both shadowed and unshadowed for shadow denoising. */
   packed_float3 light_shadowed;
   packed_float3 light_unshadowed;
+  /* Preserve the material normal when translucent LTC evaluation temporarily changes N. */
+  packed_float3 shadow_N;
+  ClosureNPRLightPolicy npr_policy;
   /* Packed LTC matrix and attenuation data. */
   eevee::LTCData::Packed ltc_data_packed;
 };
@@ -60,15 +63,16 @@ struct BsdfClosure {
   ClosureType type;
   /* Additional data different for each closure type. */
   packed_float4 data;
+  ClosureNPRDirect npr;
 
   static BsdfClosure make(ClosureUndetermined cl)
   {
-    return {.color = cl.color, .N = cl.N, .type = cl.type, .data = cl.data};
+    return {.color = cl.color, .N = cl.N, .type = cl.type, .data = cl.data, .npr = cl.npr};
   }
 
   ClosureUndetermined to_closure_undetermined() const
   {
-    return {.color = color, .N = N, .type = type, .data = data};
+    return {.color = color, .N = N, .type = type, .data = data, .npr = npr};
   }
 
   /* High level functions. Will call the correct override for each class. */
@@ -112,6 +116,40 @@ struct BsdfClosure {
     virtual float perceived_roughness() const = 0;
   };
 };
+
+bool closure_has_surface_diffusion(BsdfClosure cl)
+{
+  return cl.npr.diffusion.w > 0.0f && reduce_max(cl.npr.diffusion.xyz) > 0.0f;
+}
+
+bool closure_is_anisotropic(BsdfClosure cl)
+{
+  return cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID && cl.data.y > 0.0f;
+}
+
+bool closure_is_npr_reflection(BsdfClosure cl)
+{
+  return cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID && cl.npr.enabled;
+}
+
+float3 closure_reflection_tangent(BsdfClosure cl)
+{
+  return closure_tangent_orthogonalize(cl.N, closure_tangent_unpack(cl.data.zw));
+}
+
+float3x3 closure_reflection_frame(BsdfClosure cl)
+{
+  float3 T = closure_reflection_tangent(cl);
+  return float3x3(T, cross(cl.N, T), cl.N);
+}
+
+float closure_tangent_angle_pack(BsdfClosure cl)
+{
+  float3 T0 = closure_tangent_orthogonalize(cl.N, float3(0.0f));
+  float3 B0 = cross(cl.N, T0);
+  float3 T = closure_reflection_tangent(cl);
+  return fract(atan(dot(T, B0), dot(T, T0)) / 3.141592653589793f + 1.0f);
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Utils

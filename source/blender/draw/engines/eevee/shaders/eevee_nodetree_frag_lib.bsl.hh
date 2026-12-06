@@ -8,6 +8,7 @@
 
 #include "eevee_geom_types_lib.bsl.hh"
 #include "eevee_nodetree_lib.bsl.hh"
+#include "eevee_bevel_lib.bsl.hh"
 
 /* Loading of the attributes into GlobalData. */
 void attrib_load(WorldPoint /*domain*/) {}
@@ -28,6 +29,13 @@ Closure nodetree_surface(KernelGlobals & /*kg*/, ShadingData & /*sd*/, float /*c
   return Closure(0);
 }
 
+/* Shell AOV side outputs, evaluated after shell coverage tests. */
+void nodetree_outline_shell_aov(KernelGlobals & /*kg*/,
+                               ShadingData & /*sd*/,
+                               float /*closure_rand*/)
+{
+}
+
 /* Material graph connected to the volume output. */
 Closure nodetree_volume(KernelGlobals & /*kg*/, ShadingData & /*sd*/)
 {
@@ -38,6 +46,12 @@ Closure nodetree_volume(KernelGlobals & /*kg*/, ShadingData & /*sd*/)
 float nodetree_thickness(KernelGlobals & /*kg*/, ShadingData & /*sd*/)
 {
   return 0.1f;
+}
+
+/* Material graph connected to the depth offset output. */
+float nodetree_depth_offset(KernelGlobals & /*kg*/, ShadingData & /*sd*/)
+{
+  return 0.0f;
 }
 
 #endif

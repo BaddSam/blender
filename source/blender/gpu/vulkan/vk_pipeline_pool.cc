@@ -20,6 +20,7 @@
 #include "vk_backend.hh"
 #include "vk_graphics_pipeline.hh"
 #include "vk_pipeline_pool.hh"
+#include "vk_to_string.hh"
 
 namespace blender {
 
@@ -29,6 +30,58 @@ extern "C" char build_hash[];
 static CLG_LogRef LOG = {"gpu.vulkan"};
 
 namespace gpu {
+
+static void gpu_stencil_op_to_string(std::stringstream &result, const GPUStencilOp operation)
+{
+  if (!GPU_stencil_op_is_custom(operation)) {
+    switch (operation) {
+      case GPU_STENCIL_OP_REPLACE:
+        result << "GPU_STENCIL_OP_REPLACE";
+        return;
+      case GPU_STENCIL_OP_COUNT_DEPTH_PASS:
+        result << "GPU_STENCIL_OP_COUNT_DEPTH_PASS";
+        return;
+      case GPU_STENCIL_OP_COUNT_DEPTH_FAIL:
+        result << "GPU_STENCIL_OP_COUNT_DEPTH_FAIL";
+        return;
+      case GPU_STENCIL_OP_NONE:
+        result << "GPU_STENCIL_OP_NONE";
+        return;
+      default:
+        BLI_assert_unreachable();
+        result << "GPU_STENCIL_OP_NONE";
+        return;
+    }
+  }
+
+  result << "GPU_stencil_op_create(";
+  auto op_to_string = [](const GPUStencilOpType operation) {
+    switch (operation) {
+      case GPU_STENCIL_OP_KEEP:
+        return "GPU_STENCIL_OP_KEEP";
+      case GPU_STENCIL_OP_ZERO:
+        return "GPU_STENCIL_OP_ZERO";
+      case GPU_STENCIL_OP_REPLACE_VALUE:
+        return "GPU_STENCIL_OP_REPLACE_VALUE";
+      case GPU_STENCIL_OP_INCREMENT_CLAMP:
+        return "GPU_STENCIL_OP_INCREMENT_CLAMP";
+      case GPU_STENCIL_OP_DECREMENT_CLAMP:
+        return "GPU_STENCIL_OP_DECREMENT_CLAMP";
+      case GPU_STENCIL_OP_INVERT:
+        return "GPU_STENCIL_OP_INVERT";
+      case GPU_STENCIL_OP_INCREMENT_WRAP:
+        return "GPU_STENCIL_OP_INCREMENT_WRAP";
+      case GPU_STENCIL_OP_DECREMENT_WRAP:
+        return "GPU_STENCIL_OP_DECREMENT_WRAP";
+      default:
+        BLI_assert_unreachable();
+        return "GPU_STENCIL_OP_KEEP";
+    }
+  };
+  result << op_to_string(GPU_stencil_op_stencil_fail(operation)) << ", ";
+  result << op_to_string(GPU_stencil_op_depth_fail(operation)) << ", ";
+  result << op_to_string(GPU_stencil_op_depth_pass(operation)) << ")";
+}
 
 void VKPipelinePool::init()
 {
@@ -162,12 +215,17 @@ static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphic
   /* Build pipeline. */
   VkPipeline pipeline = VK_NULL_HANDLE;
   double start_time = BLI_time_now_seconds();
-  device.functions.vkCreateGraphicsPipelines(device.vk_handle(),
-                                             vk_pipeline_cache,
-                                             1,
-                                             &builder.vk_graphics_pipeline_create_info,
-                                             nullptr,
-                                             &pipeline);
+  const VkResult result = device.functions.vkCreateGraphicsPipelines(
+      device.vk_handle(),
+      vk_pipeline_cache,
+      1,
+      &builder.vk_graphics_pipeline_create_info,
+      nullptr,
+      &pipeline);
+  if (result != VK_SUCCESS) {
+    CLOG_ERROR(&LOG, "Could not create graphics pipeline %s: %s", name.c_str(), to_string(result));
+    return VK_NULL_HANDLE;
+  }
   double end_time = BLI_time_now_seconds();
   debug::object_label(pipeline, name);
   CLOG_DEBUG(&LOG,
@@ -190,6 +248,11 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
   VkPipeline shaders_lib = device.pipelines.get_or_create_shaders_lib(graphics_info.shaders);
   VkPipeline fragment_output_lib = device.pipelines.get_or_create_fragment_output_lib(
       graphics_info.fragment_out);
+  if (vertex_input_lib == VK_NULL_HANDLE || shaders_lib == VK_NULL_HANDLE ||
+      fragment_output_lib == VK_NULL_HANDLE)
+  {
+    return VK_NULL_HANDLE;
+  }
 
   std::array<VkPipeline, 3> pipeline_libraries = {
       vertex_input_lib, shaders_lib, fragment_output_lib};
@@ -222,8 +285,12 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
       vk_pipeline_base,
       0};
   double start_link_time = BLI_time_now_seconds();
-  device.functions.vkCreateGraphicsPipelines(
+  const VkResult result = device.functions.vkCreateGraphicsPipelines(
       device.vk_handle(), vk_pipeline_cache, 1, &linking_pipeline_create_info, nullptr, &pipeline);
+  if (result != VK_SUCCESS) {
+    CLOG_DEBUG(&LOG, "Could not link graphics pipeline %s: %s", name.c_str(), to_string(result));
+    return VK_NULL_HANDLE;
+  }
   double end_time = BLI_time_now_seconds();
   debug::object_label(pipeline, name);
   CLOG_TRACE(&LOG,
@@ -246,7 +313,12 @@ VkPipeline VKPipelineMap<VKGraphicsInfo>::create(const VKGraphicsInfo &graphics_
   VKDevice &device = VKBackend::get().device;
   const VKExtensions &extensions = device.extensions_get();
   if (extensions.graphics_pipeline_library) {
-    return create_graphics_pipeline_libs(graphics_info, vk_pipeline_cache, vk_pipeline_base, name);
+    if (const VkPipeline pipeline = create_graphics_pipeline_libs(
+            graphics_info, vk_pipeline_cache, vk_pipeline_base, name))
+    {
+      return pipeline;
+    }
+    CLOG_DEBUG(&LOG, "Retrying graphics pipeline %s without libraries", name.c_str());
   }
   return create_graphics_pipeline_no_libs(
       graphics_info, vk_pipeline_cache, vk_pipeline_base, name);
@@ -413,8 +485,14 @@ std::string VKGraphicsInfo::pipeline_info_source() const
     case GPU_DEPTH_GREATER_EQUAL:
       result << "GPU_DEPTH_GREATER_EQUAL";
       break;
+    case GPU_DEPTH_NOT_EQUAL:
+      result << "GPU_DEPTH_NOT_EQUAL";
+      break;
     case GPU_DEPTH_ALWAYS:
       result << "GPU_DEPTH_ALWAYS";
+      break;
+    case GPU_DEPTH_NEVER:
+      result << "GPU_DEPTH_NEVER";
       break;
     default:
       BLI_assert_unreachable();
@@ -428,33 +506,33 @@ std::string VKGraphicsInfo::pipeline_info_source() const
     case GPU_STENCIL_ALWAYS:
       result << "GPU_STENCIL_ALWAYS";
       break;
+    case GPU_STENCIL_NEVER:
+      result << "GPU_STENCIL_NEVER";
+      break;
     case GPU_STENCIL_EQUAL:
       result << "GPU_STENCIL_EQUAL";
       break;
     case GPU_STENCIL_NEQUAL:
       result << "GPU_STENCIL_NEQUAL";
       break;
+    case GPU_STENCIL_LESS:
+      result << "GPU_STENCIL_LESS";
+      break;
+    case GPU_STENCIL_LEQUAL:
+      result << "GPU_STENCIL_LEQUAL";
+      break;
+    case GPU_STENCIL_GREATER:
+      result << "GPU_STENCIL_GREATER";
+      break;
+    case GPU_STENCIL_GEQUAL:
+      result << "GPU_STENCIL_GEQUAL";
+      break;
     default:
       BLI_assert_unreachable();
   }
   /* Stencil operation */
   result << ",\n         ";
-  switch (shaders.state.stencil_op) {
-    case GPU_STENCIL_OP_NONE:
-      result << "GPU_STENCIL_OP_NONE";
-      break;
-    case GPU_STENCIL_OP_REPLACE:
-      result << "GPU_STENCIL_OP_REPLACE";
-      break;
-    case GPU_STENCIL_OP_COUNT_DEPTH_PASS:
-      result << "GPU_STENCIL_OP_COUNT_DEPTH_PASS";
-      break;
-    case GPU_STENCIL_OP_COUNT_DEPTH_FAIL:
-      result << "GPU_STENCIL_OP_COUNT_DEPTH_FAIL";
-      break;
-    default:
-      BLI_assert_unreachable();
-  }
+  gpu_stencil_op_to_string(result, GPUStencilOp(shaders.state.stencil_op));
   /* Provoking vertex */
   result << ",\n         ";
   switch (shaders.state.provoking_vert) {
@@ -558,12 +636,17 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::Shaders>::create(
   /* Build pipeline. */
   VkPipeline pipeline = VK_NULL_HANDLE;
   double start_time = BLI_time_now_seconds();
-  device.functions.vkCreateGraphicsPipelines(device.vk_handle(),
-                                             vk_pipeline_cache,
-                                             1,
-                                             &builder.vk_graphics_pipeline_create_info,
-                                             nullptr,
-                                             &pipeline);
+  const VkResult result = device.functions.vkCreateGraphicsPipelines(
+      device.vk_handle(),
+      vk_pipeline_cache,
+      1,
+      &builder.vk_graphics_pipeline_create_info,
+      nullptr,
+      &pipeline);
+  if (result != VK_SUCCESS) {
+    CLOG_DEBUG(&LOG, "Could not create graphics shader library: %s", to_string(result));
+    return VK_NULL_HANDLE;
+  }
   double end_time = BLI_time_now_seconds();
   debug::object_label(pipeline, name);
   CLOG_TRACE(&LOG, "Compiled shaders library in %fms ", (end_time - start_time) * 1000.0);

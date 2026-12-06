@@ -25,6 +25,7 @@
 #  include "gpu_shader_create_info_pipeline.hh"
 
 #  include <iostream>
+#  include <memory>
 #endif
 
 #if !defined(GPU_SHADER)
@@ -778,9 +779,9 @@ struct StageInterfaceInfo {
 
 /** Sources from generated code. Map source name to content. */
 struct GeneratedSource {
-  /* Associated filename this source replaces. */
-  StringRefNull filename;
-  Vector<StringRefNull> dependencies;
+  /* Keep names alive when a queued compilation outlives the material graph. */
+  std::string filename;
+  Vector<std::string> dependencies;
   std::string content;
 };
 
@@ -806,6 +807,8 @@ using GeneratedSourceList = Vector<shader::GeneratedSource, 0>;
  *            #ShaderCreateInfo are not freed until it is consumed or deleted.
  */
 struct ShaderCreateInfo {
+  std::shared_ptr<gpu::ShaderCompileDiagnostics> compilation_diagnostics;
+  std::vector<gpu::ShaderDiagnosticSource> expression_sources;
   using ConditionFn = std::function<bool(Span<CompilationConstant>)>;
   struct Conditions : Vector<ConditionFn, 0> {
 
@@ -817,15 +820,14 @@ struct ShaderCreateInfo {
 
     bool evaluate(Span<CompilationConstant> constants) const
     {
-      if (is_empty()) {
-        return true;
-      }
+      /* A resource must satisfy its own condition and every enclosing resource table's
+       * condition. Alternative inclusion paths remain separate until specialization. */
       for (const auto &cond : *this) {
-        if (cond(constants)) {
-          return true;
+        if (!cond(constants)) {
+          return false;
         }
       }
-      return false;
+      return true;
     }
   };
 

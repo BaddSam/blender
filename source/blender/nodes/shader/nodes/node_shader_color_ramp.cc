@@ -8,6 +8,8 @@
 
 #include "DNA_texture_types.h"
 
+#include "MEM_guardedalloc.h"
+
 #include "BKE_colorband.hh"
 
 #include "BLI_color_types.hh"

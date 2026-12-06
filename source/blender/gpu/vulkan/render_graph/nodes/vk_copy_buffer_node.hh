@@ -19,6 +19,7 @@ struct VKCopyBufferData {
   VKResourceWithHandle<VkBuffer> dst_buffer;
   /** The regions to copy. All regions must be mutually non-overlapping, in both buffers. */
   Vector<VkBufferCopy> regions;
+  bool dst_host_read = false;
 };
 
 class VKCopyBufferNode : public VKDrawNodeInfo<VKNodeType::COPY_BUFFER,
@@ -78,6 +79,32 @@ class VKCopyBufferNode : public VKDrawNodeInfo<VKNodeType::COPY_BUFFER,
                                data.dst_buffer.vk_handle,
                                uint32_t(data.regions.size()),
                                data.regions.data());
+    if (data.dst_host_read) {
+      /* Make the copy available to the host before the submission timeline is signaled. Keep
+       * the barrier in this node so it follows the copy even if the graph moves the node. */
+      Vector<VkBufferMemoryBarrier> barriers;
+      barriers.reserve(data.regions.size());
+      for (const VkBufferCopy &region : data.regions) {
+        barriers.append(VkBufferMemoryBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                              nullptr,
+                                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              VK_ACCESS_HOST_READ_BIT,
+                                              VK_QUEUE_FAMILY_IGNORED,
+                                              VK_QUEUE_FAMILY_IGNORED,
+                                              data.dst_buffer.vk_handle,
+                                              region.dstOffset,
+                                              region.size});
+      }
+      command_buffer.pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_HOST_BIT,
+                                      0,
+                                      0,
+                                      nullptr,
+                                      uint32_t(barriers.size()),
+                                      barriers.data(),
+                                      0,
+                                      nullptr);
+    }
   }
 };
 }  // namespace blender::gpu::render_graph

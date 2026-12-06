@@ -11,11 +11,13 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_meshdata_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_object_types.h"
+#include "DNA_scene_enums.h"
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
@@ -438,6 +440,29 @@ static bool is_noncolor_pass(eScenePassType pass_type)
               SCE_PASS_INDEXMA);
 }
 
+static bool active_color_attribute_bake_target_check(const Mesh &mesh, ReportList *reports)
+{
+  const StringRefNull attr_name = mesh.active_color_attribute;
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  const std::optional<bke::AttributeMetaData> meta = attr_name.is_empty() ?
+                                                        std::nullopt :
+                                                        attributes.lookup_meta_data(attr_name);
+
+  if (!meta || !ELEM(meta->data_type, bke::AttrType::ColorByte, bke::AttrType::ColorFloat)) {
+    BKE_report(reports, RPT_ERROR, "No active color attribute to bake to");
+    return false;
+  }
+
+  if (!ELEM(meta->domain, bke::AttrDomain::Point, bke::AttrDomain::Corner)) {
+    BKE_report(reports,
+               RPT_ERROR,
+               "Active color attribute bake target must be on the Point or Corner domain");
+    return false;
+  }
+
+  return true;
+}
+
 /* if all is good tag image and return true */
 static bool bake_object_check(const Main &bmain,
                               const Scene *scene,
@@ -472,11 +497,7 @@ static bool bake_object_check(const Main &bmain,
   }
 
   if (target == R_BAKE_TARGET_VERTEX_COLORS) {
-    if (!BKE_id_attributes_color_find(&mesh->id, mesh->active_color_attribute)) {
-      BKE_reportf(reports,
-                  RPT_ERROR,
-                  "Mesh does not have an active color attribute \"%s\"",
-                  mesh->id.name + 2);
+    if (!active_color_attribute_bake_target_check(*mesh, reports)) {
       return false;
     }
   }
@@ -541,7 +562,7 @@ static bool bake_object_check(const Main &bmain,
         Material *mat = BKE_object_material_get(ob, mat_nr);
         if (mat != nullptr) {
           BKE_reportf(reports,
-                      RPT_INFO,
+                      RPT_WARNING,
                       "No active and selected image texture node found in material \"%s\" (%d) "
                       "for object \"%s\"",
                       mat->id.name + 2,
@@ -550,7 +571,7 @@ static bool bake_object_check(const Main &bmain,
         }
         else {
           BKE_reportf(reports,
-                      RPT_INFO,
+                      RPT_WARNING,
                       "No active image found in material slot (%d) for object \"%s\"",
                       i,
                       ob->id.name + 2);
@@ -619,6 +640,33 @@ static bool bake_pass_filter_check(eScenePassType pass_type,
       return true;
       break;
   }
+}
+
+static bool bake_eevee_color_bake_check(const BakeAPIRender *bkr)
+{
+  if (!BKE_scene_uses_blender_eevee(bkr->scene)) {
+    return true;
+  }
+
+  if (bkr->pass_type != SCE_PASS_EMIT) {
+    BKE_report(bkr->reports, RPT_ERROR, "Eevee Color Bake only supports the Emit bake type");
+    return false;
+  }
+  if (!ELEM(bkr->target, R_BAKE_TARGET_IMAGE_TEXTURES, R_BAKE_TARGET_VERTEX_COLORS)) {
+    BKE_report(bkr->reports,
+               RPT_ERROR,
+               "Eevee Color Bake only supports Image Textures or Active Color Attribute targets");
+    return false;
+  }
+  if (bkr->is_selected_to_active) {
+    BKE_report(bkr->reports, RPT_ERROR, "Eevee Color Bake does not support Selected to Active");
+    return false;
+  }
+  if (bkr->is_cage) {
+    BKE_report(bkr->reports, RPT_ERROR, "Eevee Color Bake does not support cage baking");
+    return false;
+  }
+  return true;
 }
 
 /* before even getting in the bake function we check for some basic errors */
@@ -991,8 +1039,7 @@ static bool bake_targets_init_vertex_colors(Main *bmain,
   }
 
   Mesh *mesh = id_cast<Mesh *>(ob->data);
-  if (!BKE_id_attributes_color_find(&mesh->id, mesh->active_color_attribute)) {
-    BKE_report(reports, RPT_ERROR, "No active color attribute to bake to");
+  if (!active_color_attribute_bake_target_check(*mesh, reports)) {
     return false;
   }
 
@@ -1159,7 +1206,7 @@ static void convert_float_color_to_byte_color(const ColorGeometry4f *float_color
 {
   if (is_noncolor) {
     for (int i = 0; i < num; i++) {
-      unit_float_to_uchar_clamp_v4(&byte_colors->r, float_colors[i]);
+      unit_float_to_uchar_clamp_v4(&byte_colors[i].r, float_colors[i]);
     }
   }
   else {
@@ -1323,6 +1370,7 @@ static bool bake_targets_init(const BakeAPIRender *bkr,
   }
 
   if (targets->pixels_num == 0) {
+    BKE_report(reports, RPT_WARNING, "No bakeable pixels found for the active bake target");
     return false;
   }
 
@@ -1679,6 +1727,7 @@ static bool bake(const BakeAPIRender *bkr,
                           i,
                           pixel_array_high,
                           &targets,
+                          bkr->uv_layer,
                           bkr->pass_type,
                           bkr->pass_filter,
                           targets.result);
@@ -1700,6 +1749,7 @@ static bool bake(const BakeAPIRender *bkr,
                           0,
                           pixel_array_low,
                           &targets,
+                          bkr->uv_layer,
                           bkr->pass_type,
                           bkr->pass_filter,
                           targets.result);
@@ -1798,6 +1848,11 @@ static bool bake(const BakeAPIRender *bkr,
     BKE_reportf(reports, RPT_ERROR, "Problem baking object \"%s\"", ob_low->id.name + 2);
   }
   else if (bake_has_been_canceled(bkr)) {
+    ok = false;
+  }
+  else if (BKE_scene_uses_blender_eevee(scene) && bkr->pass_type == SCE_PASS_EMIT &&
+           BKE_reports_contain(reports, RPT_ERROR))
+  {
     ok = false;
   }
   else {
@@ -1937,6 +1992,11 @@ static wmOperatorStatus bake_exec(bContext *C, wmOperator *op)
     return result;
   }
 
+  if (!bake_eevee_color_bake_check(&bkr)) {
+    G.is_rendering = false;
+    return result;
+  }
+
   if (!bake_objects_check(bkr.main,
                           bkr.scene,
                           bkr.view_layer,
@@ -1997,6 +2057,10 @@ static void bake_startjob(void *bkv, wmJobWorkerStatus *worker_status)
   RE_SetReports(bkr->render, bkr->reports);
 
   if (!bake_pass_filter_check(bkr->pass_type, bkr->pass_filter, bkr->reports)) {
+    return;
+  }
+
+  if (!bake_eevee_color_bake_check(bkr)) {
     return;
   }
 

@@ -12,6 +12,7 @@
 #include "DNA_action_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_lightprobe_types.h"
+#include "DNA_material_types.h"
 #include "DNA_meta_types.h"
 #include "DNA_object_types.h"
 
@@ -296,6 +297,7 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 
 #  include "BLI_bounds.hh"
 #  include "BLI_listbase.hh"
+#  include "BLI_set.hh"
 #  include "BLI_string.hh"
 
 #  include "DNA_ID.h"
@@ -306,6 +308,7 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 #  include "DNA_lattice_types.h"
 #  include "DNA_material_types.h"
 #  include "DNA_node_types.h"
+#  include "DNA_world_types.h"
 
 #  include "BLI_math_matrix_c.hh"
 #  include "BLI_math_vector_c.hh"
@@ -327,10 +330,14 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 #  include "BKE_lib_id.hh"
 #  include "BKE_library.hh"
 #  include "BKE_light_linking.h"
+#  include "BKE_main_invariants.hh"
 #  include "BKE_material.hh"
 #  include "BKE_mesh.hh"
 #  include "BKE_mesh_wrapper.hh"
 #  include "BKE_modifier.hh"
+#  include "BKE_node.hh"
+#  include "BKE_node_runtime.hh"
+#  include "BKE_node_tree_update.hh"
 #  include "BKE_object.hh"
 #  include "BKE_object_deform.h"
 #  include "BKE_particle.h"
@@ -349,11 +356,78 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 
 #  include "DEG_depsgraph_query.hh"
 
+#  include "GPU_material.hh"
+
 namespace blender {
 
-static void rna_Object_internal_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
+static void rna_Object_tag_dependent_node_trees(Main *bmain,
+                                                Object *object)
 {
-  DEG_id_tag_update(ptr->owner_id, ID_RECALC_TRANSFORM);
+  Set<ID *> changed_ntree_ids;
+  Set<ID *> changed_owner_ids;
+
+  FOREACH_NODETREE_BEGIN (bmain, ntree, owner_id) {
+    bool tree_uses_object_id = false;
+    for (bNode *node : ntree->all_nodes()) {
+      const bool uses_referenced_object_data =
+          node->typeinfo != nullptr && node->typeinfo->gpu_uses_referenced_object_data;
+      if (node->id == &object->id && !uses_referenced_object_data) {
+        BKE_ntree_update_tag_node_property(ntree, node);
+        tree_uses_object_id = true;
+      }
+    }
+
+    if (tree_uses_object_id) {
+      changed_ntree_ids.add(&ntree->id);
+      if (owner_id != nullptr) {
+        changed_owner_ids.add(owner_id);
+      }
+    }
+  }
+  FOREACH_NODETREE_END;
+
+  if (changed_ntree_ids.is_empty()) {
+    return;
+  }
+
+  for (ID *owner_id : changed_owner_ids) {
+    switch (GS(owner_id->name)) {
+      case ID_MA: {
+        Material *material = id_cast<Material *>(owner_id);
+        GPU_material_free(&material->gpumaterial);
+        DEG_id_tag_update(&material->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
+        break;
+      }
+      case ID_WO: {
+        World *world = id_cast<World *>(owner_id);
+        GPU_material_free(&world->gpumaterial);
+        DEG_id_tag_update(&world->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
+        break;
+      }
+      default:
+        DEG_id_tag_update(owner_id, ID_RECALC_SYNC_TO_EVAL);
+        break;
+    }
+  }
+
+  Vector<ID *> modified_ntree_ids;
+  modified_ntree_ids.reserve(changed_ntree_ids.size());
+  for (ID *ntree_id : changed_ntree_ids) {
+    modified_ntree_ids.append(ntree_id);
+  }
+  BKE_main_ensure_invariants(*bmain, modified_ntree_ids.as_span());
+}
+
+static void rna_Object_tag_transform_and_dependent_node_trees(Main *bmain, Object *object)
+{
+  DEG_id_tag_update(&object->id, ID_RECALC_TRANSFORM);
+  rna_Object_tag_dependent_node_trees(bmain, object);
+}
+
+static void rna_Object_internal_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  rna_Object_tag_transform_and_dependent_node_trees(
+      bmain, reinterpret_cast<Object *>(ptr->owner_id));
 }
 
 static void rna_Object_internal_update_draw(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
@@ -508,7 +582,8 @@ static void rna_Object_active_shape_update(Main *bmain, Scene * /*scene*/, Point
 static void rna_Object_dependency_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
   Object *ob = id_cast<Object *>(ptr->owner_id);
-  DEG_id_tag_update(ptr->owner_id, ID_RECALC_TRANSFORM);
+  rna_Object_tag_transform_and_dependent_node_trees(
+      bmain, reinterpret_cast<Object *>(ptr->owner_id));
   DEG_relations_tag_update(bmain);
   WM_main_add_notifier(NC_OBJECT | ND_PARENT, ptr->owner_id);
 
@@ -518,6 +593,11 @@ static void rna_Object_dependency_update(Main *bmain, Scene * /*scene*/, Pointer
 void rna_Object_data_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   rna_Object_internal_update_data_dependency(bmain, scene, ptr);
+  Object *object = static_cast<Object *>(ptr->data);
+  if (object->type == OB_LAMP) {
+    BKE_ntree_update_tag_id_changed(bmain, &object->id);
+    BKE_main_ensure_invariants(*bmain);
+  }
 }
 
 static PointerRNA rna_Object_data_get(PointerRNA *ptr)
@@ -1121,18 +1201,60 @@ static PointerRNA rna_Object_active_material_get(PointerRNA *ptr)
   return RNA_id_pointer_create(reinterpret_cast<ID *>(ma));
 }
 
+static bool rna_Object_material_slot_compatible(const Object *ob, const Material *ma)
+{
+  if (ma == nullptr) {
+    return true;
+  }
+
+  if (ELEM(ob->type, OB_GREASE_PENCIL)) {
+    /* GP materials only. */
+    return ma->gp_style != nullptr;
+  }
+
+  /* Non-GP object types use regular materials only. */
+  if (ma->gp_style != nullptr) {
+    return false;
+  }
+
+  /* Filter-domain materials are scene post-process materials and are not valid object slots. */
+  if (ma->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+    return false;
+  }
+
+  return true;
+}
+
 static void rna_Object_active_material_set(PointerRNA *ptr,
                                            PointerRNA value,
-                                           ReportList * /*reports*/)
+                                           ReportList *reports)
 {
   Object *ob = reinterpret_cast<Object *>(ptr->owner_id);
+  Material *material = static_cast<Material *>(value.data);
 
-  DEG_id_tag_update(static_cast<ID *>(value.data), 0);
-  BKE_object_material_assign(ob->id.owner_bmain_for_write(),
-                             ob,
-                             static_cast<Material *>(value.data),
-                             ob->actcol,
-                             BKE_MAT_ASSIGN_EXISTING);
+  if (!rna_Object_material_slot_compatible(ob, material)) {
+    if (material && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+      BKE_reportf(reports,
+                  RPT_ERROR,
+                  "Filter-domain material '%s' cannot be assigned to object material slots",
+                  material->id.name + 2);
+    }
+    else if (ELEM(ob->type, OB_GREASE_PENCIL)) {
+      BKE_report(reports, RPT_ERROR, "Grease Pencil objects only accept Grease Pencil materials");
+    }
+    else {
+      BKE_report(reports,
+                 RPT_ERROR,
+                 "Grease Pencil materials cannot be assigned to this object type");
+    }
+    return;
+  }
+
+  if (material != nullptr) {
+    DEG_id_tag_update(reinterpret_cast<ID *>(material), 0);
+  }
+  BKE_object_material_assign(
+      ob->id.owner_bmain_for_write(), ob, material, ob->actcol, BKE_MAT_ASSIGN_EXISTING);
 }
 
 static int rna_Object_active_material_editable(const PointerRNA *ptr, const char ** /*r_info*/)
@@ -1375,31 +1497,39 @@ static PointerRNA rna_MaterialSlot_material_get(PointerRNA *ptr)
 
 static void rna_MaterialSlot_material_set(PointerRNA *ptr,
                                           PointerRNA value,
-                                          ReportList * /*reports*/)
+                                          ReportList *reports)
 {
   Object *ob = reinterpret_cast<Object *>(ptr->owner_id);
   int index = rna_MaterialSlot_index(ptr);
+  Material *material = static_cast<Material *>(value.data);
 
-  BKE_object_material_assign(ob->id.owner_bmain_for_write(),
-                             ob,
-                             static_cast<Material *>(value.data),
-                             index + 1,
-                             BKE_MAT_ASSIGN_EXISTING);
+  if (!rna_Object_material_slot_compatible(ob, material)) {
+    if (material && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+      BKE_reportf(reports,
+                  RPT_ERROR,
+                  "Filter-domain material '%s' cannot be assigned to object material slots",
+                  material->id.name + 2);
+    }
+    else if (ELEM(ob->type, OB_GREASE_PENCIL)) {
+      BKE_report(reports, RPT_ERROR, "Grease Pencil objects only accept Grease Pencil materials");
+    }
+    else {
+      BKE_report(reports,
+                 RPT_ERROR,
+                 "Grease Pencil materials cannot be assigned to this object type");
+    }
+    return;
+  }
+
+  BKE_object_material_assign(
+      ob->id.owner_bmain_for_write(), ob, material, index + 1, BKE_MAT_ASSIGN_EXISTING);
 }
 
 static bool rna_MaterialSlot_material_poll(PointerRNA *ptr, PointerRNA value)
 {
   Object *ob = reinterpret_cast<Object *>(ptr->owner_id);
   Material *ma = static_cast<Material *>(value.data);
-
-  if (ELEM(ob->type, OB_GREASE_PENCIL)) {
-    /* GP Materials only */
-    return (ma->gp_style != nullptr);
-  }
-  else {
-    /* Everything except GP materials */
-    return (ma->gp_style == nullptr);
-  }
+  return rna_Object_material_slot_compatible(ob, ma);
 }
 
 static int rna_MaterialSlot_link_get(PointerRNA *ptr)
@@ -3598,6 +3728,22 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_int_sdna(prop, nullptr, "index");
   RNA_def_property_ui_text(
       prop, "Pass Index", "Index number for the \"Object Index\" render pass");
+  RNA_def_property_update(prop, NC_OBJECT, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "use_npr_refraction_background", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_npr_refraction_background", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Participate in Refraction Background",
+      "Draw Forward surfaces in this object's Refraction Layer for higher NPR layers");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "refraction_layer_index", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "refraction_layer_index");
+  RNA_def_property_ui_text(prop,
+                           "Refraction Layer",
+                           "Index of the Refraction Layer this object is rendered in. Higher "
+                           "indices are rendered in front.");
   RNA_def_property_update(prop, NC_OBJECT, "rna_Object_internal_update_draw");
 
   prop = RNA_def_property(srna, "color", PROP_FLOAT, PROP_COLOR);

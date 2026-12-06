@@ -56,9 +56,132 @@ def object_not_eevee_shader_nodes_poll(context):
             not eevee_shader_nodes_poll(context))
 
 
+def light_eevee_shader_nodes_poll(context):
+    snode = context.space_data
+    rna_type = getattr(getattr(snode, "id", None), "bl_rna", None)
+    is_light = False
+    while rna_type is not None:
+        if rna_type.identifier == "Light":
+            is_light = True
+            break
+        rna_type = getattr(rna_type, "base", None)
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type == 'OBJECT' and
+            is_light)
+
+
+def light_eevee_shader_node_type_supported(node_idname):
+    return node_idname in {
+        "ShaderNodeEeveeLightShaderInfo",
+        "ShaderNodeEeveeLightShaderOutput",
+        "ShaderNodeRGB",
+        "ShaderNodeValue",
+        "GeometryNodeInputSceneTime",
+        "ShaderNodeBlackbody",
+        "ShaderNodeBrightContrast",
+        "ShaderNodeValToRGB",
+        "ShaderNodeOKLabColorRamp",
+        "ShaderNodeGamma",
+        "ShaderNodeHueSaturation",
+        "ShaderNodeInvert",
+        "ShaderNodeMix",
+        "ShaderNodeRGBCurve",
+        "ShaderNodeWavelength",
+        "ShaderNodeCombineColor",
+        "ShaderNodeSeparateColor",
+        "ShaderNodeRGBToBW",
+        "ShaderNodeTexBrick",
+        "ShaderNodeTexChecker",
+        "ShaderNodeTexGabor",
+        "ShaderNodeTexGradient",
+        "ShaderNodeTexHexagon",
+        "ShaderNodeTexImage",
+        "ShaderNodeTexMagic",
+        "ShaderNodeTexNoise",
+        "ShaderNodeTexVoronoi",
+        "ShaderNodeTexWave",
+        "ShaderNodeWaterRipples",
+        "ShaderNodeTexWhiteNoise",
+        "ShaderNodeCombineXYZ",
+        "ShaderNodeSeparateXYZ",
+        "ShaderNodeMapRange",
+        "ShaderNodeMapping",
+        "ShaderNodeNormal",
+        "ShaderNodeVectorCurve",
+        "ShaderNodeVectorMath",
+        "ShaderNodeVectorRotate",
+        "ShaderNodeVectorTransform",
+        "ShaderNodeClamp",
+        "ShaderNodeFloatCurve",
+        "ShaderNodeMath",
+        "NodeFrame",
+        "NodeReroute",
+    }
+
+
 def object_eevee_shader_nodes_poll(context):
     return (object_shader_nodes_poll(context) and
             eevee_shader_nodes_poll(context))
+
+
+def object_or_npr_eevee_shader_nodes_poll(context):
+    snode = context.space_data
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type in {'OBJECT', 'NPR'})
+
+
+def outline_control_shader_nodes_poll(context):
+    return object_or_npr_eevee_shader_nodes_poll(context)
+
+
+def object_filter_or_npr_eevee_shader_nodes_poll(context):
+    snode = context.space_data
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type in {'OBJECT', 'FILTER', 'NPR'})
+
+
+def glsl_eevee_shader_nodes_poll(context):
+    snode = context.space_data
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type in {'OBJECT', 'WORLD', 'FILTER', 'NPR'})
+
+
+def filter_eevee_shader_nodes_poll(context):
+    snode = context.space_data
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type == 'FILTER')
+
+
+def filter_or_npr_eevee_shader_nodes_poll(context):
+    return filter_eevee_shader_nodes_poll(context) or npr_shader_nodes_poll(context)
+
+
+def npr_shader_nodes_poll(context):
+    snode = context.space_data
+    return (eevee_shader_nodes_poll(context) and
+            snode.tree_type == 'ShaderNodeTree' and
+            snode.shader_type == 'NPR')
+
+
+def object_or_world_shader_nodes_poll(context):
+    return object_shader_nodes_poll(context) or world_shader_nodes_poll(context)
+
+
+def object_or_filter_shader_nodes_poll(context):
+    return object_shader_nodes_poll(context) or filter_eevee_shader_nodes_poll(context)
+
+
+def object_world_or_filter_shader_nodes_poll(context):
+    return (
+        object_shader_nodes_poll(context) or
+        world_shader_nodes_poll(context) or
+        filter_eevee_shader_nodes_poll(context)
+    )
 
 
 class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
@@ -66,6 +189,19 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
 
     def draw(self, context):
         layout = self.layout
+
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeRGB")
+            self.node_operator(layout, "ShaderNodeValue")
+            self.node_operator_with_outputs(
+                context, layout, "GeometryNodeInputSceneTime",
+                ["Frame", "Seconds", "Timeline", "Scaled Frame"])
+            self.node_operator(
+                layout,
+                "ShaderNodeEeveeLightShaderInfo",
+                label="Light Shader Info",
+            )
+            return
 
         self.draw_menu(layout, "Input/Constant")
         layout.separator()
@@ -129,6 +265,70 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             ["Location", "Color", "Alpha", "Object Index", "Material Index", "Random"],
             poll=object_shader_nodes_poll(context)
         )
+        if eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeDrawInfo")
+            self.node_operator(
+                layout, "ShaderNodeStencilValue",
+                poll=object_or_npr_eevee_shader_nodes_poll(context),
+            )
+            self.node_operator_with_outputs(
+                context, layout, "ShaderNodeRenderInfo",
+                ["Width", "Height"],
+            )
+            self.node_operator_with_outputs(
+                context, layout, "GeometryNodeInputSceneTime",
+                ["Frame", "Seconds", "Timeline", "Scaled Frame"])
+            self.node_operator(
+                layout,
+                "ShaderNodeWorldEnvironment",
+                poll=object_or_npr_eevee_shader_nodes_poll(context),
+            )
+        self.node_operator(
+            layout,
+            "ShaderNodeCurvature",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeScreenspaceInfo",
+            poll=object_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeShaderInfo",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeLightProbeColor",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodePlanarProbe",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeNPRLightInfo",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeEeveeLightShaderInfo",
+            label="Light Shader Info",
+            poll=light_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeFilterObjectInfo",
+            poll=filter_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeFilterObjectMask",
+            poll=filter_eevee_shader_nodes_poll(context),
+        )
         self.node_operator_with_outputs(
             context, layout, "ShaderNodeParticleInfo",
             ["Index", "Random", "Age", "Lifetime", "Location", "Size", "Velocity", "Angular Velocity"],
@@ -139,14 +339,21 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             ["Position", "Radius", "Random"],
             poll=object_material_shader_nodes_poll(context)
         )
-        self.node_operator(layout, "ShaderNodeRaycast", poll=object_material_shader_nodes_poll(context))
-        self.node_operator_with_outputs(context, layout, "GeometryNodeInputSceneTime", ["Frame", "Seconds"])
+        self.node_operator(
+            layout,
+            "ShaderNodeRaycast",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator_with_outputs(
+            context, layout, "GeometryNodeInputSceneTime",
+            ["Frame", "Seconds", "Timeline", "Scaled Frame"])
         self.node_operator(layout, "ShaderNodeShadowRaycast", poll=object_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeTangent")
         self.node_operator_with_outputs(
             context, layout, "ShaderNodeTexCoord",
             ["Generated", "Normal", "UV", "Object", "Camera", "Window", "Reflection"],
         )
+        self.node_operator(layout, "ShaderNodeSceneColor", poll=filter_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeUVAlongStroke", poll=line_style_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeUVMap", poll=object_material_shader_nodes_poll(context))
         self.node_operator_with_outputs(
@@ -155,6 +362,24 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             poll=object_material_shader_nodes_poll(context)
         )
         self.node_operator(layout, "ShaderNodeWireframe", poll=object_material_shader_nodes_poll(context))
+        self.node_operator(
+            layout,
+            "ShaderNodeNPR_Input",
+            label="NPR Input",
+            poll=npr_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeNPR_Refraction",
+            label="NPR Refraction",
+            poll=npr_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeInputAOV",
+            label="AOV Input",
+            poll=filter_or_npr_eevee_shader_nodes_poll(context),
+        )
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 
@@ -185,15 +410,43 @@ class NODE_MT_shader_node_output_base(node_add_menu.NodeMenu):
     def draw(self, context):
         layout = self.layout
 
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(
+                layout,
+                "ShaderNodeEeveeLightShaderOutput",
+                label="Light Shader Output",
+            )
+            return
+
+        self.node_operator(
+            layout,
+            "ShaderNodeOutputOutlineShell",
+            label="Outline Shell Output",
+            poll=object_shader_nodes_poll(context),
+        )
         self.node_operator(
             layout,
             "ShaderNodeOutputAOV",
-            poll=object_material_shader_nodes_poll(context) or world_shader_nodes_poll(context),
+            poll=(object_material_shader_nodes_poll(context) or
+                  world_shader_nodes_poll(context) or
+                  npr_shader_nodes_poll(context)),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeOutlineControl",
+            label="Outline Control",
+            poll=outline_control_shader_nodes_poll(context),
         )
         self.node_operator(
             layout,
             "ShaderNodeOutputLight",
             poll=object_not_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeEeveeLightShaderOutput",
+            label="Light Shader Output",
+            poll=light_eevee_shader_nodes_poll(context),
         )
         self.node_operator(
             layout,
@@ -204,6 +457,17 @@ class NODE_MT_shader_node_output_base(node_add_menu.NodeMenu):
             layout,
             "ShaderNodeOutputMaterial",
             poll=object_material_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeOutputFilter",
+            poll=filter_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeNPR_Output",
+            label="NPR Output",
+            poll=npr_shader_nodes_poll(context),
         )
         self.node_operator(
             layout,
@@ -226,6 +490,9 @@ class NODE_MT_shader_node_shader_base(node_add_menu.NodeMenu):
 
     def draw(self, context):
         layout = self.layout
+
+        if light_eevee_shader_nodes_poll(context):
+            return
 
         self.node_operator(
             layout,
@@ -251,6 +518,7 @@ class NODE_MT_shader_node_shader_base(node_add_menu.NodeMenu):
         self.node_operator(
             layout,
             "ShaderNodeEmission",
+            poll=object_world_or_filter_shader_nodes_poll(context),
         )
         self.node_operator(
             layout,
@@ -270,7 +538,7 @@ class NODE_MT_shader_node_shader_base(node_add_menu.NodeMenu):
         self.node_operator(
             layout,
             "ShaderNodeHoldout",
-            poll=object_material_shader_nodes_poll(context),
+            poll=object_or_filter_shader_nodes_poll(context),
         )
         self.node_operator(
             layout,
@@ -341,22 +609,26 @@ class NODE_MT_shader_node_shader_base(node_add_menu.NodeMenu):
         if not object_light_shader_nodes_poll(context):
             layout.separator()
 
-            self.node_operator(
-                layout,
-                "ShaderNodeVolumePrincipled",
-            )
-            self.node_operator(
-                layout,
-                "ShaderNodeVolumeAbsorption",
-            )
-            self.node_operator(
-                layout,
-                "ShaderNodeVolumeCoefficients",
-            )
-            self.node_operator(
-                layout,
-                "ShaderNodeVolumeScatter",
-            )
+        self.node_operator(
+            layout,
+            "ShaderNodeVolumePrincipled",
+            poll=object_world_or_filter_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeVolumeAbsorption",
+            poll=object_world_or_filter_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeVolumeScatter",
+            poll=object_world_or_filter_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeVolumeCoefficients",
+            poll=object_shader_nodes_poll(context),
+        )
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 
@@ -367,10 +639,29 @@ class NODE_MT_shader_node_color_base(node_add_menu.NodeMenu):
     def draw(self, context):
         layout = self.layout
 
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeBlackbody")
+            self.node_operator(layout, "ShaderNodeBrightContrast")
+            self.node_operator(layout, "ShaderNodeValToRGB")
+            self.node_operator(layout, "ShaderNodeOKLabColorRamp")
+            self.node_operator(layout, "ShaderNodeGamma")
+            self.node_operator(layout, "ShaderNodeHueSaturation")
+            self.node_operator(layout, "ShaderNodeInvert")
+            self.color_mix_node(context, layout)
+            self.node_operator(layout, "ShaderNodeRGBCurve")
+            self.node_operator(layout, "ShaderNodeWavelength")
+            layout.separator()
+            self.node_operator(layout, "ShaderNodeCombineColor")
+            self.node_operator(layout, "ShaderNodeSeparateColor")
+            layout.separator()
+            self.node_operator(layout, "ShaderNodeRGBToBW")
+            return
+
         layout.separator()
         self.node_operator(layout, "ShaderNodeBlackbody")
         self.node_operator(layout, "ShaderNodeBrightContrast")
         self.node_operator(layout, "ShaderNodeValToRGB")
+        self.node_operator(layout, "ShaderNodeOKLabColorRamp")
         self.node_operator(layout, "ShaderNodeGamma")
         self.node_operator(layout, "ShaderNodeHueSaturation")
         self.node_operator(layout, "ShaderNodeInvert")
@@ -391,21 +682,48 @@ class NODE_MT_shader_node_color_base(node_add_menu.NodeMenu):
 class NODE_MT_shader_node_texture_base(node_add_menu.NodeMenu):
     bl_label = "Texture"
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
+
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeTexBrick")
+            self.node_operator(layout, "ShaderNodeTexChecker")
+            self.node_operator(layout, "ShaderNodeTexGabor")
+            self.node_operator(layout, "ShaderNodeTexGradient")
+            self.node_operator(layout, "ShaderNodeTexHexagon")
+            self.node_operator(layout, "ShaderNodeTexImage")
+            self.node_operator(layout, "ShaderNodeTexMagic")
+            self.node_operator(layout, "ShaderNodeTexNoise")
+            self.node_operator(layout, "ShaderNodeTexVoronoi")
+            self.node_operator(layout, "ShaderNodeTexWave")
+            self.node_operator(layout, "ShaderNodeWaterRipples")
+            self.node_operator(layout, "ShaderNodeTexWhiteNoise")
+            return
 
         self.node_operator(layout, "ShaderNodeTexBrick")
         self.node_operator(layout, "ShaderNodeTexChecker")
         self.node_operator(layout, "ShaderNodeTexEnvironment")
         self.node_operator(layout, "ShaderNodeTexGabor")
         self.node_operator(layout, "ShaderNodeTexGradient")
+        self.node_operator(layout, "ShaderNodeTexHexagon")
+        self.node_operator(
+            layout,
+            "ShaderNodeSdfPrimitive",
+            poll=eevee_shader_nodes_poll(context),
+        )
         self.node_operator(layout, "ShaderNodeTexIES")
         self.node_operator(layout, "ShaderNodeTexImage")
+        self.node_operator(
+            layout,
+            "ShaderNodeRenderTexture",
+            poll=object_eevee_shader_nodes_poll(context) or filter_eevee_shader_nodes_poll(context),
+        )
         self.node_operator(layout, "ShaderNodeTexMagic")
         self.node_operator(layout, "ShaderNodeTexNoise")
         self.node_operator(layout, "ShaderNodeTexSky")
         self.node_operator(layout, "ShaderNodeTexVoronoi")
         self.node_operator(layout, "ShaderNodeTexWave")
+        self.node_operator(layout, "ShaderNodeWaterRipples")
         self.node_operator(layout, "ShaderNodeTexWhiteNoise")
 
         self.draw_assets_for_catalog(layout, self.bl_label)
@@ -417,6 +735,26 @@ class NODE_MT_shader_node_vector_base(node_add_menu.NodeMenu):
 
     def draw(self, context):
         layout = self.layout
+
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeCombineXYZ")
+            props = self.node_operator(layout, "ShaderNodeMapRange")
+            ops = props.settings.add()
+            ops.name = "data_type"
+            ops.value = "'FLOAT_VECTOR'"
+            props = self.node_operator(layout, "ShaderNodeMix", label="Mix Vector")
+            ops = props.settings.add()
+            ops.name = "data_type"
+            ops.value = "'VECTOR'"
+            self.node_operator(layout, "ShaderNodeSeparateXYZ")
+            layout.separator()
+            self.node_operator(layout, "ShaderNodeMapping")
+            self.node_operator(layout, "ShaderNodeNormal")
+            self.node_operator(layout, "ShaderNodeVectorCurve")
+            self.node_operator_with_searchable_enum(context, layout, "ShaderNodeVectorMath", "operation")
+            self.node_operator(layout, "ShaderNodeVectorRotate")
+            self.node_operator(layout, "ShaderNodeVectorTransform")
+            return
 
         self.node_operator(layout, "ShaderNodeCombineXYZ")
         self.node_operator(layout, "FunctionNodeGetVectorComponent")
@@ -432,7 +770,18 @@ class NODE_MT_shader_node_vector_base(node_add_menu.NodeMenu):
         layout.separator()
         self.node_operator(layout, "ShaderNodeMapping")
         self.node_operator(layout, "ShaderNodeNormal")
+        self.node_operator(
+            layout,
+            "ShaderNodeParallax",
+            poll=object_or_npr_eevee_shader_nodes_poll(context),
+        )
         self.node_operator(layout, "ShaderNodeRadialTiling")
+        self.node_operator(layout, "ShaderNodeTwirl")
+        self.node_operator(
+            layout,
+            "ShaderNodeSdfVectorOp",
+            poll=eevee_shader_nodes_poll(context),
+        )
         self.node_operator(layout, "ShaderNodeVectorCurve")
         self.node_operator_with_searchable_enum(
             context,
@@ -442,6 +791,16 @@ class NODE_MT_shader_node_vector_base(node_add_menu.NodeMenu):
             defaults_callback=node_add_menu.set_vector_math_node_defaults)
         self.node_operator(layout, "ShaderNodeVectorRotate")
         self.node_operator(layout, "ShaderNodeVectorTransform")
+        self.node_operator(
+            layout,
+            "ShaderNodeBasisTransform",
+            poll=eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeWorldToTangent",
+            poll=object_eevee_shader_nodes_poll(context) or npr_shader_nodes_poll(context),
+        )
 
         self.draw_assets_for_catalog(layout, self.menu_path)
 
@@ -453,10 +812,27 @@ class NODE_MT_shader_node_math_base(node_add_menu.NodeMenu):
     def draw(self, context):
         layout = self.layout
 
+        if light_eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeClamp")
+            self.node_operator(layout, "ShaderNodeFloatCurve")
+            self.node_operator(layout, "ShaderNodeMapRange")
+            self.node_operator_with_searchable_enum(context, layout, "ShaderNodeMath", "operation")
+            self.node_operator(layout, "ShaderNodeMix")
+            return
+
         self.node_operator_with_searchable_enum(context, layout, "FunctionNodeBooleanMath", "operation")
         self.node_operator(layout, "ShaderNodeClamp")
+        if eevee_shader_nodes_poll(context):
+            self.node_operator_with_searchable_enum(
+                context, layout, "ShaderNodeScreenDerivative", "operation"
+            )
         self.node_operator(layout, "ShaderNodeFloatCurve")
         self.node_operator(layout, "ShaderNodeMapRange")
+        self.node_operator(
+            layout,
+            "ShaderNodeSdfOp",
+            poll=eevee_shader_nodes_poll(context),
+        )
         self.node_operator_with_searchable_enum(
             context,
             layout,
@@ -507,13 +883,17 @@ class NODE_MT_shader_node_displacement_base(node_add_menu.NodeMenu):
     def poll(cls, context):
         return super().poll(context) and not line_style_shader_nodes_poll(context)
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
+
+        if light_eevee_shader_nodes_poll(context):
+            return
 
         self.node_operator(layout, "ShaderNodeBump")
         self.node_operator(layout, "ShaderNodeDisplacement")
         self.node_operator(layout, "ShaderNodeNormalMap")
         self.node_operator(layout, "ShaderNodeVectorDisplacement")
+        self.node_operator(layout, "ShaderNodeTessellationControl")
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 
@@ -524,6 +904,11 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
     def draw(self, context):
         layout = self.layout
 
+        if light_eevee_shader_nodes_poll(context):
+            self.draw_menu(layout, "Utilities/Math")
+            self.draw_menu(layout, "Utilities/Vector")
+            return
+
         self.draw_menu(layout, "Utilities/Math")
         self.draw_menu(layout, "Utilities/Text")
         self.draw_menu(layout, "Utilities/Vector")
@@ -533,6 +918,19 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
         layout.separator()
         self.node_operator(layout, "NodeImplicitConversion")
         self.repeat_zone(layout, label="Repeat")
+        if npr_shader_nodes_poll(context):
+            self.foreach_light_zone(layout, label="For Each Light")
+        self.node_operator(
+            layout,
+            "ShaderNodeNPR_ImageSample",
+            label="Image Sample",
+            poll=filter_or_npr_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeImageToClosure",
+            poll=object_filter_or_npr_eevee_shader_nodes_poll(context),
+        )
         layout.separator()
         self.node_operator(layout, "GeometryNodeIndexSwitch")
         self.node_operator(layout, "GeometryNodeMenuSwitch")
@@ -540,6 +938,16 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
         if cycles_shader_nodes_poll(context):
             layout.separator()
             self.node_operator(layout, "ShaderNodeScript")
+        self.node_operator(
+            layout,
+            "ShaderNodeGLSLFunction",
+            poll=glsl_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
+            "ShaderNodeScriptExpression",
+            poll=glsl_eevee_shader_nodes_poll(context),
+        )
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 
@@ -558,6 +966,24 @@ class NODE_MT_category_utilities_bundle_base(node_add_menu.NodeMenu):
         self.draw_assets_for_catalog(layout, self.menu_path)
 
 
+class NODE_MT_shader_node_layout_base(node_add_menu.NodeMenu):
+    bl_label = "Layout"
+    menu_path = "Layout"
+
+    def draw(self, context):
+        layout = self.layout
+
+        self.node_operator(layout, "NodeFrame", search_weight=-1)
+        self.node_operator(layout, "NodeReroute")
+        if light_eevee_shader_nodes_poll(context):
+            return
+        layout.separator()
+        self.node_operator(layout, "ShaderNodePortalIn")
+        self.node_operator(layout, "ShaderNodePortalOut")
+
+        self.draw_assets_for_catalog(layout, self.menu_path)
+
+
 class NODE_MT_category_utilities_closure_base(node_add_menu.NodeMenu):
     bl_label = "Closure"
     menu_path = "Utilities/Closure"
@@ -571,6 +997,18 @@ class NODE_MT_category_utilities_closure_base(node_add_menu.NodeMenu):
         self.draw_assets_for_catalog(layout, self.menu_path)
 
 
+class NODE_MT_shader_node_npr_base(node_add_menu.NodeMenu):
+    bl_label = "NPR"
+
+    def draw(self, context):
+        layout = self.layout
+        enabled = object_material_shader_nodes_poll(context) and eevee_shader_nodes_poll(context)
+        self.node_operator(layout, "ShaderNodePrincipledNPR", poll=enabled)
+        self.node_operator(layout, "ShaderNodeNPRSurfaceDiffusion", poll=enabled)
+        self.node_operator(layout, "ShaderNodeNPRRim", poll=enabled)
+        self.draw_assets_for_catalog(layout, self.bl_label)
+
+
 class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
     bl_label = ""
     menu_path = "Root"
@@ -580,13 +1018,25 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
     # & Swap menus can share the same layout while each using their
     # corresponding menus
     def draw(self, context):
-        del context
         layout = self.layout
+        if light_eevee_shader_nodes_poll(context):
+            self.draw_menu(layout, "Input")
+            self.draw_menu(layout, "Output")
+            layout.separator()
+            self.draw_menu(layout, "Color")
+            self.draw_menu(layout, "Texture")
+            self.draw_menu(layout, "Utilities")
+            layout.separator()
+            self.draw_menu(layout, "Layout")
+            return
+
         self.draw_menu(layout, "Input")
         self.draw_menu(layout, "Output")
         layout.separator()
         # Do not order this alphabetically, we are matching the order in the output node.
         self.draw_menu(layout, "Shader")
+        if object_material_shader_nodes_poll(context) and eevee_shader_nodes_poll(context):
+            self.draw_menu(layout, "NPR")
         self.draw_menu(layout, "Displacement")
         layout.separator()
         self.draw_menu(layout, "Color")
@@ -606,6 +1056,7 @@ add_menus = {
     "NODE_MT_category_shader_output": NODE_MT_shader_node_output_base,
     "NODE_MT_category_shader_color": NODE_MT_shader_node_color_base,
     "NODE_MT_category_shader_shader": NODE_MT_shader_node_shader_base,
+    "NODE_MT_category_shader_npr": NODE_MT_shader_node_npr_base,
     "NODE_MT_category_shader_texture": NODE_MT_shader_node_texture_base,
     "NODE_MT_category_shader_displacement": NODE_MT_shader_node_displacement_base,
     "NODE_MT_category_shader_vector": NODE_MT_shader_node_vector_base,
@@ -614,6 +1065,7 @@ add_menus = {
     "NODE_MT_category_shader_utilities": NODE_MT_shader_node_utilities_base,
     "NODE_MT_category_shader_utilities_bundle": NODE_MT_category_utilities_bundle_base,
     "NODE_MT_category_shader_utilities_closure": NODE_MT_category_utilities_closure_base,
+    "NODE_MT_category_shader_layout": NODE_MT_shader_node_layout_base,
     "NODE_MT_shader_node_add_all": NODE_MT_shader_node_all_base,
 }
 add_menus = node_add_menu.generate_menus(
@@ -630,6 +1082,7 @@ swap_menus = {
     "NODE_MT_shader_node_output_swap": NODE_MT_shader_node_output_base,
     "NODE_MT_shader_node_color_swap": NODE_MT_shader_node_color_base,
     "NODE_MT_shader_node_shader_swap": NODE_MT_shader_node_shader_base,
+    "NODE_MT_shader_node_npr_swap": NODE_MT_shader_node_npr_base,
     "NODE_MT_shader_node_texture_swap": NODE_MT_shader_node_texture_base,
     "NODE_MT_shader_node_displacement_swap": NODE_MT_shader_node_displacement_base,
     "NODE_MT_shader_node_vector_swap": NODE_MT_shader_node_vector_base,
@@ -638,6 +1091,7 @@ swap_menus = {
     "NODE_MT_shader_node_utilities_swap": NODE_MT_shader_node_utilities_base,
     "NODE_MT_shader_node_utilities_bundle_swap": NODE_MT_category_utilities_bundle_base,
     "NODE_MT_shader_node_utilities_closure_swap": NODE_MT_category_utilities_closure_base,
+    "NODE_MT_shader_node_layout_swap": NODE_MT_shader_node_layout_base,
     "NODE_MT_shader_node_swap_all": NODE_MT_shader_node_all_base,
 }
 swap_menus = node_add_menu.generate_menus(

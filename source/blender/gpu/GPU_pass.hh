@@ -35,6 +35,8 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
                            bool optimize_graph);
 
 GPUPassStatus GPU_pass_status(GPUPass *pass);
+std::string GPU_pass_error_message(GPUPass *pass);
+std::vector<gpu::ShaderDiagnostic> GPU_pass_expression_errors(GPUPass *pass);
 bool GPU_pass_should_optimize(GPUPass *pass);
 void GPU_pass_ensure_its_ready(GPUPass *pass);
 gpu::Shader *GPU_pass_shader_get(GPUPass *pass);
@@ -43,6 +45,7 @@ void GPU_pass_release(GPUPass *pass);
 
 uint64_t GPU_pass_global_compilation_count();
 uint64_t GPU_pass_compilation_timestamp(GPUPass *pass);
+double GPU_pass_compilation_time(GPUPass *pass);
 
 void GPU_pass_cache_init();
 void GPU_pass_cache_update();

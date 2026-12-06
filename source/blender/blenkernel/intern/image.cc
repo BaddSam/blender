@@ -24,6 +24,7 @@
 #include <string>
 
 #include "BLI_array.hh"
+#include "BLI_hash_c.hh"
 #include "BLI_fileops.hh"
 #include "BLI_hash.hh"
 #include "BLI_listbase.hh"
@@ -87,6 +88,8 @@
 #include "BKE_lib_id.hh"
 #include "BKE_library.hh"
 #include "BKE_main.hh"
+#include "BKE_main_invariants.hh"
+#include "BKE_material.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
@@ -111,6 +114,9 @@
 #include "DEG_depsgraph_query.hh"
 
 #include "DRW_engine.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
 
 #include "BLO_read_write.hh"
 
@@ -211,6 +217,7 @@ static void image_free_data(ID *id)
 
   image->tiles.free_no_destruct();
 
+  BKE_image_free_gpu_3d_lut_textures(image);
   MEM_delete(image->runtime);
 }
 
@@ -375,6 +382,8 @@ static void image_blend_write(BlendWriter *writer, ID *id, const void *id_addres
 
   /* Clear all data that isn't read to reduce false detection of changed image during memfile undo.
    */
+  bke::ImageRuntime *runtime = ima->runtime;
+  ListBaseT<ImageAnim> anims = ima->anims;
   ima->runtime = nullptr;
 
   ima->anims.clear_no_delete();
@@ -399,6 +408,8 @@ static void image_blend_write(BlendWriter *writer, ID *id, const void *id_addres
 
   /* write LibData */
   writer->write_id_struct(id_address, ima);
+  ima->runtime = runtime;
+  ima->anims = anims;
   BKE_id_blend_write(writer, &ima->id);
 
   for (ImagePackedFile &imapf : ima->packedfiles) {
@@ -685,6 +696,7 @@ void BKE_image_free_buffers_ex(Image *ima, bool do_lock)
   if (do_lock) {
     ima->runtime->cache_mutex.lock();
   }
+  BKE_image_free_gpu_3d_lut_textures(ima);
   image_free_cached_frames(ima);
 
   image_free_anims(ima);
@@ -828,6 +840,7 @@ static void image_init(Image *ima, eImageSource source, eImageType type)
 
   ima->source = source;
   ima->type = type;
+  ima->flag |= IMA_USE_EXR_PART_COLORSPACES;
 
   if (source == IMA_SRC_VIEWER) {
     ima->flag |= IMA_VIEW_AS_RENDER;
@@ -928,6 +941,100 @@ bool BKE_image_scale(Image *image, int width, int height, ImageUser *iuser)
   BKE_image_release_ibuf(image, ibuf, lock);
 
   return (ibuf != nullptr);
+}
+
+static void image_tag_glsl_closure_users_changed(Main *bmain, Image *ima)
+{
+  if (bmain == nullptr || ima == nullptr) {
+    return;
+  }
+
+  Set<ID *> changed_ntree_ids;
+  Set<ID *> changed_owner_ids;
+  FOREACH_NODETREE_BEGIN (bmain, ntree, owner_id) {
+    bool tree_uses_image_to_closure = false;
+    for (bNode *node : ntree->all_nodes()) {
+      if (node->type_legacy == SH_NODE_IMAGE_TO_CLOSURE && node->id == &ima->id) {
+        BKE_ntree_update_tag_node_property(ntree, node);
+        tree_uses_image_to_closure = true;
+      }
+    }
+
+    if (tree_uses_image_to_closure) {
+      changed_ntree_ids.add(&ntree->id);
+    }
+    if (tree_uses_image_to_closure && owner_id != nullptr) {
+      changed_owner_ids.add(owner_id);
+    }
+  }
+  FOREACH_NODETREE_END;
+
+  if (changed_ntree_ids.is_empty()) {
+    return;
+  }
+
+  bool found_new_tree_user = true;
+  while (found_new_tree_user) {
+    found_new_tree_user = false;
+    FOREACH_NODETREE_BEGIN (bmain, ntree, owner_id) {
+      bool tree_uses_changed_group = false;
+      for (bNode *node : ntree->all_nodes()) {
+        if (node->id != nullptr && GS(node->id->name) == ID_NT &&
+            changed_ntree_ids.contains(node->id))
+        {
+          BKE_ntree_update_tag_node_property(ntree, node);
+          tree_uses_changed_group = true;
+        }
+      }
+
+      if (tree_uses_changed_group && changed_ntree_ids.add(&ntree->id)) {
+        found_new_tree_user = true;
+      }
+      if (tree_uses_changed_group && owner_id != nullptr) {
+        changed_owner_ids.add(owner_id);
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  DEG_id_tag_update(&ima->id, ID_RECALC_SYNC_TO_EVAL);
+
+  for (ID *owner_id : changed_owner_ids) {
+    switch (GS(owner_id->name)) {
+      case ID_MA: {
+        Material *material = id_cast<Material *>(owner_id);
+        GPU_material_free(&material->gpumaterial);
+        DEG_id_tag_update(&material->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
+        for (Object &object : bmain->objects) {
+          const short *materials_num = BKE_object_material_len_p(&object);
+          if (materials_num != nullptr && *materials_num > 0 &&
+              BKE_object_material_index_get(&object, material) != -1)
+          {
+            DEG_id_tag_update(&object.id, ID_RECALC_SHADING);
+          }
+        }
+        WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, material);
+        break;
+      }
+      case ID_WO: {
+        World *world = id_cast<World *>(owner_id);
+        GPU_material_free(&world->gpumaterial);
+        DEG_id_tag_update(&world->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
+        WM_main_add_notifier(NC_WORLD | ND_WORLD_DRAW, world);
+        break;
+      }
+      default:
+        DEG_id_tag_update(owner_id, ID_RECALC_SYNC_TO_EVAL);
+        break;
+    }
+  }
+
+  Vector<ID *> modified_ntree_ids;
+  modified_ntree_ids.reserve(changed_ntree_ids.size());
+  for (ID *ntree_id : changed_ntree_ids) {
+    modified_ntree_ids.append(ntree_id);
+  }
+  BKE_main_ensure_invariants(*bmain, modified_ntree_ids.as_span());
 }
 
 static int image_get_tile_number_from_iuser(const Image *ima, const ImageUser *iuser)
@@ -3013,19 +3120,41 @@ static void image_walk_ntree_all_users(
     void *customdata,
     void callback(Image *ima, ID *iuser_id, ImageUser *iuser, void *customdata))
 {
+  auto node_image_user_get = [](bNode &node) -> ImageUser * {
+    if (node.storage == nullptr) {
+      return nullptr;
+    }
+
+    switch (node.type_legacy) {
+      case SH_NODE_TEX_IMAGE:
+        return &static_cast<NodeTexImage *>(node.storage)->iuser;
+      case SH_NODE_TEX_ENVIRONMENT:
+        return &static_cast<NodeTexEnvironment *>(node.storage)->iuser;
+      case TEX_NODE_IMAGE:
+      case CMP_NODE_IMAGE:
+        return static_cast<ImageUser *>(node.storage);
+      case CMP_NODE_CRYPTOMATTE:
+        return &static_cast<NodeCryptomatte *>(node.storage)->iuser;
+      default:
+        return nullptr;
+    }
+  };
+
   switch (ntree->type) {
     case NTREE_SHADER:
       for (bNode *node : ntree->all_nodes()) {
         if (node->id) {
           if (node->type_legacy == SH_NODE_TEX_IMAGE) {
-            NodeTexImage *tex = static_cast<NodeTexImage *>(node->storage);
             Image *ima = id_cast<Image *>(node->id);
-            callback(ima, id, &tex->iuser, customdata);
+            if (ImageUser *iuser = node_image_user_get(*node)) {
+              callback(ima, id, iuser, customdata);
+            }
           }
           if (node->type_legacy == SH_NODE_TEX_ENVIRONMENT) {
-            NodeTexImage *tex = static_cast<NodeTexImage *>(node->storage);
             Image *ima = id_cast<Image *>(node->id);
-            callback(ima, id, &tex->iuser, customdata);
+            if (ImageUser *iuser = node_image_user_get(*node)) {
+              callback(ima, id, iuser, customdata);
+            }
           }
         }
       }
@@ -3034,8 +3163,9 @@ static void image_walk_ntree_all_users(
       for (bNode *node : ntree->all_nodes()) {
         if (node->id && node->type_legacy == TEX_NODE_IMAGE) {
           Image *ima = id_cast<Image *>(node->id);
-          ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-          callback(ima, id, iuser, customdata);
+          if (ImageUser *iuser = node_image_user_get(*node)) {
+            callback(ima, id, iuser, customdata);
+          }
         }
       }
       break;
@@ -3043,15 +3173,17 @@ static void image_walk_ntree_all_users(
       for (bNode *node : ntree->all_nodes()) {
         if (node->id && node->type_legacy == CMP_NODE_IMAGE) {
           Image *ima = id_cast<Image *>(node->id);
-          ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-          callback(ima, id, iuser, customdata);
+          if (ImageUser *iuser = node_image_user_get(*node)) {
+            callback(ima, id, iuser, customdata);
+          }
         }
         if (node->type_legacy == CMP_NODE_CRYPTOMATTE) {
           CMPNodeCryptomatteSource source = static_cast<CMPNodeCryptomatteSource>(node->custom1);
           if (source == CMP_NODE_CRYPTOMATTE_SOURCE_IMAGE) {
             Image *image = id_cast<Image *>(node->id);
-            ImageUser *image_user = &static_cast<NodeCryptomatte *>(node->storage)->iuser;
-            callback(image, id, image_user, customdata);
+            if (ImageUser *iuser = node_image_user_get(*node)) {
+              callback(image, id, iuser, customdata);
+            }
           }
         }
       }
@@ -3073,7 +3205,7 @@ static void image_walk_gpu_materials(
     GPUMaterial *gpu_material = static_cast<GPUMaterial *>(link.data);
     ListBaseT<GPUMaterialTexture> textures = GPU_material_textures(gpu_material);
     for (GPUMaterialTexture &gpu_material_texture : textures) {
-      if (gpu_material_texture.iuser_available) {
+      if (gpu_material_texture.ima != nullptr && gpu_material_texture.iuser_available) {
         callback(gpu_material_texture.ima, id, &gpu_material_texture.iuser, customdata);
       }
     }
@@ -3484,6 +3616,10 @@ void BKE_image_signal(Main *bmain, Image *ima, ImageUser *iuser, int signal)
   /* NOTE: It is important that the image is unlocked before calling the node tree updates since
    * its update functions might need to acquire image buffers from this image. */
   ima->runtime->cache_mutex.unlock();
+
+  if (signal == IMA_SIGNAL_COLORMANAGE) {
+    image_tag_glsl_closure_users_changed(bmain, ima);
+  }
 
   BKE_ntree_update_tag_id_changed(bmain, &ima->id);
   BKE_ntree_update(*bmain);
@@ -4126,7 +4262,12 @@ static void image_create_multilayer(Image *ima, ImBuf *ibuf, ExrReadHandle *hand
 
   /* only load rr once for multiview */
   if (!ima->rr) {
-    ima->rr = RE_MultilayerConvert(handle, colorspace, predivide, ibuf->x, ibuf->y);
+    ima->rr = RE_MultilayerConvert(handle,
+                                   colorspace,
+                                   predivide,
+                                   ibuf->x,
+                                   ibuf->y,
+                                   bool(ima->flag & IMA_USE_EXR_PART_COLORSPACES));
   }
 
   IMB_exr_close(handle);
@@ -5718,6 +5859,23 @@ bool BKE_image_is_dirty_writable(Image *image, bool *r_is_writable)
   }
 
   return is_dirty;
+}
+
+uint64_t BKE_image_partial_update_revision(Image *image)
+{
+  uint64_t revision = 0;
+  std::scoped_lock lock(image->runtime->cache_mutex);
+  if (image->runtime->cache) {
+    ImBufCacheIter *iter = IMB_cacheIter_new(image->runtime->cache);
+    while (!IMB_cacheIter_done(iter)) {
+      if (ImBuf *ibuf = IMB_cacheIter_getImBuf(iter)) {
+        revision = std::max(revision, uint64_t(IMB_partial_update_revision(ibuf)));
+      }
+      IMB_cacheIter_step(iter);
+    }
+    IMB_cacheIter_free(iter);
+  }
+  return revision;
 }
 
 bool BKE_image_is_dirty(Image *image)

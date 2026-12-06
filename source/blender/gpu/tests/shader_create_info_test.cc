@@ -17,6 +17,23 @@ namespace blender::gpu::tests {
 
 using namespace blender::gpu::shader;
 
+TEST(shader_create_info, nested_resource_conditions)
+{
+  ShaderCreateInfo::Conditions conditions;
+  EXPECT_TRUE(conditions.evaluate({}));
+  bool parent_enabled = true;
+  bool child_enabled = false;
+  conditions.append([&](Span<CompilationConstant>) { return child_enabled; });
+  conditions.append([&](Span<CompilationConstant>) { return parent_enabled; });
+  EXPECT_FALSE(conditions.evaluate({}));
+  child_enabled = true;
+  EXPECT_TRUE(conditions.evaluate({}));
+  parent_enabled = false;
+  EXPECT_FALSE(conditions.evaluate({}));
+  child_enabled = false;
+  EXPECT_FALSE(conditions.evaluate({}));
+}
+
 /**
  * Test if all static shaders can be compiled.
  */

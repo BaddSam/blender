@@ -12,6 +12,7 @@
 #pragma once
 
 #include "eevee_defines.hh"
+#include "gpu_shader_math_base.bsl.hh"
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_ltc_lut_lib.bsl.hh"
 #include "gpu_shader_compat.hh"
@@ -432,3 +433,13 @@ float pdf(float3 L,
 }
 
 }  // namespace eevee::ltc
+
+/* Value-only bridge for the legacy NPR and Shader Info material libraries. */
+float eevee_light_ltc(sampler2DArray util_tx, LightData light, float3 N, float3 V,
+                      LightVector lv, float4 ltc_mat)
+{
+  eevee::LTCData data = eevee::LTCData::identity(N, V);
+  data.Minv = eevee::ltc::unpack_isotropic_matrix(ltc_mat) *
+              transpose(from_incident_vector(N, V));
+  return eevee::ltc::evaluate(util_tx, light, LightShape::get(light, lv), lv, data);
+}

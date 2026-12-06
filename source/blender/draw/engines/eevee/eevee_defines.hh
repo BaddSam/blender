@@ -23,6 +23,7 @@
 
 /* Avoid too much overhead caused by resizing the light buffers too many time. */
 #define LIGHT_CHUNK 256
+#define HWRT_LIGHT_CLUSTER_COUNT 32
 
 [[maybe_unused]] static constexpr int CULLING_SELECT_GROUP_SIZE = 256;
 [[maybe_unused]] static constexpr int CULLING_SORT_GROUP_SIZE = 256;
@@ -118,7 +119,7 @@
 [[maybe_unused]] static constexpr int SHADOW_MAX_TILEMAP = 4096;
 [[maybe_unused]] static constexpr int SHADOW_MAX_TILE = (SHADOW_MAX_TILEMAP *
                                                          SHADOW_TILEDATA_PER_TILEMAP);
-[[maybe_unused]] static constexpr int SHADOW_MAX_PAGE = 8192;
+[[maybe_unused]] static constexpr int SHADOW_MAX_PAGE = 32768;
 [[maybe_unused]] static constexpr int SHADOW_BOUNDS_GROUP_SIZE = 64;
 [[maybe_unused]] static constexpr int SHADOW_CLIPMAP_GROUP_SIZE = 64;
 [[maybe_unused]] static constexpr int SHADOW_VIEW_MAX = 64 /* Must match DRW_VIEW_MAX. */;
@@ -127,7 +128,7 @@
 [[maybe_unused]] static constexpr int SHADOW_ATOMIC = 1;
 [[maybe_unused]] static constexpr int SHADOW_PAGE_PER_ROW = 8;
 [[maybe_unused]] static constexpr int SHADOW_PAGE_PER_COL = 8;
-[[maybe_unused]] static constexpr int SHADOW_PAGE_MAX_LAYER = 128;
+[[maybe_unused]] static constexpr int SHADOW_PAGE_MAX_LAYER = 512;
 [[maybe_unused]] static constexpr int SHADOW_PAGE_PER_LAYER = (SHADOW_PAGE_PER_ROW *
                                                                SHADOW_PAGE_PER_COL);
 [[maybe_unused]] static constexpr int SHADOW_MAX_STEP = 16;
@@ -137,6 +138,23 @@
 /* Gbuffer. */
 /** IMPORTANT: Make sure all Gbuffer frame-buffer setup matches this. */
 #define GBUF_HEADER_FB_LAYER_COUNT 1
+/* Optional Principled NPR data uses the existing UINT32 header image binding. Bin order is kept
+ * even when the regular GBuffer compacts its closures into layer order. */
+#define GBUF_NPR_COLOR_LAYER 2
+#define GBUF_NPR_MULTIPLIER_LAYER 5
+#define GBUF_NPR_ADDITIVE_LAYER 8
+#define GBUF_NPR_RIM_LAYER 11
+#define GBUF_NPR_INDIRECT_WEIGHT_LAYER 12
+#define GBUF_NPR_LIGHT_POLICY_LAYER 13
+#define GBUF_NPR_SHADOW_STRENGTH_LAYER 16
+#define GBUF_NPR_DIRECT_GAIN_LAYER 17
+#define GBUF_NPR_HEADER_LAYER_COUNT 18
+/* Allocated only when a surface diffusion node is present. Indexed by closure bin. */
+#define GBUF_DIFFUSION_RADIUS_LAYER 18
+#define GBUF_DIFFUSION_STRENGTH_LAYER 21
+#define GBUF_DIFFUSION_DIRECT_LAYER 24
+#define GBUF_DIFFUSION_INDIRECT_LAYER 27
+#define GBUF_DIFFUSION_HEADER_LAYER_COUNT 30
 #define GBUF_CLOSURE_FB_LAYER_COUNT 2
 #define GBUF_NORMAL_FB_LAYER_COUNT 1
 
@@ -227,6 +245,7 @@
 #define PREPASS_FRAG_OUT_NORMAL 0
 #define PREPASS_FRAG_OUT_OB_ID 1
 #define PREPASS_FRAG_OUT_VELOCITY 2
+#define PREPASS_FRAG_OUT_HWRT_RECEIVER_ID 3
 
 /* Resource bindings. */
 
@@ -254,6 +273,50 @@
 #define GBUF_CLOSURE_TEX_SLOT 17
 #define GBUF_NORMAL_TEX_SLOT 18
 #define GBUF_HEADER_TEX_SLOT 19
+#define NPR_RADIANCE_TEX_SLOT 20
+#define LIGHT_SHADER_TEX_SLOT 20
+#define DIRECT_RADIANCE_NPR_TX_SLOT_1 21
+#define HWRT_DIRECT_CLOSURES_TEX_SLOT 22
+#define HWRT_DIRECT_CAST_OVERLAP_TEX_SLOT 23
+#define INDIRECT_RADIANCE_NPR_TX_SLOT_1 24
+#define BACK_HIZ_TX_SLOT 27
+#define BACK_RADIANCE_TX_SLOT 28
+/* Eevee render texture sampling. */
+#define RENDER_TEXTURE_COLOR_TX_SLOT_0 29
+#define RENDER_TEXTURE_COLOR_TX_SLOT_1 30
+#define RENDER_TEXTURE_COLOR_TX_SLOT_2 31
+#define RENDER_TEXTURE_COLOR_TX_SLOT_3 32
+#define RENDER_TEXTURE_HISTORY_TX_SLOT_0 33
+#define RENDER_TEXTURE_HISTORY_TX_SLOT_1 34
+#define RENDER_TEXTURE_HISTORY_TX_SLOT_2 35
+#define RENDER_TEXTURE_HISTORY_TX_SLOT_3 36
+/* Only during filter material evaluation. */
+#define FILTER_SCENE_COLOR_TEX_SLOT 37
+#define OUTLINE_SHELL_DEPTH_TEX_SLOT FILTER_SCENE_COLOR_TEX_SLOT
+#define FILTER_AOV_COLOR_TEX_SLOT 38
+#define FILTER_AOV_VALUE_TEX_SLOT 39
+#define FILTER_DEPTH_TEX_SLOT 40
+#define FILTER_CRYPTOMATTE_TEX_SLOT 41
+#define SCENE_SHADOW_TEX_SLOT 42
+#define FILTER_GRAPH_INPUT_TEX_SLOT 43
+/* NPR material passes already use their radiance input slot. Reuse a filter-only slot
+ * already reserved away from material texture allocation. */
+#define LIGHT_SHADER_NPR_TEX_SLOT FILTER_SCENE_COLOR_TEX_SLOT
+/* Outline post-process shaders are isolated from material evaluation. Reuse this local range
+ * instead of consuming high texture units that exceed the minimum per-stage backend limit. */
+#define OUTLINE_DEPTH_TEX_SLOT 20
+#define OUTLINE_COLOR_TEX_SLOT 21
+#define OUTLINE_INFO_TEX_SLOT 22
+#define OUTLINE_SEED_TEX_SLOT 23
+#define OUTLINE_JFA_TEX_SLOT 24
+#define OUTLINE_VECTOR_TEX_SLOT 25
+#define OUTLINE_OCCLUSION_DEPTH_TEX_SLOT 26
+#define SHADOW_CASTER_ATLAS_TEX_SLOT 44
+/* Separate aliases are needed when NPR's BSL policy and legacy Shader Info/Raycast are both
+ * present. The textures are shared; only sampler declarations and binding slots are distinct. */
+#define NPR_SHADOW_OBJECT_ID_TEX_SLOT 45
+#define NPR_SHADOW_NORMAL_TEX_SLOT 46
+#define SHADOW_MOMENT_SAT_TEX_SLOT 47
 
 /* Images. */
 #define RBUFS_COLOR_SLOT 0
@@ -262,6 +325,15 @@
 #define GBUF_CLOSURE_SLOT 3
 #define GBUF_NORMAL_SLOT 4
 #define GBUF_HEADER_SLOT 5
+#define OUTLINE_COLOR_SLOT 6
+#define OUTLINE_INFO_SLOT 7
+#define FILTER_GRAPH_OUTPUT_IMG_SLOT 3
+#define OUTLINE_JFA_IN_IMG_SLOT 0
+#define OUTLINE_JFA_OUT_IMG_SLOT 1
+#define OUTLINE_JFA_STEP_GROUP_SIZE 16
+#define OUTLINE_NEEDS_FACTOR_BLUR (1u << 0u)
+#define OUTLINE_NEEDS_JFA (1u << 1u)
+#define OUTLINE_NEEDS_ORIGINAL_DETECT (1u << 2u)
 /* Volume properties pass do not write to `rbufs`. Reuse the same bind points. */
 #define VOLUME_PROP_SCATTERING_IMG_SLOT 0
 #define VOLUME_PROP_EXTINCTION_IMG_SLOT 1
@@ -274,6 +346,7 @@
 #define VOLUME_HIT_COUNT_SLOT 1
 /* Only during shadow rendering. */
 #define SHADOW_ATLAS_IMG_SLOT 4
+#define SHADOW_CASTER_ATLAS_IMG_SLOT 5
 
 /* Uniform Buffers. */
 /* Slot 0 is GPU_NODE_TREE_UBO_SLOT. */
@@ -285,13 +358,17 @@
 #define IRRADIANCE_GRID_BUF_SLOT 4
 #define SPHERE_PROBE_BUF_SLOT 5
 #define PLANAR_PROBE_BUF_SLOT 6
+#define WORLD_SUNLIGHT_BUF_SLOT 7
+/* Filter passes do not use probes or velocity. Keep clear of Uniform (1-3) and Draw (8-11). */
+#define FILTER_OBJECT_INFO_BUF_SLOT 6
+#define FILTER_MASK_HASH_BUF_SLOT 4
+#define FILTER_GRAPH_INPUT_BUF_SLOT 5
 /* Only during pre-pass. */
 #define VELOCITY_CAMERA_PREV_BUF 4
 #define VELOCITY_CAMERA_CURR_BUF 5
 #define VELOCITY_CAMERA_NEXT_BUF 6
-/* Overlap with Draw module reserved slot for volume.
- * But this is used only for the prepass which doesn't bind volume data. */
-#define CLIP_PLANE_BUF 7
+#define CLIP_PLANE_BUF 13
+#define RENDER_TEXTURE_BUF_SLOT 12
 /* Only during subsurface scattering */
 #define SUBSURFACE_BUF_SLOT 4
 
@@ -301,6 +378,13 @@
 #define LIGHT_ZBIN_BUF_SLOT 2
 #define LIGHT_TILE_BUF_SLOT 3
 #define IRRADIANCE_BRICK_BUF_SLOT 4
+/* Only during deferred direct-light evaluation. */
+#define LIGHT_SHADER_INDEX_BUF_SLOT 5
+/* Light material graphs also expose Draw's model/info SSBOs at 8-11. */
+#define LIGHT_SHADER_SURFEL_INDEX_BUF_SLOT 15
+#define LIGHT_SHADER_SURFEL_BUF_SLOT 14
+#define LIGHT_SHADER_UNIFORM_BUF_SLOT 13
+#define OUTLINE_SHELL_LAYER_BUF_SLOT 14
 #define SAMPLING_BUF_SLOT 6
 #define CRYPTOMATTE_BUF_SLOT 7
 /* Only during surface capture. */
@@ -318,10 +402,39 @@
 #define VELOCITY_GEO_PREV_BUF_SLOT 2
 #define VELOCITY_GEO_NEXT_BUF_SLOT 3
 #define VELOCITY_INDIRECTION_BUF_SLOT 4
+#define MATERIAL_SHADOW_VELOCITY_FIRST_SLOT 16
+#define MATERIAL_SHADOW_VELOCITY_INDEX_SLOT 12
+
+/* Only for tessellated meshes (#MAT_GEOM_MESH_TESS). Mesh batch bound as storage buffers.
+ * Above the slots used by the engines to avoid any conflict.
+ * NOTE: The push constants names (`gpu_attr_N`) use these values and need to be updated too. */
+#define MAT_TESS_INDEX_BUF_SLOT 16
+#define MAT_TESS_POS_BUF_SLOT 17
+#define MAT_TESS_NOR_BUF_SLOT 18
+/* Material attributes. */
+#define MAT_TESS_ATTR_BUF_SLOT_FIRST 19
+#define MAT_TESS_ATTR_BUF_SLOT_LAST 31
 
 #define CLOSURE_WEIGHT_CUTOFF 1e-5f
 /* Treat closure as singular if the roughness is below this threshold. */
 #define BSDF_ROUGHNESS_THRESHOLD 2e-2f
+
+#define MATERIAL_TEXTURE_RESERVED_SLOT_FIRST RBUFS_UTILITY_TEX_SLOT
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_WORLD_VOLUME RBUFS_UTILITY_TEX_SLOT
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL RENDER_TEXTURE_HISTORY_TX_SLOT_3
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_HYBRID RENDER_TEXTURE_HISTORY_TX_SLOT_3
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_FORWARD RENDER_TEXTURE_HISTORY_TX_SLOT_3
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_BAKE FILTER_AOV_VALUE_TEX_SLOT
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_WORLD RENDER_TEXTURE_HISTORY_TX_SLOT_3
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_FILTER FILTER_GRAPH_INPUT_TEX_SLOT
+#define MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NPR SCENE_SHADOW_TEX_SLOT
+
+#define RENDER_TEXTURE_SLOT_MAX 4
+#define FILTER_OBJECT_INFO_MAX 512
+#define FILTER_GRAPH_INPUT_MAX 32
+#define FILTER_GRAPH_OUTPUT_MAX 32
+#define FILTER_MASK_HASH_MAX 128
+#define OUTLINE_MAX_WIDTH 20.0f
 
 /* Cannot use math libraries in shared headers yet. */
 #define EEVEE_PI 3.14159265358979323846f /* pi */

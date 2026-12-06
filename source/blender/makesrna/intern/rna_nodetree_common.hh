@@ -103,6 +103,7 @@ PointerRNA rna_Node_paired_output_get(PointerRNA *ptr);
 bool rna_Node_pair_with_output(
     ID *id, bNode *node, bContext *C, ReportList *reports, bNode *output_node);
 void rna_Node_Viewer_shortcut_node_set(PointerRNA *ptr, int value);
+void rna_ShaderNode_is_active_output_set(PointerRNA *ptr, bool value);
 
 const EnumPropertyItem *itemf_function_check(
     const EnumPropertyItem *original_item_array,
@@ -261,6 +262,36 @@ typename Accessor::ItemT *rna_Node_ItemArray_new_with_socket_and_name(
 }
 
 template<typename Accessor>
+int rna_BundleItem_dimensions_get(PointerRNA *ptr)
+{
+  const auto &item = *static_cast<const typename Accessor::ItemT *>(ptr->data);
+  return item.vector_socket_dimensions == 0 ? 3 : item.vector_socket_dimensions;
+}
+
+template<typename Accessor>
+void rna_BundleItem_dimensions_set(PointerRNA *ptr, int dimensions)
+{
+  auto &item = *static_cast<typename Accessor::ItemT *>(ptr->data);
+  const bNodeTree &tree = *reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+  item.vector_socket_dimensions = tree.type == NTREE_SHADER ? std::clamp(dimensions, 2, 4) : 3;
+}
+
+template<typename Accessor>
+typename Accessor::ItemT *rna_Node_ItemArray_new_with_name(
+    ID *id, bNode *node, Main *bmain, ReportList * /*reports*/, const char *name)
+{
+  typename Accessor::ItemT *new_item = nodes::socket_items::add_item_with_name<Accessor>(*node,
+                                                                                        name);
+
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(id);
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
+
+  return new_item;
+}
+
+template<typename Accessor>
 const EnumPropertyItem *rna_Node_ItemArray_structure_type_itemf(bContext * /*C*/,
                                                                 PointerRNA *ptr,
                                                                 PropertyRNA * /*prop*/,
@@ -277,6 +308,12 @@ const EnumPropertyItem *rna_Node_ItemArray_structure_type_itemf(bContext * /*C*/
 void rna_NodeGroup_update(Main *bmain, Scene *scene, PointerRNA *ptr);
 void rna_NodeGroup_node_tree_set(PointerRNA *ptr, PointerRNA value, ReportList *reports);
 bool rna_NodeGroup_node_tree_poll(PointerRNA *ptr, PointerRNA value);
+void rna_ShaderNodeOutput_nprtree_set(PointerRNA *ptr, PointerRNA value, ReportList *reports);
+bool rna_ShaderNodeOutput_nprtree_poll(PointerRNA *ptr, PointerRNA value);
+const EnumPropertyItem *rna_NodeConvertColorSpace_color_space_itemf(bContext *C,
+                                                                    PointerRNA *ptr,
+                                                                    PropertyRNA *prop,
+                                                                    bool *r_free);
 
 #else
 
@@ -288,8 +325,11 @@ void def_mix_rgb(BlenderRNA *brna, StructRNA *srna);
 void def_rgb_curve(BlenderRNA *brna, StructRNA *srna);
 void def_time(BlenderRNA *brna, StructRNA *srna);
 void def_colorramp(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex(BlenderRNA *brna, StructRNA *srna);
+void def_sh_output(BlenderRNA *brna, StructRNA *srna);
 void def_common_zone_input(BlenderRNA *, StructRNA *srna);
 extern const EnumPropertyItem prop_image_extension[];
+extern const EnumPropertyItem sh_tex_prop_interpolation_items[];
 void rna_def_node_item_array_common_functions(StructRNA *srna,
                                               const char *item_name,
                                               const char *accessor_name);

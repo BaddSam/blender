@@ -8,6 +8,7 @@
 
 #include <numeric>
 
+#include "AS_asset_library.hh"
 #include "AS_asset_representation.hh"
 
 #include "MEM_guardedalloc.h"
@@ -77,6 +78,28 @@ namespace blender::ed::space_node {
 /* -------------------------------------------------------------------- */
 /** \name Utilities
  * \{ */
+
+static bool is_builtin_npr_group_asset(const asset_system::AssetRepresentation &asset)
+{
+  if (asset.owner_asset_library().library_type() != ASSET_LIBRARY_ESSENTIALS) {
+    return false;
+  }
+
+  static const asset_system::CatalogID npr_groups_catalog_id(
+      "ee51ee5f-d28f-4de4-8881-54dbd865436e");
+  return asset.get_metadata().catalog_id == npr_groups_catalog_id;
+}
+
+std::optional<eAssetImportMethod> node_group_asset_import_method(
+    const asset_system::AssetRepresentation &asset)
+{
+  /* Keep the built-in NPR group bundle reusable, but do not override import behavior for other
+   * asset libraries. This preserves Link libraries and avoids appending duplicate `.001` groups. */
+  if (is_builtin_npr_group_asset(asset)) {
+    return ASSET_IMPORT_APPEND_REUSE;
+  }
+  return std::nullopt;
+}
 
 static void position_node_based_on_mouse(bNode &node, const float2 &location)
 {
@@ -483,8 +506,8 @@ static bool add_node_group_asset(const bContext &C,
   SpaceNode &snode = *CTX_wm_space_node(&C);
   bNodeTree &edit_tree = *snode.edittree;
 
-  bNodeTree *node_group = reinterpret_cast<bNodeTree *>(
-      asset::asset_local_id_ensure_imported(bmain, asset));
+  bNodeTree *node_group = reinterpret_cast<bNodeTree *>(asset::asset_local_id_ensure_imported(
+      bmain, asset, 0, node_group_asset_import_method(asset)));
   if (!node_group) {
     return false;
   }
@@ -572,7 +595,8 @@ static wmOperatorStatus node_swap_group_asset_invoke(bContext *C,
     return OPERATOR_CANCELLED;
   }
   bNodeTree *node_group = reinterpret_cast<bNodeTree *>(
-      asset::asset_local_id_ensure_imported(bmain, *asset));
+      asset::asset_local_id_ensure_imported(
+          bmain, *asset, 0, node_group_asset_import_method(*asset)));
   if (!node_group) {
     return OPERATOR_CANCELLED;
   }
@@ -705,13 +729,21 @@ static wmOperatorStatus node_add_object_exec(bContext *C, wmOperator *op)
 
   ED_preview_kill_jobs(CTX_wm_manager(C), CTX_data_main(C));
 
-  bNode *object_node = add_static_node(*C, GEO_NODE_OBJECT_INFO, snode->runtime->cursor);
+  const bool geometry_lines = ntree->type == NTREE_NPR_LINE;
+  bNode *object_node = add_static_node(*C,
+                                       geometry_lines ? NPR_LINE_NODE_OBJECTS : GEO_NODE_OBJECT_INFO,
+                                       snode->runtime->cursor);
   if (!object_node) {
     BKE_report(op->reports, RPT_WARNING, "Could not add node object");
     return OPERATOR_CANCELLED;
   }
 
-  bNodeSocket *sock = bke::node_find_socket(*object_node, SOCK_IN, "Object"_ustr);
+  if (geometry_lines) {
+    static_cast<NodeNPRLine *>(object_node->storage)->mode = 2;
+    BKE_ntree_update_tag_node_property(ntree, object_node);
+  }
+  bNodeSocket *sock = bke::node_find_socket(
+      *object_node, SOCK_IN, geometry_lines ? "Object 1"_ustr : "Object"_ustr);
   if (!sock) {
     BLI_assert_unreachable();
     return OPERATOR_CANCELLED;
@@ -751,7 +783,7 @@ static bool node_add_object_poll(bContext *C)
 {
   const SpaceNode *snode = CTX_wm_space_node(C);
   return ED_operator_node_editable(C) &&
-         ELEM(snode->nodetree->type, NTREE_GEOMETRY, NTREE_COMPOSIT);
+         ELEM(snode->nodetree->type, NTREE_GEOMETRY, NTREE_COMPOSIT, NTREE_NPR_LINE);
 }
 
 void NODE_OT_add_object(wmOperatorType *ot)
@@ -793,12 +825,19 @@ static wmOperatorStatus node_add_collection_exec(bContext *C, wmOperator *op)
 
   ED_preview_kill_jobs(CTX_wm_manager(C), CTX_data_main(C));
 
-  bNode *collection_node = add_static_node(*C, GEO_NODE_COLLECTION_INFO, snode.runtime->cursor);
+  const bool geometry_lines = ntree.type == NTREE_NPR_LINE;
+  bNode *collection_node = add_static_node(*C,
+                                           geometry_lines ? NPR_LINE_NODE_OBJECTS : GEO_NODE_COLLECTION_INFO,
+                                           snode.runtime->cursor);
   if (!collection_node) {
     BKE_report(op->reports, RPT_WARNING, "Could not add node collection");
     return OPERATOR_CANCELLED;
   }
 
+  if (geometry_lines) {
+    static_cast<NodeNPRLine *>(collection_node->storage)->mode = 1;
+    BKE_ntree_update_tag_node_property(&ntree, collection_node);
+  }
   bNodeSocket *sock = bke::node_find_socket(*collection_node, SOCK_IN, "Collection"_ustr);
   if (!sock) {
     BKE_report(op->reports, RPT_WARNING, "Could not find node collection socket");
@@ -841,7 +880,7 @@ static wmOperatorStatus node_add_collection_invoke(bContext *C,
 static bool node_add_collection_poll(bContext *C)
 {
   const SpaceNode *snode = CTX_wm_space_node(C);
-  return ED_operator_node_editable(C) && ELEM(snode->nodetree->type, NTREE_GEOMETRY);
+  return ED_operator_node_editable(C) && ELEM(snode->nodetree->type, NTREE_GEOMETRY, NTREE_NPR_LINE);
 }
 
 void NODE_OT_add_collection(wmOperatorType *ot)

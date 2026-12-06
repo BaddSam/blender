@@ -29,6 +29,7 @@
 #include "nodes/vk_end_rendering_node.hh"
 #include "nodes/vk_fill_buffer_node.hh"
 #include "nodes/vk_reset_query_pool_node.hh"
+#include "nodes/vk_write_timestamp_node.hh"
 #include "nodes/vk_synchronization_node.hh"
 #include "nodes/vk_synchronize_readback_node.hh"
 #include "nodes/vk_update_buffer_node.hh"
@@ -148,6 +149,7 @@ struct VKRenderGraphNode {
     VKEndRenderingNode::Data end_rendering;
     VKFillBufferNode::Data fill_buffer;
     VKResetQueryPoolNode::Data reset_query_pool;
+    VKWriteTimestampNode::Data write_timestamp;
     VKSynchronizationNode::Data synchronization;
     VKSynchronizeReadbackNode::Data synchronize_readback;
     VKUpdateBufferNode::Data update_buffer;
@@ -292,6 +294,8 @@ struct VKRenderGraphNode {
         return VKDrawIndirectNode::pipeline_stage;
       case VKNodeType::RESET_QUERY_POOL:
         return VKResetQueryPoolNode::pipeline_stage;
+      case VKNodeType::WRITE_TIMESTAMP:
+        return VKWriteTimestampNode::pipeline_stage;
       case VKNodeType::SYNCHRONIZATION:
         return VKSynchronizationNode::pipeline_stage;
       case VKNodeType::SYNCHRONIZE_READBACK:
@@ -360,6 +364,7 @@ struct VKRenderGraphNode {
             VKNodeType::COPY_IMAGE_TO_BUFFER, VKCopyImageToBufferNode, copy_image_to_buffer)
         BUILD_COMMANDS_STORAGE(VKNodeType::BLIT_IMAGE, VKBlitImageNode, blit_image)
         BUILD_COMMANDS(VKNodeType::RESET_QUERY_POOL, VKResetQueryPoolNode, reset_query_pool)
+        BUILD_COMMANDS(VKNodeType::WRITE_TIMESTAMP, VKWriteTimestampNode, write_timestamp)
         BUILD_COMMANDS(VKNodeType::SYNCHRONIZATION, VKSynchronizationNode, synchronization)
         BUILD_COMMANDS(
             VKNodeType::SYNCHRONIZE_READBACK, VKSynchronizeReadbackNode, synchronize_readback)
@@ -412,6 +417,7 @@ struct VKRenderGraphNode {
       case VKNodeType::RESET_QUERY_POOL:
       case VKNodeType::SYNCHRONIZATION:
       case VKNodeType::SYNCHRONIZE_READBACK:
+      case VKNodeType::WRITE_TIMESTAMP:
       case VKNodeType::UPDATE_MIPMAPS:
       case VKNodeType::DISPATCH:
       case VKNodeType::DISPATCH_INDIRECT:

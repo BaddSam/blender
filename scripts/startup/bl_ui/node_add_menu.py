@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 __all__ = (
+    "add_foreach_light_zone",
     "set_math_node_default_props",
     "set_int_math_node_default_props",
     "set_vector_math_node_defaults"
@@ -74,6 +75,19 @@ def set_vector_math_node_defaults(enum_identifier, props):
     elif enum_identifier == 'MULTIPLY_ADD':
         set_socket_default_value(props.settings, "Vector_001", "(1.0, 1.0, 1.0)")
         set_socket_default_value(props.settings, "Vector_002", "(0.0, 0.0, 0.0)")
+
+
+def add_foreach_light_zone(layout, label):
+    props = layout.operator(
+        "node.add_zone",
+        text=label,
+        text_ctxt=i18n_contexts.default,
+    )
+    props.input_node_type = "ShaderNodeForeachLightInput"
+    props.output_node_type = "ShaderNodeForeachLightOutput"
+    props.add_default_geometry_link = False
+    props.use_transform = True
+    return props
 
 
 class NodeMenu(Menu):
@@ -421,6 +435,18 @@ class NodeMenu(Menu):
         props = layout.operator(cls.zone_operator_id, text=iface_(label), translate=False)
         props.input_node_type = "NodeClosureInput"
         props.output_node_type = "NodeClosureOutput"
+        props.add_default_geometry_link = False
+
+        if hasattr(props, "use_transform"):
+            props.use_transform = cls.use_transform
+
+        return props
+
+    @classmethod
+    def foreach_light_zone(cls, layout, label):
+        props = layout.operator(cls.zone_operator_id, text=iface_(label), translate=False)
+        props.input_node_type = "ShaderNodeForeachLightInput"
+        props.output_node_type = "ShaderNodeForeachLightOutput"
         props.add_default_geometry_link = False
 
         if hasattr(props, "use_transform"):

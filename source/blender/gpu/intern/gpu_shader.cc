@@ -222,6 +222,7 @@ gpu::Shader *GPU_shader_create_from_info_name(const char *info_name)
     std::cerr << "Warning: Trying to compile \"" << info.name_
               << "\" which was not marked for static compilation.\n";
   }
+
   return GPU_shader_create_from_info(_info);
 }
 
@@ -265,7 +266,7 @@ gpu::Shader *GPU_shader_create_from_info_python(const GPUShaderCreateInfo *_info
 
   const bool is_compute = !info.compute_source_generated.empty();
 
-  std::array<StringRefNull, 2> includes = {
+  const Vector<std::string> includes = {
       "gpu_shader_python_base.glsl",
       "gpu_shader_python_typedef_lib.glsl",
   };
@@ -512,11 +513,19 @@ void Shader::specialization_constants_init(const shader::ShaderCreateInfo &info)
 AsyncSpecializationHandle GPU_shader_async_specialization(
     const ShaderSpecialization &specialization, CompilationPriority priority)
 {
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN && !specialization.graphics_pipeline) {
+    return 0;
+  }
   return GPUBackend::get()->get_compiler()->async_specialization(specialization, priority);
 }
 
-bool GPU_shader_async_specialization_is_ready(AsyncSpecializationHandle &handle)
+bool GPU_shader_async_specialization_is_ready(AsyncSpecializationHandle &handle,
+                                              bool block_until_ready)
 {
+  if (block_until_ready && handle) {
+    GPUBackend::get()->get_compiler()->async_compilation_finalize(handle);
+    return true;
+  }
   return GPUBackend::get()->get_compiler()->async_specialization_is_ready(handle);
 }
 
@@ -922,6 +931,7 @@ Shader *ShaderCompiler::compile(const shader::ShaderCreateInfo &orig_info, bool 
   }
 
   const shader::ShaderCreateInfo &info = shader->patch_create_info(specialized_info);
+  shader->compilation_diagnostics = info.compilation_diagnostics;
 
   /* Needs to be called before init as GL uses the default specialization constants state to insert
    * default shader inside a map. */

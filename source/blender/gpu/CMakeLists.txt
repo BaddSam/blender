@@ -83,6 +83,7 @@ set(SRC
   intern/gpu_material.cc
   intern/gpu_matrix.cc
   intern/gpu_node_graph.cc
+  intern/gpu_nuru_hardware_raytrace.cc
   intern/gpu_pass.cc
   intern/gpu_platform.cc
   intern/gpu_query.cc
@@ -149,12 +150,14 @@ set(SRC
   GPU_batch_presets.hh
   GPU_batch_utils.hh
   GPU_capabilities.hh
+  GPU_nuru_hardware_raytrace.hh
   GPU_common.hh
   GPU_common_types.hh
   GPU_compilation_subprocess.hh
   GPU_compute.hh
   GPU_context.hh
   GPU_debug.hh
+  GPU_timestamps.hh
   GPU_format.hh
   GPU_framebuffer.hh
   GPU_immediate.hh
@@ -162,6 +165,7 @@ set(SRC
   GPU_index_buffer.hh
   GPU_init_exit.hh
   GPU_material.hh
+  GPU_material_profile.hh
   GPU_matrix.hh
   GPU_pass.hh
   GPU_platform.hh
@@ -293,6 +297,7 @@ set(VULKAN_SRC
   vulkan/vk_descriptor_set_layouts.cc
   vulkan/vk_device.cc
   vulkan/vk_device_submission.cc
+  vulkan/vk_nuru_raytrace_acceleration.cc
   vulkan/vk_fence.cc
   vulkan/vk_framebuffer.cc
   vulkan/vk_image_view.cc
@@ -346,6 +351,8 @@ set(VULKAN_SRC
   vulkan/vk_descriptor_set.hh
   vulkan/vk_descriptor_set_layouts.hh
   vulkan/vk_device.hh
+  vulkan/vk_nuru_raytrace_acceleration.hh
+  vulkan/vk_nuru_raytrace_kernels.hh
   vulkan/vk_fence.hh
   vulkan/vk_framebuffer.hh
   vulkan/vk_ghost_api.hh
@@ -379,6 +386,7 @@ set(VULKAN_SRC
   vulkan/render_graph/nodes/vk_draw_indirect_node.hh
   vulkan/render_graph/nodes/vk_draw_node.hh
   vulkan/render_graph/nodes/vk_end_query_node.hh
+  vulkan/render_graph/nodes/vk_write_timestamp_node.hh
   vulkan/render_graph/nodes/vk_end_rendering_node.hh
   vulkan/render_graph/nodes/vk_fill_buffer_node.hh
   vulkan/render_graph/nodes/vk_node_info.hh
@@ -487,6 +495,7 @@ set(LIB
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::nodes
   PRIVATE bf::dependencies::opencolorio
+  PRIVATE bf::dependencies::optional::openimagedenoise
 )
 
 # Select Backend source based on availability
@@ -880,6 +889,19 @@ endif()
 
 if(WITH_VULKAN_BACKEND)
   list(APPEND GLSL_SRC ${VULKAN_BACKEND_GLSL_SRC})
+
+  # Raw ray-query kernels are compiled with shaderc, not the BSL preprocessor.
+  set(HWRT_KERNEL_C "")
+  data_to_c(
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
+    "${CMAKE_CURRENT_BINARY_DIR}/vk_hwrt_light_sample_raw.c" HWRT_KERNEL_C vk_hwrt_light_sample_raw)
+  foreach(HWRT_KERNEL
+    trace_override directional_shadow directional_hit_shadow
+    environment_visibility hit_environment_visibility local_shadow local_hit_shadow
+    receiver_gi shadow_terminator_lib shadow_visibility_lib oidn_pack oidn_unpack
+  )
+    data_to_c_simple(vulkan/kernels/vk_nuru_${HWRT_KERNEL}.glsl HWRT_KERNEL_C)
+  endforeach()
 endif()
 
 set(GLSL_INC
@@ -904,6 +926,9 @@ endforeach()
 
 set(SHADER_C "")
 list(APPEND SHADER_C ${GLSL_C})
+if(WITH_VULKAN_BACKEND)
+  list(APPEND SHADER_C ${HWRT_KERNEL_C})
+endif()
 if(WITH_METAL_BACKEND)
   list(APPEND SHADER_C ${MSL_C})
 endif()
@@ -985,7 +1010,10 @@ endif()
 
 
 if(WITH_GTESTS)
-  set(TEST_SRC "")
+  set(TEST_SRC tests/shader_diagnostics_test.cc)
+  if(WITH_OPENGL_BACKEND)
+    list(APPEND TEST_SRC tests/shader_log_test.cc)
+  endif()
   set(TEST_INC "")
   set(TEST_LIB
     bf_intern_ghost

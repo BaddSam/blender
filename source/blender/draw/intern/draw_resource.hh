@@ -97,6 +97,10 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
   light_and_shadow_set_membership = 0;
   light_and_shadow_set_membership |= ref.get_receiver_light_set();
   light_and_shadow_set_membership |= ref.get_blocker_shadow_set() << 8;
+  const LightLinking *light_linking = ref.light_linking();
+  if (light_linking && light_linking->runtime.world_environment_disabled != 0) {
+    light_and_shadow_set_membership |= 0x10000u;
+  }
 
   bool is_holdout = (ref.object->base_flag & BASE_HOLDOUT) ||
                     (ref.object->visibility_flag & OB_HOLDOUT);

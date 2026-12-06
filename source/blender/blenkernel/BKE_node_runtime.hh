@@ -43,6 +43,7 @@ struct bNodeInternalLink {
 
 namespace nodes {
 struct EvalDependencies;
+struct GLSLBundleLowering;
 struct GeneratedTreeSrnaData;
 class NodeDeclaration;
 struct GeometryNodesLazyFunctionGraphInfo;
@@ -81,6 +82,38 @@ using NodeIDVectorSet = CustomIDVectorSet<bNode *, NodeIDGetter>;
 
 struct NodeLinkError {
   std::string tooltip;
+};
+
+/** A root shader tree owns this revision; group nodes only hold weak references to it. */
+struct ShaderNodeCompileContext {
+  struct Message {
+    uint32_t tree_uid;
+    int32_t node_id;
+    std::string signature;
+    std::string text;
+  };
+  Mutex mutex;
+  bool valid = true;
+  Map<uint64_t, std::string> signatures;
+  struct Snapshot {
+    std::weak_ptr<const void> owner;
+    uint64_t sync_epoch = 0;
+    Map<std::string, Vector<Message>> variants;
+  };
+  Map<std::string, Snapshot> snapshots;
+};
+
+std::shared_ptr<ShaderNodeCompileContext> shader_node_compile_context_get(bNodeTree &tree);
+void shader_node_compile_context_invalidate(bNodeTree &tree);
+void shader_node_compile_reference_add(bNodeTree &tree,
+                                       int32_t node_id,
+                                       const std::shared_ptr<ShaderNodeCompileContext> &context);
+VectorSet<std::string> shader_node_compile_errors(const bNode &node, StringRef signature);
+
+struct GLSLIntChoiceItem {
+  int value = 0;
+  std::string label;
+  std::string identifier;
 };
 
 /**
@@ -219,6 +252,8 @@ class bNodeTreeRuntime : NonCopyable, NonMovable {
    */
   Map<int32_t, VectorSet<nodes::NodeWarning>> shader_node_errors;
   Mutex shader_node_errors_mutex;
+  std::shared_ptr<ShaderNodeCompileContext> shader_compile_context;
+  Map<int32_t, Vector<std::weak_ptr<ShaderNodeCompileContext>>> shader_compile_references;
 
   /**
    * Protects access to all topology cache variables below. This is necessary so that the cache can
@@ -262,6 +297,8 @@ class bNodeTreeRuntime : NonCopyable, NonMovable {
   Vector<bNodeSocket *> input_sockets;
   Vector<bNodeSocket *> output_sockets;
   MultiValueMap<const bNodeType *, bNode *> nodes_by_type;
+  Map<StringRefNull, const bNode *> shader_portal_inputs_by_name;
+  Map<int32_t, const bNodeSocket *> shader_portal_source_socket_by_out_node_id;
   Vector<bNode *> toposort_left_to_right;
   Vector<bNode *> toposort_right_to_left;
   Vector<bNode *> group_nodes;
@@ -320,6 +357,7 @@ class bNodeSocketRuntime : NonCopyable, NonMovable {
   Vector<bNodeSocket *> directly_linked_sockets;
   Vector<bNodeSocket *> logically_linked_sockets;
   Vector<bNodeSocket *> logically_linked_skipped_sockets;
+  Vector<GLSLIntChoiceItem> glsl_int_choices;
   bNode *owner_node = nullptr;
   bNodeSocket *internal_link_input = nullptr;
   int index_in_node = -1;
@@ -382,6 +420,9 @@ class bNodeRuntime : NonCopyable, NonMovable {
   /** The original node in the tree (for localized tree). */
   bNode *original = nullptr;
 
+  /** GLSL struct leaf bindings. Localized shader trees only; never serialized. */
+  std::shared_ptr<const nodes::GLSLBundleLowering> glsl_bundle_lowering;
+
   /** Calculated bounding box of node in the view space of the node editor (including UI scale). */
   rctf draw_bounds{};
 
@@ -435,6 +476,24 @@ namespace node_tree_runtime {
  * Is executed when the node tree changed in the depsgraph.
  */
 void preprocess_geometry_node_tree_for_evaluation(bNodeTree &tree_cow);
+const bNode *find_shader_portal_input_node(const bNodeTree &tree, StringRefNull portal_name);
+const bNodeSocket *find_shader_portal_source_socket(const bNodeTree &tree,
+                                                    const bNode &portal_out_node);
+const bNodeSocket *find_shader_portal_origin_socket(const bNodeTree &tree,
+                                                    const bNode &portal_out_node);
+Vector<const bNode *> shader_portal_output_nodes(const bNodeTree &tree, const bNode &portal_in);
+bool rename_shader_portal_input(bNodeTree &tree,
+                                bNode &portal_in,
+                                StringRefNull name,
+                                const char **r_error = nullptr);
+float3 shader_portal_color(const bNodeTree &tree, const bNode &node);
+/**
+ * Replace Portal Out links with real direct links to their resolved origin sockets.
+ * This is intended for temporary backend compilation trees only.
+ */
+void materialize_shader_portals(bNodeTree &tree);
+void sync_shader_portal_output_types(bNodeTree &tree);
+void update_shader_portal_validation(bNodeTree &tree);
 
 class AllowUsingOutdatedInfo : NonCopyable, NonMovable {
  private:

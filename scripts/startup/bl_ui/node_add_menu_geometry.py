@@ -37,6 +37,7 @@ class NODE_MT_gn_color_base(node_add_menu.NodeMenu):
 
         self.node_operator(layout, "ShaderNodeBlackbody")
         self.node_operator(layout, "ShaderNodeValToRGB")
+        self.node_operator(layout, "ShaderNodeOKLabColorRamp")
         self.node_operator(layout, "ShaderNodeGamma")
         self.color_mix_node(context, layout, search_weight=-1.0)
         self.node_operator(layout, "ShaderNodeRGBCurve")
@@ -411,7 +412,9 @@ class NODE_MT_gn_input_scene_base(node_add_menu.NodeMenu):
                 ["Mouse X", "Mouse Y", "Region Width", "Region Height"],
             )
         self.node_operator(layout, "GeometryNodeObjectInfo")
-        self.node_operator_with_outputs(context, layout, "GeometryNodeInputSceneTime", ["Frame", "Seconds"])
+        self.node_operator_with_outputs(
+            context, layout, "GeometryNodeInputSceneTime",
+            ["Frame", "Seconds", "Timeline", "Scaled Frame"])
         self.node_operator(layout, "GeometryNodeSelfObject")
         if context.space_data.node_tree_sub_type == 'TOOL':
             self.node_operator_with_outputs(

@@ -25,6 +25,11 @@ namespace nodes {
 void node_tree_shader_default(const bContext *C, Main *bmain, ID *id);
 
 /**
+ * Adds the default Eevee light shader nodes to a light shader tree if they are missing.
+ */
+bool node_tree_light_shader_default_ensure(bNodeTree &ntree);
+
+/**
  * Initializes an empty compositing node tree with default nodes.
  */
 void node_tree_composit_default_init(const bContext *C, bNodeTree *ntree);

@@ -25,6 +25,8 @@ struct AOVsInfoData {
   /* Pack 4 hashes per uint4, using std140 packing rules.
    * Color AOV hashes are placed before value AOV hashes. */
   uint4 hash[AOV_MAX / 4];
+  /** One bit per AOV in the same color-then-value order as hash. */
+  uint4 sr_nearest;
   /* Number of AOVs stored. */
   int color_len;
   int value_len;
@@ -48,6 +50,7 @@ struct RenderBuffersInfoData {
   int emission_id;
   int environment_id;
   int transparent_id;
+  int outline_id;
   int denoising_normal_id;
   int denoising_diffuse_albedo_id;
   int denoising_specular_albedo_id;
@@ -57,7 +60,8 @@ struct RenderBuffersInfoData {
   int ambient_occlusion_id;
   int denoising_depth_id;
   int denoising_roughness_id;
-  int _pad0;
+  int4 line_aov_marker_info; /* Optional marker base in x; vector keeps std140 alignment. */
+  int4 line_aov_marker_layers[AOV_MAX / 4];
 };
 
 #ifndef GPU_SHADER

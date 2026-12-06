@@ -931,6 +931,12 @@ if(TEST_SRC_DIR_EXISTS)
     --
     --testdir "${TEST_SRC_DIR}/node_group"
   )
+
+  add_blender_test(
+    bl_node_glsl_function
+    --python ${CMAKE_CURRENT_LIST_DIR}/bl_node_glsl_function.py
+  )
+
 endif()
 
 # ------------------------------------------------------------------------------
@@ -955,6 +961,118 @@ endif()
 # ------------------------------------------------------------------------------
 # RENDER TESTS
 # ------------------------------------------------------------------------------
+
+if(WITH_GPU_RENDER_TESTS)
+  # Self-contained NPR material regressions. Keep user data and generated fixtures isolated.
+  set(npr_material_tests
+    planar_probe
+    glsl_sampler_cube
+    glsl_sampler_failure_memory
+    filter_free_resolution
+    filter_legacy_resolution
+    glsl_relative_image_cold_load
+    glsl_group_callback_capture
+    glsl_group_sampler_capture
+    glsl_static_sampler_branches
+    render_info_stages
+    tessellation_default_coordinates
+    filter_stage_pool
+    eevee_resource_lifetime
+    image_user_remap
+    eevee_native_light_accumulation_animation
+    eevee_native_light_accumulation_compatibility
+    eevee_probe_shader_compilation
+    eevee_deferred_refraction_light_passes
+    npr_input_emission
+    instance_motion_history
+    instance_pointcloud_alpha
+    shader_info_pcf_radius
+    shader_info_shadow_methods
+    hwrt_raycast_source_triangle
+    hwrt_raycast_attributes
+    hwrt_shadow_visibility
+    hwrt_material_receivers
+    hwrt_shadow_consistency
+    hwrt_shadow_filters
+    render_texture_updates
+    render_texture_performance
+    render_texture_layers
+    outline_controls
+    outline_performance
+    outline_visibility
+    vulkan_failure_recovery
+  )
+  if(WITH_GPU_RENDER_TESTS_HEADED)
+    list(APPEND npr_material_tests instance_viewport_cache)
+  endif()
+  foreach(backend IN ITEMS opengl vulkan)
+    string(TOUPPER "${backend}" backend_upper)
+    if(WITH_${backend_upper}_BACKEND AND (backend STREQUAL "opengl" OR WITH_GPU_RENDER_TESTS_VULKAN))
+      foreach(test IN LISTS npr_material_tests)
+        if((test STREQUAL "vulkan_failure_recovery" OR test MATCHES "^hwrt_")
+           AND NOT backend STREQUAL "vulkan")
+          continue()
+        endif()
+        set(test_name "npr_${test}_${backend}")
+        set(test_output "${TEST_OUT_DIR}/${test_name}")
+        file(MAKE_DIRECTORY
+          "${test_output}/user/config"
+          "${test_output}/user/scripts"
+          "${test_output}/user/datafiles"
+          "${test_output}/user/extensions"
+        )
+        set(test_environment
+          "BLENDER_TEST_OUTPUT_DIR=${test_output}"
+          "BLENDER_USER_RESOURCES=${test_output}/user"
+          "BLENDER_USER_CONFIG=${test_output}/user/config"
+          "BLENDER_USER_SCRIPTS=${test_output}/user/scripts"
+          "BLENDER_USER_DATAFILES=${test_output}/user/datafiles"
+          "BLENDER_USER_EXTENSIONS=${test_output}/user/extensions"
+        )
+        if(test STREQUAL "vulkan_failure_recovery")
+          list(APPEND test_environment "NPR_FAILURE_TEST_OUT=${test_output}")
+        endif()
+        set(test_blender_args ${TEST_BLENDER_EXE_PARAMS})
+        if(test STREQUAL "instance_viewport_cache")
+          list(REMOVE_ITEM test_blender_args --background)
+          list(APPEND test_blender_args --no-window-focus --no-window-frame --window-geometry 0 0 700 550)
+        endif()
+        set(check_light_bindings OFF)
+        if(test MATCHES "^hwrt_(material_receivers|shadow_filters)$" OR
+           test STREQUAL "eevee_native_light_accumulation_compatibility" OR
+           (test STREQUAL "eevee_native_light_accumulation_animation" AND backend STREQUAL "vulkan"))
+          set(check_light_bindings ON)
+          list(APPEND test_blender_args --debug-gpu --debug-gpu-backend-no-fallback)
+        endif()
+        add_blender_test_impl(${test_name} "${test_environment}" "${TEST_BLENDER_EXE}"
+          ${test_blender_args}
+          "${TEST_BLENDER_EXE_PARAMS_NO_THUMB}"
+          --gpu-backend ${backend}
+          --python ${CMAKE_CURRENT_LIST_DIR}/npr/test_${test}.py
+        )
+        if(test STREQUAL "instance_viewport_cache")
+          set_tests_properties(${test_name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+        endif()
+        if(test MATCHES "^hwrt_(shadow_visibility|material_receivers|shadow_filters|shadow_consistency)$")
+          set_tests_properties(${test_name} PROPERTIES
+            SKIP_REGULAR_EXPRESSION "Skipping hardware shadow test: Vulkan ray queries are unavailable"
+          )
+        endif()
+        if(check_light_bindings)
+          # GPU diagnostics can log missing resources even when the render completes.
+          set(binding_errors "Missing (Texture|UBO|SSBO|Image) bind")
+          if(test MATCHES "^hwrt_(material_receivers|shadow_filters)$")
+            list(APPEND binding_errors "Validation failed : Overlapping" "gpu.shader[ ]+\\| ERROR")
+            set_tests_properties(${test_name} PROPERTIES RUN_SERIAL TRUE)
+          endif()
+          set_tests_properties(${test_name} PROPERTIES
+            FAIL_REGULAR_EXPRESSION "${binding_errors}"
+          )
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+endif()
 
 if((WITH_CYCLES OR WITH_GPU_RENDER_TESTS) AND TEST_SRC_DIR_EXISTS)
   set(render_tests
@@ -1159,6 +1277,26 @@ if((WITH_CYCLES OR WITH_GPU_RENDER_TESTS) AND TEST_SRC_DIR_EXISTS)
 
     add_gpu_render_tests(eevee "eevee_render_tests.py" "${eevee_tests}")
     add_gpu_render_tests(workbench "workbench_render_tests.py" "${workbench_tests}")
+    add_blender_test(
+      eevee_light_shader_output_regressions
+      --python ${CMAKE_CURRENT_LIST_DIR}/npr/test_eevee_light_shader_output_regressions.py
+    )
+    add_blender_test(
+      eevee_native_sun_shadow
+      --python ${CMAKE_CURRENT_LIST_DIR}/npr/test_eevee_native_sun_shadow.py
+      -- ${TEST_OUT_DIR}/eevee_native_sun_shadow
+    )
+    foreach(backend IN ITEMS opengl vulkan)
+      string(TOUPPER "${backend}" backend_upper)
+      if(WITH_${backend_upper}_BACKEND AND (backend STREQUAL "opengl" OR WITH_GPU_RENDER_TESTS_VULKAN))
+        add_blender_test(
+          eevee_frame_history_${backend}
+          --gpu-backend ${backend}
+          --python ${CMAKE_CURRENT_LIST_DIR}/npr/test_eevee_frame_history.py
+          -- ${TEST_OUT_DIR}/eevee_frame_history_${backend}
+        )
+      endif()
+    endforeach()
     if(WITH_GPU_RENDER_TESTS_HEADED)
       add_gpu_render_tests(overlay "overlay_render_tests.py" "overlay")
     endif()

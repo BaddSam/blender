@@ -6,25 +6,37 @@
  * \ingroup blenloader
  */
 
+#include <algorithm>
+
 #define DNA_DEPRECATED_ALLOW
+
+/* Define macros in `DNA_genfile.h`. */
+#define DNA_GENFILE_VERSIONING_MACROS_LEGACY
 
 #include "DNA_ID.h"
 
 #include "DNA_brush_enums.h"
 #include "DNA_brush_types.h"
+#include "DNA_genfile.h"
+#include "DNA_image_types.h"
 #include "DNA_light_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_node_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_sequence_types.h"
+#include "DNA_scene_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_windowmanager_types.h"
 #include "DNA_workspace_types.h"
+
+#undef DNA_GENFILE_VERSIONING_MACROS_LEGACY
 
 #include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_sys_types.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_asset.hh"
 #include "BKE_attribute_legacy_convert.hh"
@@ -33,10 +45,14 @@
 #include "BKE_idprop.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
+#include "BKE_mesh_legacy_convert.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_tracking.hh"
+
+#include "NOD_filter_graph.hh"
+#include "NOD_socket.hh"
 
 #include "SEQ_iterator.hh"
 #include "SEQ_sequencer.hh"
@@ -614,6 +630,219 @@ static void convert_brush_flags_to_type(Brush &brush)
   }
 }
 
+static int version_image_to_closure_interpolation(const int value)
+{
+  return ELEM(value, SHD_INTERP_LINEAR, SHD_INTERP_CLOSEST, SHD_INTERP_CUBIC, SHD_INTERP_SMART) ?
+             value :
+             SHD_INTERP_LINEAR;
+}
+
+static int version_image_to_closure_extension(const int value)
+{
+  return ELEM(value,
+              SHD_IMAGE_EXTENSION_REPEAT,
+              SHD_IMAGE_EXTENSION_EXTEND,
+              SHD_IMAGE_EXTENSION_CLIP,
+              SHD_IMAGE_EXTENSION_MIRROR) ?
+             value :
+             SHD_IMAGE_EXTENSION_REPEAT;
+}
+
+static NodeShaderImageToClosure *version_ensure_image_to_closure_node_storage(bNode &node)
+{
+  if (node.storage == nullptr) {
+    NodeShaderImageToClosure *storage = MEM_new<NodeShaderImageToClosure>(__func__);
+    storage->interpolation = version_image_to_closure_interpolation(node.custom1);
+    storage->extension = version_image_to_closure_extension(node.custom2);
+    node.storage = storage;
+  }
+  return static_cast<NodeShaderImageToClosure *>(node.storage);
+}
+
+static void version_init_image_to_closure_node_storage(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_IMAGE_TO_CLOSURE) {
+        continue;
+      }
+      version_ensure_image_to_closure_node_storage(node);
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_add_outline_control_id_edge_input(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_OUTLINE_CONTROL &&
+          !STREQ(node.idname, "ShaderNodeOutlineControl"))
+      {
+        continue;
+      }
+
+      if (bNodeSocket *outline_id_input = bke::node_find_socket(node, SOCK_IN, "Outline ID"_ustr)) {
+        if (outline_id_input->type == SOCK_INT && outline_id_input->default_value != nullptr) {
+          bNodeSocketValueInt *value = outline_id_input->default_value_typed<bNodeSocketValueInt>();
+          value->value = std::min(value->value, 32767);
+          value->max = std::min(value->max, 32767);
+        }
+      }
+
+      if (bke::node_find_socket(node, SOCK_IN, "ID Edge"_ustr) != nullptr) {
+        continue;
+      }
+
+      bNodeSocket &id_edge_input = version_node_add_socket(
+          *ntree, node, SOCK_IN, "NodeSocketBool", "ID Edge");
+      id_edge_input.default_value_typed<bNodeSocketValueBoolean>()->value = true;
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_add_outline_control_freestyle_edge_input(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_OUTLINE_CONTROL &&
+          !STREQ(node.idname, "ShaderNodeOutlineControl"))
+      {
+        continue;
+      }
+
+      if (bke::node_find_socket(node, SOCK_IN, "Freestyle Edge"_ustr) != nullptr) {
+        continue;
+      }
+
+      bNodeSocket &freestyle_edge_input = version_node_add_socket(
+          *ntree, node, SOCK_IN, "NodeSocketBool", "Freestyle Edge");
+      freestyle_edge_input.default_value_typed<bNodeSocketValueBoolean>()->value = false;
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static bNodeSocket &version_ensure_outline_control_float_input(bNodeTree &ntree,
+                                                               bNode &node,
+                                                               const UString identifier,
+                                                               const float value,
+                                                               const float min,
+                                                               const float max)
+{
+  if (bNodeSocket *input = bke::node_find_socket(node, SOCK_IN, identifier)) {
+    return *input;
+  }
+
+  bNodeSocket &input = version_node_add_socket(
+      ntree, node, SOCK_IN, "NodeSocketFloat", identifier.c_str());
+  bNodeSocketValueFloat *default_value = input.default_value_typed<bNodeSocketValueFloat>();
+  default_value->value = value;
+  default_value->min = min;
+  default_value->max = max;
+  return input;
+}
+
+static void version_add_outline_control_width_variation_input(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_OUTLINE_CONTROL &&
+          !STREQ(node.idname, "ShaderNodeOutlineControl"))
+      {
+        continue;
+      }
+
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Width Variation"_ustr, 0.0f, 0.0f, 1.0f);
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_replace_outline_control_width_variation(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_OUTLINE_CONTROL &&
+          !STREQ(node.idname, "ShaderNodeOutlineControl"))
+      {
+        continue;
+      }
+
+      if (bNodeSocket *width_variation_input = bke::node_find_socket(
+              node, SOCK_IN, "Width Variation"_ustr))
+      {
+        bke::node_remove_socket(*ntree, node, *width_variation_input);
+      }
+
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Depth Threshold Range"_ustr, 0.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Depth Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Normal Threshold Range"_ustr, 0.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Normal Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "ID Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_scene_legacy_filter_materials_to_filter_graph(Main &bmain, Scene &scene)
+{
+  if (scene.eevee.filter_graph != nullptr) {
+    return;
+  }
+  nodes::filter_graph_sync_legacy_filter_materials(bmain, scene, true);
+}
+
+static void version_filter_graph_pass_resolution_scale_init(Main &bmain)
+{
+  for (Scene &scene : bmain.scenes) {
+    bNodeTree *filter_graph = scene.eevee.filter_graph;
+    if (filter_graph == nullptr ||
+        !STREQ(filter_graph->idname, nodes::eevee_filter_graph_tree_idname.c_str()))
+    {
+      continue;
+    }
+
+    bool changed = false;
+    for (bNode &node : filter_graph->nodes) {
+      if (node.type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL || node.storage == nullptr) {
+        continue;
+      }
+      NodeEeveeFilterGraphFilterMaterial &storage =
+          *static_cast<NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+      if (storage.resolution_scale <= 0.0f) {
+        storage.resolution_scale = 1.0f;
+        changed = true;
+      }
+    }
+    if (changed) {
+      BKE_ntree_update_tag_all(filter_graph);
+    }
+  }
+}
+
 void do_versions_after_linking_501(FileData *fd, Main *bmain)
 {
   /* Some blend files were saved with an invalid active viewer key, possibly due to a bug that
@@ -679,6 +908,23 @@ void do_versions_after_linking_501(FileData *fd, Main *bmain)
     }
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 54) ||
+      !DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "bNodeTree", "*filter_graph"))
+  {
+    for (Scene &scene : bmain->scenes) {
+      version_scene_legacy_filter_materials_to_filter_graph(*bmain, scene);
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 55) ||
+      !DNA_struct_member_exists(fd->filesdna,
+                                "NodeEeveeFilterGraphFilterMaterial",
+                                "float",
+                                "resolution_scale"))
+  {
+    version_filter_graph_pass_resolution_scale_init(*bmain);
+  }
+
   /**
    * Always bump subversion in BKE_blender_version.h when adding versioning
    * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
@@ -687,7 +933,7 @@ void do_versions_after_linking_501(FileData *fd, Main *bmain)
    */
 }
 
-void blo_do_versions_501(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+void blo_do_versions_501(FileData *fd, Library * /*lib*/, Main *bmain)
 {
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 1)) {
     FOREACH_NODETREE_BEGIN (bmain, node_tree, id) {
@@ -917,6 +1163,199 @@ void blo_do_versions_501(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
         }
       }
     }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 30)) {
+    for (Mesh &mesh : bmain->meshes) {
+      bke::mesh_freestyle_marks_to_generic(mesh);
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 31)) {
+    for (Scene &scene : bmain->scenes) {
+      for (SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(
+               scene.eevee.filter_materials.first_);
+           filter_material != nullptr;
+           filter_material = filter_material->next)
+      {
+        filter_material->execution_stage = SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE;
+      }
+    }
+  }
+
+  if (MAIN_VERSION_FILE_ATLEAST(bmain, 501, 31) && !MAIN_VERSION_FILE_ATLEAST(bmain, 501, 33)) {
+    for (Scene &scene : bmain->scenes) {
+      for (SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(
+               scene.eevee.filter_materials.first_);
+           filter_material != nullptr;
+           filter_material = filter_material->next)
+      {
+        if (filter_material->execution_stage <= 1) {
+          filter_material->execution_stage = SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD;
+        }
+        else {
+          filter_material->execution_stage = SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE;
+        }
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 36)) {
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      if (ntree->type != NTREE_SHADER) {
+        continue;
+      }
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy == SH_NODE_SHADER_INFO &&
+            node.custom1 == SHD_SHADER_INFO_SHADOW_STABLE)
+        {
+          node.custom1 = SHD_SHADER_INFO_SHADOW_SOFT_FILTERED;
+        }
+        else if (node.type_legacy == SH_NODE_SCENE_COLOR &&
+                 node.custom1 == SHD_SCENE_SOURCE_SHADOW)
+        {
+          node.custom1 = SHD_SCENE_SOURCE_COLOR;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "Material", "char", "surface_cull_method")) {
+    /* `surface_cull_method` replaced `Material._pad3[4]` in this branch.
+     * Some old local builds already wrote the runtime value into `_pad3[0]`
+     * before the saved DNA was refreshed, so older files can legitimately
+     * carry the cull mode in `_pad3[0]` instead of a named field.
+     *
+     * Recover the explicit enum from `_pad3[0]` when present, otherwise fall
+     * back to the legacy backface-culling bit for files from before the enum
+     * existed. */
+    for (Material &mat : bmain->materials) {
+      const char legacy_cull_method = mat._pad3[0];
+      if (ELEM(legacy_cull_method, MA_SURFACE_CULL_BACK, MA_SURFACE_CULL_FRONT)) {
+        mat.surface_cull_method = legacy_cull_method;
+      }
+      else if (mat.blend_flag & MA_BL_CULL_BACKFACE) {
+        mat.surface_cull_method = MA_SURFACE_CULL_BACK;
+      }
+      else {
+        mat.surface_cull_method = MA_SURFACE_CULL_NONE;
+      }
+      mat._pad3[0] = 0;
+
+      SET_FLAG_FROM_TEST(
+          mat.blend_flag, mat.surface_cull_method == MA_SURFACE_CULL_BACK, MA_BL_CULL_BACKFACE);
+    }
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "use_outline")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.use_outline = true;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 41) &&
+      !DNA_struct_member_exists(
+          fd->filesdna, "Material", "char", "depth_offset_affect_lighting"))
+  {
+    for (Material &mat : bmain->materials) {
+      mat.depth_offset_affect_lighting = false;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 49) ||
+      !DNA_struct_member_exists(fd->filesdna, "Material", "char", "ztest_mode"))
+  {
+    if (!DNA_struct_member_exists(fd->filesdna, "Material", "char", "ztest_mode")) {
+      for (Material &mat : bmain->materials) {
+        mat.ztest_mode = MA_ZTEST_LESS_EQUAL;
+      }
+    }
+    else {
+      for (Material &mat : bmain->materials) {
+        mat.ztest_mode = char(material_ztest_mode_get(mat));
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 44) ||
+      !DNA_struct_exists(fd->filesdna, "NodeShaderImageToClosure"))
+  {
+    version_init_image_to_closure_node_storage(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 45)) {
+    version_add_outline_control_id_edge_input(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 46)) {
+    version_add_outline_control_freestyle_edge_input(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 51)) {
+    version_add_outline_control_width_variation_input(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 52)) {
+    version_replace_outline_control_width_variation(bmain);
+  }
+
+  /* Official files keep padding here and have no NPR shadow-map scale, even in 5.2. */
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 47) ||
+      !DNA_struct_member_exists(fd->filesdna, "Light", "float", "shadow_map_scale"))
+  {
+    for (Light &light : bmain->lights) {
+      if (light.shadow_map_scale <= 0.0f) {
+        light.shadow_map_scale = 1.0f;
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 48) ||
+      !DNA_struct_member_exists(fd->filesdna, "Material", "char", "stencil_enabled"))
+  {
+    if (!DNA_struct_member_exists(fd->filesdna, "Material", "char", "stencil_enabled")) {
+      for (Material &mat : bmain->materials) {
+        mat.stencil_enabled = false;
+        mat.stencil_reference = 0;
+        mat.stencil_read_mask = 15;
+        mat.stencil_write_mask = 15;
+        mat.stencil_test = MA_STENCIL_ALWAYS;
+        mat.stencil_pass_op = MA_STENCIL_OP_KEEP;
+        mat.stencil_fail_op = MA_STENCIL_OP_KEEP;
+        mat.stencil_zfail_op = MA_STENCIL_OP_KEEP;
+        mat.stencil_order = 0;
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 49) ||
+      !DNA_struct_member_exists(fd->filesdna, "Material", "char", "color_write") ||
+      !DNA_struct_member_exists(fd->filesdna, "Material", "char", "depth_write"))
+  {
+    for (Material &mat : bmain->materials) {
+      mat.color_write = true;
+      mat.depth_write = true;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 50)) {
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy == SH_NODE_VALTORGB) {
+          ColorBand *coba = static_cast<ColorBand *>(node.storage);
+          if (coba && coba->color_mode == COLBAND_BLEND_OKLAB) {
+            node.type_legacy = SH_NODE_OKLAB_COLOR_RAMP;
+            STRNCPY(node.idname, "ShaderNodeOKLabColorRamp");
+          }
+        }
+        if (node.type_legacy == SH_NODE_OKLAB_COLOR_RAMP && node.storage) {
+          ColorBand *coba = static_cast<ColorBand *>(node.storage);
+          coba->color_mode = COLBAND_BLEND_OKLAB;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   /**

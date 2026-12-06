@@ -118,29 +118,48 @@ void shadow_map_trace_hit_check(ShadowMapTracingState &state,
  * duplication.
  * Most of the code is wrapped into functions to avoid to debug issues inside macro code.
  */
+struct ShadowMapTraceResult {
+  bool hit;
+  /* A history-extrapolated hit belongs to the last accepted surface sample. */
+  float sample_time;
+};
+
+template<typename ShadowRayType>
+ShadowMapTraceResult shadow_map_trace_result(ShadowRenderData &srd,
+                                             ShadowRayType ray,
+                                             int sample_count,
+                                             float step_offset)
+{
+  ShadowMapTracingState state = shadow_map_trace_init(sample_count, step_offset);
+  float history_time = 0.0f;
+  ShadowMapTraceResult result;
+  result.sample_time = 0.0f;
+  for (int i = 0; (i <= sample_count) && (i <= SHADOW_MAX_STEP) && !state.hit; i++) {
+    state.ray_time = square(saturate(float(i) * state.ray_step_mul + state.ray_step_bias));
+    ShadowTracingSample samp = shadow_map_trace_sample(srd, state, ray);
+    bool extrapolate = state.occluder_history.x != SHADOW_TRACING_INVALID_HISTORY &&
+                       samp.occluder.y > 1e-6f &&
+                       state.occluder_slope != SHADOW_TRACING_INVALID_HISTORY;
+    shadow_map_trace_hit_check(state, samp, i == sample_count);
+    if (!samp.skip_sample) {
+      result.sample_time = extrapolate ? history_time : state.ray_time;
+      if (!extrapolate) {
+        history_time = state.ray_time;
+      }
+    }
+  }
+  result.hit = state.hit;
+  return result;
+}
+
 template<typename ShadowRayType>
 bool shadow_map_trace(ShadowRenderData &srd,
                       ShadowRayType ray,
                       int sample_count,
                       float step_offset)
 {
-  ShadowMapTracingState state = shadow_map_trace_init(sample_count, step_offset);
-  for (int i = 0; (i <= sample_count) && (i <= SHADOW_MAX_STEP) && (state.hit == false); i++) {
-    /* Saturate to always cover the shading point position when i == sample_count. */
-    state.ray_time = square(saturate(float(i) * state.ray_step_mul + state.ray_step_bias));
-
-    ShadowTracingSample samp = shadow_map_trace_sample(srd, state, ray);
-
-    shadow_map_trace_hit_check(state, samp, i == sample_count);
-  }
-  return state.hit;
+  return shadow_map_trace_result(srd, ray, sample_count, step_offset).hit;
 }
-
-/** \} */
-
-/* ---------------------------------------------------------------------- */
-/** \name Directional Shadow Map Tracing
- * \{ */
 
 struct ShadowRayDirectional {
   /* Ray in light rotated space. But not translated. */
@@ -152,8 +171,12 @@ struct ShadowRayDirectional {
 };
 
 /* `lP` is supposed to be in light rotated space. But not translated. */
-ShadowRayDirectional shadow_ray_generate_directional(
-    LightData light, float2 random_2d, float3 lP, float texel_radius, float soft_shadow_scale)
+ShadowRayDirectional shadow_ray_generate_directional(LightData light,
+                                                     float2 random_2d,
+                                                     float3 lP,
+                                                     float texel_radius,
+                                                     float receiver_pixel_size,
+                                                     float soft_shadow_scale)
 {
   float clip_near = orderedIntBitsToFloat(light.clip_near);
   /* Assumed to be non-null. */
@@ -178,6 +201,14 @@ ShadowRayDirectional shadow_ray_generate_directional(
   ray.origin = lP;
   ray.direction = direction;
   ray.light = light;
+  if (receiver_pixel_size > 0.0f) {
+    /* Coverage still selects a containing layer. Fold the per-receiver screen demand
+     * into the existing minimum before tracing, so it is constant across every step.
+     * The bias is already included in that demand and must not scale coverage. */
+    float requested_scale = receiver_pixel_size * (0.5f * SHADOW_MAP_MAX_RES) * exp2(light.lod_bias);
+    ray.light.lod_min = max(light.lod_min, float(shadow_directional_scale_level_ceil(requested_scale)));
+    ray.light.lod_bias = 0.0f;
+  }
   /* TODO(fclem): We can simplify this using the ray direction construction. */
   ray.local_ray_up = safe_normalize(
       cross(cross(float3(0.0f, 0.0f, -1.0f), ray.direction), ray.direction));
@@ -206,6 +237,11 @@ ShadowTracingSample shadow_map_trace_sample(ShadowRenderData &srd,
   samp.skip_sample = (depth == -1.0f);
   return samp;
 }
+
+template ShadowMapTraceResult shadow_map_trace_result<ShadowRayDirectional>(ShadowRenderData &,
+                                                                            ShadowRayDirectional,
+                                                                            int,
+                                                                            float);
 
 template bool shadow_map_trace<ShadowRayDirectional>(ShadowRenderData &,
                                                      ShadowRayDirectional,
@@ -317,6 +353,11 @@ ShadowTracingSample shadow_map_trace_sample(ShadowRenderData &srd,
   return samp;
 }
 
+template ShadowMapTraceResult shadow_map_trace_result<ShadowRayPunctual>(ShadowRenderData &,
+                                                                         ShadowRayPunctual,
+                                                                         int,
+                                                                         float);
+
 template bool shadow_map_trace<ShadowRayPunctual>(ShadowRenderData &,
                                                   ShadowRayPunctual,
                                                   int,
@@ -372,12 +413,10 @@ float shadow_texel_radius_at_position(const Uniform &uni,
     lP -= light.position();
     LightSunData sun = light.sun;
     if (light.type == LIGHT_SUN) {
-      /* Simplification of `coverage_get(shadow_directional_level_fractional)`.
-       * Do not apply the narrowing since we want the size of the tilemap (not its application
-       * radius). */
-      scale = length(lP) * 2.0f;
-      scale = max(scale * exp2(light.lod_bias), exp2(light.lod_min));
-      scale = clamp(scale, exp2(float(sun.clipmap_lod_min)), exp2(float(sun.clipmap_lod_max)));
+      const ViewMatrices view = views.get(0);
+      float pixel_size = shadow_screen_pixel_size(uni.uniform_buf.shadow.film_pixel_radius,
+                                                  view.is_perspective(), view.z_distance(P));
+      scale = shadow_directional_clipmap_scale(light, lP, pixel_size);
     }
     else {
       /* Uniform distribution everywhere. No distance scaling.
@@ -449,10 +488,328 @@ float shadow_terminator_offset(float3 N,
   return offset_amount * shadow_terminator_normal_offset;
 }
 
+#define SHADOW_NODE_STABLE_MAX_RAY 32
+
+/** Keep numerical ray offsets smaller than nearby features at fine shadow resolutions. */
+float3 shadow_ray_offset(float3 P, float3 Ng, float texel_radius)
+{
+  /* The generic ray offset advances by up to 256 ULP. At tiny scene scales that can move the
+   * receiver through an entire blocker. Keep its established offset for ordinary scenes, but
+   * bound each component by the shadow footprint and a world-coordinate error allowance. */
+  float3 offset_bound = max(float3(4.0f * texel_radius), abs(P) * (4.0f * FLT_EPSILON));
+  return P + clamp(offset_ray(P, Ng) - P, -offset_bound, offset_bound);
+}
+
+float2 shadow_stable_hammersley_2d(int sample_index, int sample_count, float2 rotation)
+{
+  return fract(random::hammersley_2d(sample_index, sample_count) + rotation);
+}
+
+/**
+ * Deterministic shadow evaluation for node outputs that need stable grayscale penumbra values in
+ * a single frame, without relying on Eevee's temporal accumulation.
+ */
+float shadow_eval_stable([[resource_table]] ShadowRenderData &srd,
+                         LightData light,
+                         const bool is_directional,
+                         const bool is_transmission,
+                         bool is_translucent_with_thickness,
+                         Thickness thickness,
+                         float3 P,
+                         float3 Ng,
+                         float3 N,
+                         float terminator_normal_offset,
+                         float terminator_geometry_offset,
+                         int ray_count,
+                         int ray_step_count)
+{
+  int stable_ray_count = clamp(ray_count, 1, SHADOW_NODE_STABLE_MAX_RAY);
+  int stable_step_count = clamp(ray_step_count, 1, SHADOW_MAX_STEP);
+
+  [[resource_table]] const Uniform &uni = srd.uniforms;
+  [[resource_table]] const draw::View &views = srd.views;
+
+  float distance_to_shadow;
+  float3 L;
+  if (is_directional) {
+    L = light.z_axis();
+  }
+  else {
+    L = light.position() + light.local.local.shadow_position - P;
+    L = normalize_and_get_length(L, distance_to_shadow);
+  }
+
+  bool is_facing_light = (dot(Ng, L) > 0.0f);
+  float3 N_bias = (is_transmission && !is_facing_light) ? reflect(Ng, L) : Ng;
+  float texel_radius = shadow_texel_radius_at_position(uni, views, light, is_directional, P);
+
+  float3 P_base = P;
+  if (is_transmission && !is_facing_light) {
+    P_base += abs(is_directional ? thickness.value() :
+                                   min(thickness.value(), distance_to_shadow - 0.01f)) *
+              L;
+  }
+
+  P_base = shadow_ray_offset(P_base, N_bias, texel_radius);
+  P_base += N_bias * shadow_normal_offset(Ng, L, texel_radius);
+  P_base += N * shadow_terminator_offset(
+                    N, L, terminator_normal_offset, terminator_geometry_offset);
+
+  float surface_hit = 0.0f;
+  const ViewMatrices receiver_view = views.get(0);
+  float receiver_pixel_size = is_directional ?
+      shadow_screen_pixel_size(uni.uniform_buf.shadow.film_pixel_radius,
+                               receiver_view.is_perspective(), receiver_view.z_distance(P)) : 0.0f;
+  for (int ray_index = 0; ray_index < SHADOW_NODE_STABLE_MAX_RAY; ray_index++) {
+    if (ray_index >= stable_ray_count) {
+      break;
+    }
+
+    float2 ray_tap = shadow_stable_hammersley_2d(
+        ray_index, stable_ray_count, float2(0.0f, 0.0f));
+    float2 pcf_tap = shadow_stable_hammersley_2d(
+        ray_index, stable_ray_count, float2(0.5f, 0.25f));
+    float3 P_sample = P_base +
+                      (light.filter_radius * texel_radius) * shadow_pcf_offset(L, Ng, pcf_tap);
+    float3 lP = is_directional ? light_world_to_local_direction(light, P_sample) :
+                                 light_world_to_local_point(light, P_sample);
+
+    bool has_hit;
+    if (is_directional) {
+      ShadowRayDirectional clip_ray = shadow_ray_generate_directional(
+          light, ray_tap, lP, texel_radius, receiver_pixel_size, 1.0f);
+      has_hit = shadow_map_trace(srd, clip_ray, stable_step_count, 0.5f);
+    }
+    else {
+      ShadowRayPunctual clip_ray = shadow_ray_generate_punctual(light, ray_tap, lP, 1.0f);
+      has_hit = shadow_map_trace(srd, clip_ray, stable_step_count, 0.5f);
+    }
+    surface_hit += float(has_hit);
+  }
+
+  return saturate(1.0f - surface_hit / float(stable_ray_count));
+}
+
 /**
  * Evaluate shadowing by casting rays toward the light direction.
  * Returns light visibility.
  */
+static constexpr uint SHADOW_CASTER_UNKNOWN_ID = 0xFFFFFFFFu;
+
+struct ShadowCasterTraceResult {
+  bool hit;
+  uint caster_id;
+};
+
+uint shadow_caster_id_read([[resource_table]] ShadowRenderData &srd, ShadowCoordinates coord)
+{
+  ShadowSamplingTile tile = shadow_tile_load(
+      srd.shadow_tilemaps_tx, coord.tilemap_tile, coord.tilemap_index);
+  if (!tile.is_valid) {
+    return SHADOW_CASTER_UNKNOWN_ID;
+  }
+
+  return texelFetch(srd.shadow_caster_atlas_tx, srd.atlas_coordinates(coord, tile), 0).r;
+}
+
+ShadowCoordinates shadow_caster_sample_coord(ShadowRayDirectional ray, float ray_time)
+{
+  float3 ray_pos = ray.origin + ray.direction * ray_time;
+  return shadow_directional_coordinates(ray.light, ray_pos);
+}
+
+ShadowCoordinates shadow_caster_sample_coord(ShadowRayPunctual ray, float ray_time)
+{
+  float3 receiver_pos = ray.origin + ray.direction * ray_time;
+  int face_id = shadow_punctual_face_index_get(receiver_pos);
+  float3 face_pos = shadow_punctual_local_position_to_face_local(face_id, receiver_pos);
+  return shadow_punctual_coordinates(ray.light, face_pos, face_id);
+}
+
+template<typename ShadowRayType>
+ShadowCasterTraceResult shadow_trace_caster_id([[resource_table]] ShadowRenderData &srd,
+                                               ShadowRayType ray,
+                                               int sample_count,
+                                               float step_offset)
+{
+  /* Classification is metadata on the native hit. It must never change the trace
+   * history or visibility. Fetch ownership only once, from the actual hit sample. */
+  ShadowMapTraceResult trace = shadow_map_trace_result(srd, ray, sample_count, step_offset);
+  ShadowCasterTraceResult result;
+  result.hit = trace.hit;
+  result.caster_id = trace.hit ? shadow_caster_id_read(
+                                     srd, shadow_caster_sample_coord(ray, trace.sample_time)) :
+                                 SHADOW_CASTER_UNKNOWN_ID;
+  return result;
+}
+
+template ShadowCasterTraceResult shadow_trace_caster_id<ShadowRayDirectional>(ShadowRenderData &,
+                                                                              ShadowRayDirectional,
+                                                                              int,
+                                                                              float);
+template ShadowCasterTraceResult shadow_trace_caster_id<ShadowRayPunctual>(ShadowRenderData &,
+                                                                           ShadowRayPunctual,
+                                                                           int,
+                                                                           float);
+
+float3 shadow_eval_seeded_result([[resource_table]] ShadowRenderData &srd,
+                                 LightData light,
+                                 const bool is_directional,
+                                 const bool is_transmission,
+                                 bool is_translucent_with_thickness,
+                                 Thickness thickness, /* Only used if is_transmission is true. */
+                                 float3 P,
+                                 float3 Ng,
+                                 float3 N,
+                                 float terminator_normal_offset,
+                                 float terminator_geometry_offset,
+                                 float soft_shadow_scale,
+                                 int ray_count,
+                                 int ray_step_count,
+                                 float3 random_shadow_3d,
+                                 float2 random_pcf_2d,
+                                 bool classify,
+                                 uint receiver_id,
+                                 float node_pcf_radius)
+{
+  [[resource_table]] const Uniform &uni = srd.uniforms;
+  [[resource_table]] const draw::View &views = srd.views;
+
+  int safe_ray_count = clamp(ray_count, 1, SHADOW_NODE_STABLE_MAX_RAY);
+  int safe_step_count = clamp(ray_step_count, 1, SHADOW_MAX_STEP);
+  classify = classify && bool(uni.uniform_buf.shadow.use_caster_atlas);
+  float distance_to_shadow;
+  /* Direction towards the shadow center (punctual) or direction (direction).
+   * Not the same as the light vector if the shadow is jittered. */
+  float3 L;
+  if (is_directional) {
+    L = light.z_axis();
+  }
+  else {
+    L = light.position() + light.local.local.shadow_position - P;
+    L = normalize_and_get_length(L, distance_to_shadow);
+  }
+
+  bool is_facing_light = (dot(Ng, L) > 0.0f);
+  /* Still bias the transmission surfaces towards the light if they are facing away. */
+  float3 N_bias = (is_transmission && !is_facing_light) ? reflect(Ng, L) : Ng;
+
+  /* Shadow map texel radius at the receiver position. */
+  float texel_radius = shadow_texel_radius_at_position(uni, views, light, is_directional, P);
+
+  const ViewMatrices receiver_view = views.get(0);
+  float receiver_pixel_size = is_directional ? shadow_screen_pixel_size(
+                                                   uni.uniform_buf.shadow.film_pixel_radius,
+                                                   receiver_view.is_perspective(),
+                                                   receiver_view.z_distance(P)) :
+                                               0.0f;
+
+  if (is_transmission && !is_facing_light) {
+    /* Ideally, we should bias using the chosen ray direction. In practice, this conflict with our
+     * shadow tile usage tagging system as the sampling position becomes heavily shifted from the
+     * tagging position. This is the same thing happening with missing tiles with large radii. */
+    P += abs(is_directional ? thickness.value() :
+                              min(thickness.value(), distance_to_shadow - 0.01f)) *
+         L;
+  }
+  /* Avoid self intersection with respect to numerical precision. */
+  P = shadow_ray_offset(P, N_bias, texel_radius);
+  /* Stochastic Percentage Closer Filtering. */
+  if (node_pcf_radius < 0.0f) {
+    P += (light.filter_radius * texel_radius) * shadow_pcf_offset(L, Ng, random_pcf_2d);
+  }
+  /* Add normal bias to avoid aliasing artifacts. */
+  P += N_bias * shadow_normal_offset(Ng, L, texel_radius);
+
+  /* Bias more to avoid terminator artifacts. */
+  P += N * shadow_terminator_offset(N, L, terminator_normal_offset, terminator_geometry_offset);
+
+  float3 lP = is_directional ? light_world_to_local_direction(light, P) :
+                               light_world_to_local_point(light, P);
+
+  float3 hits = float3(0.0f);
+  for (int ray_index = 0; ray_index < safe_ray_count; ray_index++) {
+    float2 sequence = random::hammersley_2d(ray_index, safe_ray_count);
+    float2 random_ray_2d = fract(sequence + random_shadow_3d.xy);
+    float3 ray_origin = lP;
+    if (node_pcf_radius > 0.0f) {
+      /* Sample the filter disk within this material evaluation so a downstream color ramp
+       * receives fractional visibility. The film sequence varies the pattern across samples. */
+      float2 tap = float2(sequence.x + random_pcf_2d.x / float(safe_ray_count),
+                          fract(sequence.y + random_pcf_2d.y));
+      float3 offset = (node_pcf_radius * texel_radius) * shadow_pcf_offset(L, Ng, tap);
+      ray_origin += light_world_to_local_direction(light, offset);
+    }
+    ShadowCasterTraceResult trace;
+    trace.caster_id = SHADOW_CASTER_UNKNOWN_ID;
+    if (is_directional) {
+      ShadowRayDirectional ray = shadow_ray_generate_directional(
+          light, random_ray_2d, ray_origin, texel_radius, receiver_pixel_size, soft_shadow_scale);
+      if (classify) {
+        trace = shadow_trace_caster_id(srd, ray, safe_step_count, random_shadow_3d.z);
+      }
+      else {
+        trace.hit = shadow_map_trace(srd, ray, safe_step_count, random_shadow_3d.z);
+      }
+    }
+    else {
+      ShadowRayPunctual ray = shadow_ray_generate_punctual(
+          light, random_ray_2d, ray_origin, soft_shadow_scale);
+      if (classify) {
+        trace = shadow_trace_caster_id(srd, ray, safe_step_count, random_shadow_3d.z);
+      }
+      else {
+        trace.hit = shadow_map_trace(srd, ray, safe_step_count, random_shadow_3d.z);
+      }
+    }
+    hits.x += float(trace.hit);
+    if (trace.hit && trace.caster_id != SHADOW_CASTER_UNKNOWN_ID) {
+      hits.y += float(trace.caster_id == receiver_id);
+      hits.z += float(trace.caster_id != receiver_id);
+    }
+  }
+  hits *= 1.0f / float(safe_ray_count);
+  return float3(saturate(1.0f - hits.x), saturate(hits.yz));
+}
+
+float shadow_eval_seeded([[resource_table]] ShadowRenderData &srd,
+                         LightData light,
+                         const bool is_directional,
+                         const bool is_transmission,
+                         bool is_translucent_with_thickness,
+                         Thickness thickness, /* Only used if is_transmission is true. */
+                         float3 P,
+                         float3 Ng,
+                         float3 N,
+                         float terminator_normal_offset,
+                         float terminator_geometry_offset,
+                         int ray_count,
+                         int ray_step_count,
+                         float3 random_shadow_3d,
+                         float2 random_pcf_2d)
+{
+  return shadow_eval_seeded_result(srd,
+                                   light,
+                                   is_directional,
+                                   is_transmission,
+                                   is_translucent_with_thickness,
+                                   thickness,
+                                   P,
+                                   Ng,
+                                   N,
+                                   terminator_normal_offset,
+                                   terminator_geometry_offset,
+                                   1.0f,
+                                   ray_count,
+                                   ray_step_count,
+                                   random_shadow_3d,
+                                   random_pcf_2d,
+                                   false,
+                                   0u,
+                                   -1.0f)
+      .x;
+}
+
 float shadow_eval(ShadowRenderData &srd,
                   LightData light,
                   const bool is_directional,
@@ -483,75 +840,333 @@ float shadow_eval(ShadowRenderData &srd,
     }
   }
 
-  float distance_to_shadow;
-  /* Direction towards the shadow center (punctual) or direction (direction).
-   * Not the same as the light vector if the shadow is jittered. */
-  float3 L;
-  if (is_directional) {
-    L = light.z_axis();
+  return shadow_eval_seeded_result(srd,
+                                   light,
+                                   is_directional,
+                                   is_transmission,
+                                   is_translucent_with_thickness,
+                                   thickness,
+                                   P,
+                                   Ng,
+                                   N,
+                                   terminator_normal_offset,
+                                   terminator_geometry_offset,
+                                   soft_shadow_scale,
+                                   ray_count,
+                                   ray_step_count,
+                                   random_shadow_3d,
+                                   random_pcf_2d,
+                                   false,
+                                   0u,
+                                   -1.0f)
+      .x;
+}
+
+float3 shadow_caster_classification_seeded_ex([[resource_table]] ShadowRenderData &srd,
+                                           LightData light,
+                                           const bool is_directional,
+                                           uint receiver_id,
+                                           float3 P,
+                                           float3 Ng,
+                                           float3 N,
+                                           float terminator_normal_offset,
+                                           float terminator_geometry_offset,
+                                           int ray_count,
+                                           int ray_step_count,
+                                           float3 random_shadow_3d,
+                                           float2 random_pcf_2d,
+                                           const bool is_transmission,
+                                           Thickness thickness)
+{
+  return shadow_eval_seeded_result(srd,
+                                   light,
+                                   is_directional,
+                                   is_transmission,
+                                   false,
+                                   thickness,
+                                   P,
+                                   Ng,
+                                   N,
+                                   terminator_normal_offset,
+                                   terminator_geometry_offset,
+                                   1.0f,
+                                   ray_count,
+                                   ray_step_count,
+                                   random_shadow_3d,
+                                   random_pcf_2d,
+                                   true,
+                                   receiver_id,
+                                   -1.0f);
+}
+
+/* Preserve the Shader Info reflection-only contract exactly. Native NPR transmission uses the
+ * explicit thickness variant above after the engine has amended the GBuffer thickness. */
+float3 shadow_caster_classification_seeded([[resource_table]] ShadowRenderData &srd,
+                                           LightData light,
+                                           const bool is_directional,
+                                           uint receiver_id,
+                                           float3 P,
+                                           float3 Ng,
+                                           float3 N,
+                                           float terminator_normal_offset,
+                                           float terminator_geometry_offset,
+                                           int ray_count,
+                                           int ray_step_count,
+                                           float3 random_shadow_3d,
+                                           float2 random_pcf_2d)
+{
+  return shadow_caster_classification_seeded_ex(srd, light, is_directional, receiver_id, P, Ng, N,
+                                                terminator_normal_offset, terminator_geometry_offset,
+                                                ray_count, ray_step_count, random_shadow_3d,
+                                                random_pcf_2d, false, Thickness::zero());
+}
+
+float3 shadow_caster_classification_seeded(LightData light,
+                                           const bool is_directional,
+                                           uint receiver_id,
+                                           float3 P,
+                                           float3 Ng,
+                                           float3 N,
+                                           float terminator_normal_offset,
+                                           float terminator_geometry_offset,
+                                           int ray_count,
+                                           int ray_step_count,
+                                           float3 random_shadow_3d,
+                                           float2 random_pcf_2d)
+{
+  [[resource_table]] ShadowRenderData &srd = resource_table_get(eevee::ShadowRenderData);
+  return shadow_caster_classification_seeded(srd,
+                                             light,
+                                             is_directional,
+                                             receiver_id,
+                                             P,
+                                             Ng,
+                                             N,
+                                             terminator_normal_offset,
+                                             terminator_geometry_offset,
+                                             ray_count,
+                                             ray_step_count,
+                                             random_shadow_3d,
+                                             random_pcf_2d);
+}
+float shadow_eval([[resource_table]] ShadowRenderData &srd,
+                  LightData light,
+                  const bool is_directional,
+                  const bool is_transmission,
+                  bool is_translucent_with_thickness,
+                  float2 frag_co,
+                  Thickness thickness, /* Only used if is_transmission is true. */
+                  float3 P,
+                  float3 Ng,
+                  float3 N,
+                  float terminator_normal_offset,
+                  float terminator_geometry_offset,
+                  int ray_count,
+                  int ray_step_count)
+{
+  /* Case of surfel light eval. */
+  float3 random_shadow_3d = float3(0.5f);
+  float2 random_pcf_2d = float2(0.0f);
+
+  if (srd.constants.shadow_random) [[static_branch]] {
+    [[resource_table]] const Sampling &sampling = srd.sampling;
+    [[resource_table]] const UtilityTexture &util_tx = srd.util_tx;
+    float3 blue_noise_3d = util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).rgb;
+    random_shadow_3d = fract(blue_noise_3d + sampling.rng_3D_get(SAMPLING_SHADOW_U));
+    random_pcf_2d = fract(blue_noise_3d.xy + sampling.rng_2D_get(SAMPLING_SHADOW_X));
   }
-  else {
-    L = light.position() + light.local.local.shadow_position - P;
-    L = normalize_and_get_length(L, distance_to_shadow);
-  }
 
-  bool is_facing_light = (dot(Ng, L) > 0.0f);
-  /* Still bias the transmission surfaces towards the light if they are facing away. */
-  float3 N_bias = (is_transmission && !is_facing_light) ? reflect(Ng, L) : Ng;
+  return shadow_eval_seeded(srd,
+                            light,
+                            is_directional,
+                            is_transmission,
+                            is_translucent_with_thickness,
+                            thickness,
+                            P,
+                            Ng,
+                            N,
+                            terminator_normal_offset,
+                            terminator_geometry_offset,
+                            ray_count,
+                            ray_step_count,
+                            random_shadow_3d,
+                            random_pcf_2d);
+}
 
-  /* Shadow map texel radius at the receiver position. */
-  float texel_radius = shadow_texel_radius_at_position(
-      srd.uniforms, srd.views, light, is_directional, P);
+float shadow_eval(float2 frag_co,
+                  LightData light,
+                  const bool is_directional,
+                  const bool is_transmission,
+                  bool is_translucent_with_thickness,
+                  float thickness,
+                  float3 P,
+                  float3 Ng,
+                  float3 N,
+                  float terminator_normal_offset,
+                  float terminator_geometry_offset,
+                  int ray_count,
+                  int ray_step_count)
+{
+  [[resource_table]] ShadowRenderData &srd = resource_table_get(eevee::ShadowRenderData);
+  return shadow_eval(srd,
+                     light,
+                     is_directional,
+                     is_transmission,
+                     is_translucent_with_thickness,
+                     frag_co,
+                     Thickness::from(thickness, ThicknessMode::Slab),
+                     P,
+                     Ng,
+                     N,
+                     terminator_normal_offset,
+                     terminator_geometry_offset,
+                     ray_count,
+                     ray_step_count);
+}
 
-  if (is_transmission && !is_facing_light) {
-    /* Ideally, we should bias using the chosen ray direction. In practice, this conflict with our
-     * shadow tile usage tagging system as the sampling position becomes heavily shifted from the
-     * tagging position. This is the same thing happening with missing tiles with large radii. */
-    P += abs(is_directional ? thickness.value() :
-                              min(thickness.value(), distance_to_shadow - 0.01f)) *
-         L;
-  }
-  /* Avoid self intersection with respect to numerical precision. */
-  P = offset_ray(P, N_bias);
-  /* Stochastic Percentage Closer Filtering. */
-  P += (light.filter_radius * texel_radius) * shadow_pcf_offset(L, Ng, random_pcf_2d);
-  /* Add normal bias to avoid aliasing artifacts. */
-  P += N_bias * shadow_normal_offset(Ng, L, texel_radius);
+float shadow_eval_seeded(LightData light,
+                         const bool is_directional,
+                         const bool is_transmission,
+                         bool is_translucent_with_thickness,
+                         float thickness,
+                         float3 P,
+                         float3 Ng,
+                         float3 N,
+                         float terminator_normal_offset,
+                         float terminator_geometry_offset,
+                         int ray_count,
+                         int ray_step_count,
+                         float3 random_shadow_3d,
+                         float2 random_pcf_2d)
+{
+  [[resource_table]] ShadowRenderData &srd = resource_table_get(eevee::ShadowRenderData);
+  return shadow_eval_seeded(srd,
+                            light,
+                            is_directional,
+                            is_transmission,
+                            is_translucent_with_thickness,
+                            Thickness::from(thickness, ThicknessMode::Slab),
+                            P,
+                            Ng,
+                            N,
+                            terminator_normal_offset,
+                            terminator_geometry_offset,
+                            ray_count,
+                            ray_step_count,
+                            random_shadow_3d,
+                            random_pcf_2d);
+}
 
-  /* Bias more to avoid terminator artifacts. */
-  P += N * shadow_terminator_offset(N, L, terminator_normal_offset, terminator_geometry_offset);
-
-  float3 lP = is_directional ? light_world_to_local_direction(light, P) :
-                               light_world_to_local_point(light, P);
-  float3 lNg = light_world_to_local_direction(light, Ng);
-  /* Invert horizon clipping. */
-  lNg = (is_transmission) ? -lNg : lNg;
-  /* Don't do a any horizon clipping in this case as the closure is lit from both sides. */
-  lNg = (is_transmission && is_translucent_with_thickness) ? float3(0.0f) : lNg;
-
-  float surface_hit = 0.0f;
-  for (int ray_index = 0; ray_index < ray_count && ray_index < SHADOW_MAX_RAY; ray_index++) {
-    float2 random_ray_2d = fract(random::hammersley_2d(ray_index, ray_count) +
-                                 random_shadow_3d.xy);
-
-    bool has_hit;
-    if (is_directional) {
-      ShadowRayDirectional clip_ray = shadow_ray_generate_directional(
-          light, random_ray_2d, lP, texel_radius, soft_shadow_scale);
-      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, random_shadow_3d.z);
-    }
-    else {
-      ShadowRayPunctual clip_ray = shadow_ray_generate_punctual(
-          light, random_ray_2d, lP, soft_shadow_scale);
-      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, random_shadow_3d.z);
-    }
-
-    surface_hit += float(has_hit);
-  }
-  /* Average samples. */
-  return saturate(1.0f - surface_hit / float(ray_count));
+float shadow_eval_stable(LightData light,
+                         const bool is_directional,
+                         const bool is_transmission,
+                         bool is_translucent_with_thickness,
+                         float thickness,
+                         float3 P,
+                         float3 Ng,
+                         float3 N,
+                         float terminator_normal_offset,
+                         float terminator_geometry_offset,
+                         int ray_count,
+                         int ray_step_count)
+{
+  [[resource_table]] ShadowRenderData &srd = resource_table_get(eevee::ShadowRenderData);
+  return shadow_eval_stable(srd,
+                            light,
+                            is_directional,
+                            is_transmission,
+                            is_translucent_with_thickness,
+                            Thickness::from(thickness, ThicknessMode::Slab),
+                            P,
+                            Ng,
+                            N,
+                            terminator_normal_offset,
+                            terminator_geometry_offset,
+                            ray_count,
+                            ray_step_count);
 }
 
 /** \} */
+
+/* The node and cache use the native source sampling, ray marcher and film sequence.
+ * Quality controls rays per film sample; step count and light jitter retain native semantics. */
+float4 shadow_node_raytrace([[resource_table]] ShadowRenderData &srd,
+                            LightData light,
+                            bool directional,
+                            float2 frag_co,
+                            float3 P,
+                            float3 Ng,
+                            float3 N,
+                            float normal_offset,
+                            float geometry_offset,
+                            int quality,
+                            bool classify,
+                            uint receiver_id,
+                            float node_pcf_radius)
+{
+  if (light.tilemap_index == LIGHT_NO_SHADOW) {
+    return float4(1.0f, 0.0f, 0.0f, 0.0f);
+  }
+  float3 random_shadow = float3(0.5f);
+  float2 random_pcf = float2(0.0f);
+  if (srd.constants.shadow_random) [[static_branch]] {
+    random_shadow = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).rgb;
+    random_pcf = random_shadow.xy;
+    if (!srd.constants.shadow_static_noise) [[static_branch]] {
+      random_shadow = fract(random_shadow + srd.sampling.rng_3D_get(SAMPLING_SHADOW_U));
+      random_pcf = fract(random_pcf + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
+    }
+  }
+  [[resource_table]] const Uniform &uni = srd.uniforms;
+  float3 value = shadow_eval_seeded_result(srd,
+                                           light,
+                                           directional,
+                                           false,
+                                           false,
+                                           Thickness::zero(),
+                                           P,
+                                           Ng,
+                                           N,
+                                           normal_offset,
+                                           geometry_offset,
+                                           1.0f,
+                                           quality,
+                                           uni.uniform_buf.shadow.step_count,
+                                           random_shadow,
+                                           random_pcf,
+                                           classify,
+                                           receiver_id,
+                                           node_pcf_radius);
+  return float4(value, 0.0f);
+}
+
+float4 shadow_node_raytrace(LightData light,
+                            bool directional,
+                            float2 frag_co,
+                            float3 P,
+                            float3 Ng,
+                            float3 N,
+                            float normal_offset,
+                            float geometry_offset,
+                            int quality,
+                            bool classify,
+                            uint receiver_id,
+                            float node_pcf_radius)
+{
+  [[resource_table]] ShadowRenderData &srd = resource_table_get(eevee::ShadowRenderData);
+  return shadow_node_raytrace(srd,
+                              light,
+                              directional,
+                              frag_co,
+                              P,
+                              Ng,
+                              N,
+                              normal_offset,
+                              geometry_offset,
+                              quality,
+                              classify,
+                              receiver_id,
+                              node_pcf_radius);
+}
 
 }  // namespace eevee

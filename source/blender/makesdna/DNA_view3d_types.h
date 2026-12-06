@@ -60,6 +60,7 @@ enum eView3D_Flag : short {
   V3D_FLAG_UNUSED_2 = 1 << 3, /* cleared */
   V3D_XR_SESSION_MIRROR = 1 << 4,
   V3D_XR_SESSION_SURFACE = 1 << 5,
+  V3D_CUSTOM_MATRIX = 1 << 6,
 
   V3D_FLAG_UNUSED_10 = 1 << 10, /* cleared */
   V3D_SELECT_OUTLINE = 1 << 11,
@@ -305,8 +306,14 @@ enum eView3DOverlay_Flag : int {
   V3D_OVERLAY_SHOW_LIGHT_COLORS = (1 << 17),
   V3D_OVERLAY_VIEWER_ATTRIBUTE_TEXT = (1 << 18),
   V3D_OVERLAY_PERFORMANCE = (1 << 19),
+  V3D_OVERLAY_SHOW_SHADOW_LOD = (1 << 20),
 };
 ENUM_OPERATORS(eView3DOverlay_Flag)
+
+/* Store the Shadow LOD opacity as percent + 1. Zero keeps older files at the 70% default. */
+#define V3D_OVERLAY_SHADOW_LOD_OPACITY_SHIFT 21
+#define V3D_OVERLAY_SHADOW_LOD_OPACITY_MASK (0x7f << V3D_OVERLAY_SHADOW_LOD_OPACITY_SHIFT)
+#define V3D_OVERLAY_SHADOW_LOD_OPACITY_DEFAULT 70
 
 /** #View3DOverlay.edit_flag */
 enum eView3DOverlay_EditFlag : int {
@@ -563,6 +570,11 @@ struct View3DCursor {
 #endif
 };
 
+enum eView3DStencilPreviewSource : char {
+  V3D_STENCIL_PREVIEW_SNAPSHOT = 0,
+  V3D_STENCIL_PREVIEW_FINAL = 1,
+};
+
 /** 3D Viewport Shading settings. */
 struct View3DShading {
   eDrawType type = OB_SOLID;
@@ -582,7 +594,7 @@ struct View3DShading {
   /** When to preview the compositor output in the viewport. */
   View3DShadingUseCompositor use_compositor = V3D_SHADING_USE_COMPOSITOR_DISABLED;
 
-  char _pad = {};
+  eView3DStencilPreviewSource stencil_preview_source = V3D_STENCIL_PREVIEW_SNAPSHOT;
 
   char studio_light[/*FILE_MAXFILE*/ 256] = "";
   char lookdev_light[/*FILE_MAXFILE*/ 256] = "";

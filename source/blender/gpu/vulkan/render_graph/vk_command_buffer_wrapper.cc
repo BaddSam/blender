@@ -28,12 +28,15 @@ void VKCommandBufferWrapper::begin_recording()
       nullptr,
       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
       nullptr};
-  functions->vkBeginCommandBuffer(vk_command_buffer_, &vk_command_buffer_begin_info);
+  VKBackend::get().device.submission_error_set(
+      functions->vkBeginCommandBuffer(vk_command_buffer_, &vk_command_buffer_begin_info),
+      "vkBeginCommandBuffer");
 }
 
 void VKCommandBufferWrapper::end_recording()
 {
-  functions->vkEndCommandBuffer(vk_command_buffer_);
+  VKBackend::get().device.submission_error_set(functions->vkEndCommandBuffer(vk_command_buffer_),
+                                               "vkEndCommandBuffer");
 }
 
 void VKCommandBufferWrapper::bind_pipeline(VkPipelineBindPoint pipeline_bind_point,
@@ -338,6 +341,11 @@ void VKCommandBufferWrapper::begin_query(VkQueryPool vk_query_pool,
 void VKCommandBufferWrapper::end_query(VkQueryPool vk_query_pool, uint32_t query_index)
 {
   functions->vkCmdEndQuery(vk_command_buffer_, vk_query_pool, query_index);
+}
+
+void VKCommandBufferWrapper::write_timestamp(VkQueryPool pool, uint32_t index)
+{
+  functions->vkCmdWriteTimestamp(vk_command_buffer_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index);
 }
 
 void VKCommandBufferWrapper::reset_query_pool(VkQueryPool vk_query_pool,

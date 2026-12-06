@@ -38,18 +38,6 @@ float depth_convert_to_scene(const ViewMatrices view,
   return -view.depth_screen_to_view(depth);
 }
 
-ePanoramicFace panoramic_face_index(float3 direction)
-{
-  float3 abs_direction = abs(direction);
-  if (abs_direction.x >= abs_direction.y && abs_direction.x >= abs_direction.z) {
-    return (direction.x >= 0.0f) ? PANORAMIC_FACE_POS_X : PANORAMIC_FACE_NEG_X;
-  }
-  if (abs_direction.y >= abs_direction.z) {
-    return (direction.y >= 0.0f) ? PANORAMIC_FACE_POS_Y : PANORAMIC_FACE_NEG_Y;
-  }
-  return (direction.z >= 0.0f) ? PANORAMIC_FACE_POS_Z : PANORAMIC_FACE_NEG_Z;
-}
-
 float display_depth_amend(float depth)
 {
   /* This effectively offsets the depth of the whole 2x2 region to the lowest value of the region
@@ -160,11 +148,16 @@ struct Film {
   [[sampler(3)]] sampler2DArray rp_color_tx;
   [[sampler(4)]] sampler2DArray rp_value_tx;
   [[sampler(6)]] sampler2D cryptomatte_tx;
+  [[sampler(7)]] sampler2D outline_resolved_tx;
+  [[sampler(9)]] sampler2D pre_fx_tx;
 
   /* Color History for TAA needs to be sampler to leverage bilinear sampling. */
   [[sampler(5)]] sampler2D in_combined_tx;
 
-  [[image(0, read, SFLOAT_32)]] const image2DArray in_weight_img;
+  /* Public combined pass output used by final render result and viewport display-only refresh. */
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D combined_output_img;
+
+  [[sampler(8)]] sampler2DArray in_weight_tx;
   [[image(1, write, SFLOAT_32)]] image2DArray out_weight_img;
 
   /* Accumulation buffers. */
@@ -179,6 +172,12 @@ struct Film {
   {
     return sampling.rng_1D_get(SAMPLING_FILM_U);
   }
+
+  [[push_constant]] const int outline_id;
+  [[push_constant]] const bool use_outline_in_combined;
+  [[push_constant]] const bool has_outline_input;
+  [[push_constant]] const int nr_mask_id;
+  [[push_constant]] const bool sr_offline;
 
   /* -------------------------------------------------------------------- */
   /** \name Filter
@@ -202,7 +201,7 @@ struct Film {
     if (is_zero(camera_direction)) {
       return false;
     }
-    return panoramic_face_index(camera_direction) == view_id;
+    return eevee::camera::panoramic_face_index(camera_direction) == view_id;
   }
 
   ePanoramicFace panoramic_view_id_get()
@@ -212,7 +211,7 @@ struct Film {
     const float4x4 face_mat = view.viewmat * uniforms.uniform_buf.camera.viewinv;
     const float3 direction = normalize(transpose(to_float3x3(face_mat)) *
                                        float3(0.0f, 0.0f, -1.0f));
-    return panoramic_face_index(direction);
+    return eevee::camera::panoramic_face_index(direction);
   }
 
   /* Panoramic samples outside the projection or on another face have an invalid texel. */
@@ -284,6 +283,24 @@ struct Film {
 
   FilmSample sample_get(int sample_n, int2 texel_film)
   {
+    [[resource_table]] const Uniform &uni = this->uniforms;
+    if (uni.uniform_buf.film.sr_active) {
+      /* De-jitter all auxiliary passes in the same coordinate system as SR color.
+       * Visit the nearest corner first for unfiltered surface data. */
+      float2 source = (float2(texel_film) + 0.5f) * uni.uniform_buf.film.sr_render_ratio +
+                      float(uni.uniform_buf.film.overscan) + uni.uniform_buf.film.subpixel_offset -
+                      0.5f;
+      float2 f = fract(source);
+      int2 nearest = int2(greaterThanEqual(f, float2(0.5f)));
+      int2 corner = int2(sample_n & 1, (sample_n >> 1) & 1) ^ nearest;
+      float2 weights = mix(1.0f - f, f, float2(corner));
+      FilmSample sr_sample;
+      sr_sample.texel = clamp(
+          int2(floor(source)) + corner, int2(0), uni.uniform_buf.film.render_extent - 1);
+      sr_sample.weight = weights.x * weights.y;
+      sr_sample.weight_sum_inv = 1.0f;
+      return sr_sample;
+    }
 
     FilmSample film_sample = uniforms.uniform_buf.film.samples[sample_n];
 
@@ -398,6 +415,24 @@ struct Film {
     weight_accum += weight;
   }
 
+  float4 outline_resolved_fetch(int2 texel_render)
+  {
+    if (!has_outline_input) {
+      return float4(0.0f);
+    }
+    return texelFetch(outline_resolved_tx, texel_render, 0);
+  }
+
+  float4 apply_outline_to_combined(float4 combined_color, float4 outline_color)
+  {
+    if (!use_outline_in_combined) {
+      return combined_color;
+    }
+    float4 outline_color_ycocg = outline_color;
+    outline_color_ycocg.rgb = colorspace::YCoCg_from_scene_linear(outline_color.rgb);
+    return outline_color_ycocg + combined_color * (1.0f - outline_color_ycocg.a);
+  }
+
   void sample_cryptomatte_accum(FilmSample samp,
                                 int layer,
                                 sampler2D tex,
@@ -431,6 +466,7 @@ struct Film {
       int layer_component,
       float4 &out_color)
   {
+    [[resource_table]] const Uniform &uni = this->uniforms;
     if (pass_id == -1) {
       return;
     }
@@ -441,9 +477,29 @@ struct Film {
       FilmSample src = sample_get(i, texel_film, panoramic_samples);
       sample_cryptomatte_accum(src, layer_component, cryptomatte_tx, crypto_samples);
     }
+    FilmSample crypto_dst = dst;
+    if (uni.uniform_buf.film.sr_active) {
+      /* Decay every previous ID, including ones absent from this jittered sample.
+       * Updating only matching IDs leaves stale coverage at reconstructed edges. */
+      const float history_weight = dst.weight * dst.weight_sum_inv;
+      for (int i = 0; i < uni.uniform_buf.film.cryptomatte_samples_len / 2; i++) {
+        int3 co = int3(texel_film, pass_id + i);
+        float4 previous = imageLoadFast(cryptomatte.cryptomatte_img, co);
+        previous.y *= history_weight;
+        previous.w *= history_weight;
+        imageStoreFast(cryptomatte.cryptomatte_img, co, previous);
+      }
+      imageFence(cryptomatte.cryptomatte_img);
+      for (int i = 0; i < 4; i++) {
+        crypto_samples[i].y *= dst.weight_sum_inv;
+      }
+      /* History and current coverage are already normalized; merge by ID only. */
+      crypto_dst.weight = 1.0f;
+      crypto_dst.weight_sum_inv = 1.0f;
+    }
     float4 display_color = float4(0.0f);
     for (int i = 0; i < 4; i++) {
-      cryptomatte.store_film_sample(dst,
+      cryptomatte.store_film_sample(crypto_dst,
                                     pass_id,
                                     uniforms.uniform_buf.film.cryptomatte_samples_len,
                                     crypto_samples[i],
@@ -465,23 +521,23 @@ struct Film {
   float distance_load(int2 texel)
   {
     /* Repeat texture coordinates as the weight can be optimized to a small portion of the film. */
-    texel = texel % imageSize(in_weight_img).xy;
+    texel = texel % textureSize(in_weight_tx, 0).xy;
 
     if (!uniforms.uniform_buf.film.use_history || use_reprojection) {
       return 0.0f;
     }
-    return imageLoadFast(in_weight_img, int3(texel, FILM_WEIGHT_LAYER_DISTANCE)).x;
+    return texelFetch(in_weight_tx, int3(texel, FILM_WEIGHT_LAYER_DISTANCE), 0).x;
   }
 
   float weight_load(int2 texel)
   {
     /* Repeat texture coordinates as the weight can be optimized to a small portion of the film. */
-    texel = texel % imageSize(in_weight_img).xy;
+    texel = texel % textureSize(in_weight_tx, 0).xy;
 
     if (!uniforms.uniform_buf.film.use_history || use_reprojection) {
       return 0.0f;
     }
-    return imageLoadFast(in_weight_img, int3(texel, FILM_WEIGHT_LAYER_ACCUMULATION)).x;
+    return texelFetch(in_weight_tx, int3(texel, FILM_WEIGHT_LAYER_ACCUMULATION), 0).x;
   }
 
   float4 display_color_load(int2 texel_film)
@@ -757,9 +813,14 @@ struct Film {
   }
 
   /* Returns resolved final color. */
-  void store_combined(
-      FilmSample dst, int2 src_texel, float4 color, float color_weight, float4 &display)
+  void store_combined(FilmSample dst,
+                      int2 src_texel,
+                      float4 color,
+                      float color_weight,
+                      float4 outline_color,
+                      float4 &display)
   {
+    [[resource_table]] const Uniform &uni = this->uniforms;
     if (combined_id == -1) {
       return;
     }
@@ -769,8 +830,10 @@ struct Film {
 
     /* Undo the weighting to get final spatially-filtered color. */
     color_src = color / color_weight;
+    color_src = apply_outline_to_combined(color_src, outline_color);
+    const float outline_factor = saturate(outline_color.a);
 
-    if (use_reprojection) {
+    if (use_reprojection && uni.uniform_buf.film.use_history) {
       /* Interactive accumulation. Do reprojection and Temporal Anti-Aliasing. */
 
       /* Reproject by finding where this pixel was in the previous frame. */
@@ -791,21 +854,37 @@ struct Film {
 
       float blend = history_blend_factor(
           velocity, history_texel, min_color.x, max_color.x, color_dst.x);
+      if (use_outline_in_combined && outline_factor > 1e-4f) {
+        blend = max(blend, outline_factor * 0.35f);
+      }
 
       color_dst = amend_combined_history(min_color, max_color, color_dst, color_src);
 
-      /* Luma weighted blend to avoid flickering. */
-      weight_dst = luma_weight(uniforms, color_dst.x) * (1.0f - blend);
-      weight_src = luma_weight(uniforms, color_src.x) * (blend);
+      if (use_outline_in_combined && outline_factor > 1e-4f) {
+        weight_dst = 1.0f - blend;
+        weight_src = blend;
+      }
+      else {
+        /* Luma weighted blend to avoid flickering. */
+        weight_dst = luma_weight(uniforms, color_dst.x) * (1.0f - blend);
+        weight_src = luma_weight(uniforms, color_src.x) * (blend);
+      }
     }
     else {
       /* Everything is static. Use render accumulation. */
-      color_dst = texelFetch(in_combined_tx, dst.texel, 0);
-      color_dst.rgb = colorspace::YCoCg_from_scene_linear(color_dst.rgb);
+      if (uni.uniform_buf.film.use_history) {
+        color_dst = texelFetch(in_combined_tx, dst.texel, 0);
+        color_dst.rgb = colorspace::YCoCg_from_scene_linear(color_dst.rgb);
 
-      /* Luma weighted blend to avoid flickering. */
-      weight_dst = luma_weight(uniforms, color_dst.x) * dst.weight;
-      weight_src = color_weight;
+        /* Luma weighted blend to avoid flickering. */
+        weight_dst = luma_weight(uniforms, color_dst.x) * dst.weight;
+        weight_src = color_weight;
+      }
+      else {
+        color_dst = color_src;
+        weight_dst = 0.0f;
+        weight_src = color_weight;
+      }
     }
     /* Weighted blend. */
     color = color_dst * weight_dst + color_src * weight_src;
@@ -830,6 +909,7 @@ struct Film {
     }
     color = patch_float_for_16f_storage(color, quantization_dither());
     imageStoreFast(out_combined_img, dst.texel, color);
+    imageStoreFast(combined_output_img, dst.texel, color);
   }
 
   void store_color_ex(
@@ -909,17 +989,22 @@ struct Film {
 
     float data_film = imageLoadFast(value_accum_img, int3(dst.texel, pass_id)).x;
 
-    value = (data_film * dst.weight + value) * dst.weight_sum_inv;
+    value = (dst.weight > 0.0f ? data_film * dst.weight + value : value) * dst.weight_sum_inv;
 
     /* Filter NaNs. */
-    if (isnan(value)) {
+    if (isnan(value) && pass_id != nr_mask_id) {
       value = 0.0f;
     }
 
     if (display_id == pass_id) {
       display = float4(value, value, value, 1.0f);
     }
-    value = patch_float_for_16f_storage(value, quantization_dither());
+    /* Rounding an all-ones NaN mantissa can overflow into a finite negative float.
+     * Preserve
+     * non-finite mask values so the NR blend can protect the base even inverted. */
+    if (pass_id != nr_mask_id || (!isnan(value) && !isinf(value))) {
+      value = patch_float_for_16f_storage(value, quantization_dither());
+    }
     imageStoreFast(value_accum_img, int3(dst.texel, pass_id), float4(value));
   }
 
@@ -986,12 +1071,54 @@ struct Film {
   /** \} */
 
   /** NOTE: out_depth is scene linear depth from the camera origin. */
+  void process_sr_sample(int2 texel_film, float4 &out_color, float &out_depth)
+  {
+    [[resource_table]] const Uniform &uni = this->uniforms;
+    [[resource_table]] const draw::View &views = this->views;
+    /* Interactive masks use one current sample, not an accumulated history. Keep
+     * their weight at one so settling does not overweight that last moving sample. */
+    const bool accumulate_samples = sr_offline || !use_reprojection;
+    const float previous_weight = uni.uniform_buf.film.use_history && accumulate_samples ?
+                                      texelFetch(in_weight_tx, int3(texel_film, 0), 0).r :
+                                      0.0f;
+    const float weight = previous_weight + 1.0f;
+    store_weight(texel_film, weight);
+    float4 color = texelFetch(combined_tx, texel_film, 0);
+    /* Opaque-background SR does not reconstruct alpha. Never expose uninitialized NGX alpha. */
+    color.a = 1.0f;
+    if (sr_offline && previous_weight > 0.0f) {
+      color = (texelFetch(in_combined_tx, texel_film, 0) * previous_weight + color) / weight;
+    }
+    out_color = color;
+    /* Already reconstructed and de-jittered: no spatial filter, YCoCg rectification or TAA. */
+    color = patch_float_for_16f_storage(color, quantization_dither());
+    imageStoreFast(out_combined_img, texel_film, color);
+    imageStoreFast(combined_output_img, texel_film, color);
+
+    const float2 source = (float2(texel_film) + 0.5f) * uni.uniform_buf.film.sr_render_ratio +
+                          float(uni.uniform_buf.film.overscan) +
+                          uni.uniform_buf.film.subpixel_offset - 0.5f;
+    const int2 size = uni.uniform_buf.film.render_extent;
+    const int2 center = clamp(int2(floor(source + 0.5f)), int2(0), size - 1);
+    const float depth = reverse_z::read(texelFetch(depth_tx, center, 0).r);
+    const float2 uv = (float2(center) + 0.5f) / float2(size);
+    out_depth = depth_convert_to_scene(views.get(0), depth, uv, constants.use_panoramic);
+    if (uni.uniform_buf.film.depth_id == -1) {
+      imageStoreFast(depth_img, texel_film, float4(out_depth));
+    }
+  }
+
   void process_render_sample(int2 texel_film, float4 &out_color, float &out_depth)
   {
     const UniformData &uni = uniforms.uniform_buf;
 
-    out_color = float4(0.0f);
-    out_depth = 0.0f;
+    if (uni.film.sr_active) {
+      process_sr_sample(texel_film, out_color, out_depth);
+    }
+    else {
+      out_color = float4(0.0f);
+      out_depth = 0.0f;
+    }
 
     FilmSample panoramic_samples[FILM_PANORAMIC_SAMPLE_LEN];
     float panoramic_weight = 0.0f;
@@ -1037,18 +1164,72 @@ struct Film {
     /* NOTE: We split the accumulations into separate loops to avoid using too much registers and
      * maximize occupancy. */
 
-    if (combined_id != -1) {
+    const bool accumulate_combined = combined_id != -1 && !uni.film.sr_active;
+    if (accumulate_combined || outline_id != -1) {
       /* NOTE: Do weight accumulation again since we use custom weights. */
       float weight_accum = 0.0f;
       float4 combined_accum = float4(0.0f);
+      float4 outline_accum = float4(0.0f);
+      float outline_weight_accum = 0.0f;
 
       FilmSample src;
       for (int i = samples_len - 1; i >= 0; i--) {
         src = sample_get(i, texel_film, panoramic_samples);
-        sample_accum_combined(src, combined_accum, weight_accum);
+        if (accumulate_combined) {
+          sample_accum_combined(src, combined_accum, weight_accum);
+        }
+        if (!sample_is_black(src)) {
+          outline_accum += outline_resolved_fetch(src.texel) * src.weight;
+        }
+        outline_weight_accum += src.weight;
       }
-      /* NOTE: src.texel is center texel in incoming data buffer. */
-      store_combined(dst, src.texel, combined_accum, weight_accum, out_color);
+      const float4 outline_color = outline_accum / max(outline_weight_accum, 1e-8f);
+
+      if (accumulate_combined) {
+        /* NOTE: src.texel is center texel in incoming data buffer. */
+        store_combined(dst, src.texel, combined_accum, weight_accum, outline_color, out_color);
+      }
+      if (outline_id != -1) {
+        store_color(dst, outline_id, outline_accum, out_color, false);
+      }
+    }
+
+    if (flag_test(enabled_categories, PASS_CATEGORY_PRE_FX)) {
+      /* The stage color shares Film's spatial samples, but never Combined's lens/NR history. */
+      float4 current = float4(0.0f);
+      float current_weight = 0.0f;
+      for (int i = samples_len - 1; i >= 0; i--) {
+        FilmSample src = sample_get(i, texel_film, panoramic_samples);
+        if (sample_is_black(src)) {
+          continue;
+        }
+        float4 c = texelfetch_as_YCoCg_opacity(pre_fx_tx, src.texel);
+        float w = src.weight * luma_weight(uniforms, c.x);
+        current += c * w;
+        current_weight += w;
+      }
+      current /= max(current_weight, 1e-8f);
+      int3 co = int3(texel_film, uni.film.pre_fx_id);
+      float4 previous = current;
+      float previous_weight = 0.0f;
+      if (uni.film.use_history && !use_reprojection) {
+        previous = imageLoadFast(color_accum_img, co);
+        previous.rgb = colorspace::YCoCg_from_scene_linear(previous.rgb);
+        previous_weight = dst.weight * luma_weight(uniforms, previous.x);
+      }
+      float4 color = (previous * previous_weight + current * current_weight) /
+                     max(previous_weight + current_weight, 1e-8f);
+      color.rgb = colorspace::scene_linear_from_YCoCg(color.rgb);
+      if (color.a > 0.995f) {
+        color.a = 1.0f;
+      }
+      if (any(isnan(color))) {
+        color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      }
+      imageStoreFast(
+          color_accum_img,
+          co,
+          patch_float_for_16f_storage(clamp_negative_values(color), quantization_dither()));
     }
 
     if (flag_test(enabled_categories, PASS_CATEGORY_DATA)) {
@@ -1079,7 +1260,11 @@ struct Film {
             vector = camera.resolve_local(views, vector_tx, film_sample.texel, depth);
           }
           /* Transform to pixel space, matching Cycles format. */
-          vector *= float4(float2(uni.film.render_extent), float2(uni.film.render_extent));
+          float2 vector_extent = float2(uni.film.render_extent);
+          if (uni.film.sr_active) {
+            vector_extent /= uni.film.sr_render_ratio;
+          }
+          vector *= float4(vector_extent, vector_extent);
 
           store_depth(texel_film, film_sample.texel, depth, out_depth);
           if (normal_id != -1) {
@@ -1268,7 +1453,20 @@ struct Film {
     }
 
     if (flag_test(enabled_categories, PASS_CATEGORY_AOV)) {
+      const FilmSample nearest = sample_get(0, texel_film);
+      const bool replace_nearest = uni.film.sr_active &&
+                                   nearest.weight > distance_load(texel_film);
       for (int aov = 0; aov < uni.film.aov_color_len; aov++) {
+        if (uni.film.sr_active &&
+            ((uni.render_pass.aovs.sr_nearest[aov / 32] >> (aov % 32)) & 1u) != 0)
+        {
+          if (replace_nearest) {
+            float4 value = texelFetch(
+                rp_color_tx, int3(nearest.texel, uni.render_pass.color_len + aov), 0);
+            store_data(texel_film, uni.film.aov_color_id + aov, value, out_color);
+          }
+          continue;
+        }
         float4 aov_accum = float4(0.0f);
 
         for (int i = 0; i < samples_len; i++) {
@@ -1279,6 +1477,18 @@ struct Film {
       }
 
       for (int aov = 0; aov < uni.film.aov_value_len; aov++) {
+        const int slot = uni.film.aov_color_len + aov;
+        if (uni.film.sr_active &&
+            ((uni.render_pass.aovs.sr_nearest[slot / 32] >> (slot % 32)) & 1u) != 0)
+        {
+          if (replace_nearest) {
+            float value =
+                texelFetch(rp_value_tx, int3(nearest.texel, uni.render_pass.value_len + aov), 0).r;
+            imageStoreFast(
+                value_accum_img, int3(texel_film, uni.film.aov_value_id + aov), float4(value));
+          }
+          continue;
+        }
         float aov_accum = 0.0f;
 
         for (int i = 0; i < samples_len; i++) {
@@ -1286,6 +1496,44 @@ struct Film {
           sample_accum(src, 0, uni.render_pass.value_len + aov, rp_value_tx, aov_accum);
         }
         store_value(dst, uni.film.aov_value_id + aov, aov_accum, out_color);
+      }
+      if (uni.film.sr_active && replace_nearest) {
+        store_distance(texel_film, nearest.weight);
+      }
+    }
+
+    if (flag_test(enabled_categories, PASS_CATEGORY_NATIVE_POSTFX)) {
+      for (int output_index = 0; output_index < uni.film.native_postfx_color_len; output_index++) {
+        float4 output_accum = float4(0.0f);
+        int source_layer = uni.render_pass.color_len + uni.render_pass.aovs.color_len +
+                           output_index;
+
+        for (int i = 0; i < samples_len; i++) {
+          FilmSample src = sample_get(i, texel_film);
+          sample_accum(src,
+                       uni.film.native_postfx_color_id + output_index,
+                       source_layer,
+                       rp_color_tx,
+                       output_accum);
+        }
+        store_color(
+            dst, uni.film.native_postfx_color_id + output_index, output_accum, out_color, false);
+      }
+
+      for (int output_index = 0; output_index < uni.film.native_postfx_value_len; output_index++) {
+        float output_accum = 0.0f;
+        int source_layer = uni.render_pass.value_len + uni.render_pass.aovs.value_len +
+                           output_index;
+
+        for (int i = 0; i < samples_len; i++) {
+          FilmSample src = sample_get(i, texel_film);
+          sample_accum(src,
+                       uni.film.native_postfx_value_id + output_index,
+                       source_layer,
+                       rp_value_tx,
+                       output_accum);
+        }
+        store_value(dst, uni.film.native_postfx_value_id + output_index, output_accum, out_color);
       }
     }
 
@@ -1439,6 +1687,38 @@ void accumulate_comp([[resource_table]] Film &film,
   film.process_render_sample(texel_film, out_color, out_depth);
 }
 
+struct CapturePreFX {
+  [[sampler(0)]] sampler2D input_tx;
+  [[sampler(1)]] sampler2D outline_tx;
+  [[sampler(2)]] sampler2D line_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D output_img;
+  [[push_constant]] const bool has_outline;
+  [[push_constant]] const bool has_line;
+};
+
+[[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
+void capture_pre_fx([[resource_table]] CapturePreFX &srt,
+                    [[global_invocation_id]] const uint3 global_id)
+{
+  int2 texel = int2(global_id.xy);
+  if (any(greaterThanEqual(texel, imageSize(srt.output_img)))) {
+    return;
+  }
+  float4 color = texelFetch(srt.input_tx, texel, 0);
+  if (srt.has_outline) {
+    float4 outline = texelFetch(srt.outline_tx, texel, 0);
+    color.rgb = outline.rgb + color.rgb * (1.0f - outline.a);
+    color.a *= 1.0f - outline.a;
+  }
+  if (srt.has_line) {
+    float2 uv = (float2(texel) + 0.5f) / float2(imageSize(srt.output_img));
+    float4 line = textureLod(srt.line_tx, uv, 0.0f);
+    color.rgb = line.rgb + color.rgb * (1.0f - line.a);
+    color.a *= 1.0f - line.a;
+  }
+  imageStoreFast(srt.output_img, texel, color);
+}
+
 /* The combined pass is stored into its own 2D texture with a format of
  * SFLOAT_16_16_16_16. */
 struct ConvertCombined {
@@ -1523,6 +1803,7 @@ PipelineCompute eevee_film_comp_panoramic(eevee::film::accumulate_comp,
                                           eevee::film::FilmConstants{
                                               .use_panoramic = true,
                                           });
+PipelineCompute eevee_film_pre_fx_capture(eevee::film::capture_pre_fx);
 PipelineGraphic eevee_film_frag(eevee::film::fullscreen_vert,
                                 eevee::film::accumulate_or_display_frag,
                                 eevee::film::FilmConstants{

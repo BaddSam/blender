@@ -75,13 +75,24 @@ void GLStorageBuf::init()
 
 void GLStorageBuf::update(const void *data)
 {
+  this->update_sub(0, size_in_bytes_, data);
+}
+
+bool GLStorageBuf::update_sub(size_t offset, size_t size, const void *data)
+{
   if (ssbo_id_ == 0) {
     this->init();
   }
 
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_id_);
-  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, size_in_bytes_, data);
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  if (GLContext::direct_state_access_support) {
+    glNamedBufferSubData(ssbo_id_, offset, size, data);
+  }
+  else {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_id_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, size, data);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  }
+  return true;
 }
 
 /** \} */
@@ -116,7 +127,7 @@ void GLStorageBuf::bind(int slot)
 
 #ifndef NDEBUG
   BLI_assert(slot < 16);
-  GLContext::get()->bound_ssbo_slots |= 1 << slot;
+  GLContext::get()->bound_ssbo_slots |= 1u << slot;
 #endif
 }
 
@@ -133,7 +144,7 @@ void GLStorageBuf::unbind()
   /* NOTE: This only unbinds the last bound slot. */
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot_, 0);
   /* Hope that the context did not change. */
-  GLContext::get()->bound_ssbo_slots &= ~(1 << slot_);
+  GLContext::get()->bound_ssbo_slots &= ~(1u << slot_);
 #endif
   slot_ = 0;
 }

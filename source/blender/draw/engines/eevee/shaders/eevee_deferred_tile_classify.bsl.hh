@@ -35,23 +35,22 @@ void classify_tiles([[resource_table]] const TileClassification &srt,
                     [[frag_stencil_ref, condition(use_stencil_ref_out)]] int &stencil_ref)
 {
   gbuffer::Header header = gbuffer::Header::from_data(frag_in.in_gbuffer_header);
-  int closure_count = int(header.closure_len());
-  int is_transmission = 0;
+  int stencil_bits = int(header.closure_len()) << 4;
   if (header.has_transmission()) {
-    is_transmission = 1 << 2;
+    stencil_bits |= 1 << 6;
   }
 
   if (srt.use_stencil_ref_out) [[static_branch]] {
     /* We have this additional guard in order for test compilation to pass on all platforms. */
 #if defined(GPU_ARB_shader_stencil_export) || defined(GPU_METAL) || defined(GLSL_CPP_STUBS)
-    stencil_ref = closure_count | is_transmission;
+    stencil_ref = stencil_bits;
 #endif
   }
   else {
     /* Instead of setting the stencil at once, we do it (literally) bit by bit.
      * Discard fragments that do not have a number of closure whose bit-pattern
      * overlap the current stencil un-masked bit. */
-    if ((srt.current_bit & (closure_count | is_transmission)) == 0) {
+    if ((srt.current_bit & stencil_bits) == 0) {
       gpu_discard_fragment();
       return;
     }

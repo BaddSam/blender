@@ -977,6 +977,17 @@ struct Preprocessor {
   {
     Vector<TokenAtom> entry_points;
     entry_points.append(lex_.hash("main"));
+    entry_points.append(lex_.hash("nodetree_surface"));
+    entry_points.append(lex_.hash("nodetree_outline_shell_aov"));
+    entry_points.append(lex_.hash("nodetree_volume"));
+    entry_points.append(lex_.hash("nodetree_displacement"));
+    entry_points.append(lex_.hash("nodetree_thickness"));
+    entry_points.append(lex_.hash("nodetree_depth_offset"));
+    entry_points.append(lex_.hash("nodetree_npr"));
+    entry_points.append(lex_.hash("nodetree_filter"));
+    entry_points.append(lex_.hash("nodetree_light_shader"));
+    entry_points.append(lex_.hash("derivative_scale_get"));
+    entry_points.append(lex_.hash("closure_to_rgba"));
 
     out_stream_.optimize(entry_points.as_span());
   }

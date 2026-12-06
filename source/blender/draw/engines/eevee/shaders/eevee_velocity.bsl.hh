@@ -121,6 +121,30 @@ struct CameraVelocity {
     return motion;
   }
 
+  float3 depth_offset_position(float4x4 viewmat,
+                               float4x4 viewinv,
+                               float3 P,
+                               float depth_offset) const
+  {
+    if (abs(depth_offset) <= 1.0e-8f) {
+      return P;
+    }
+    float3 vP = transform_point(viewmat, P);
+    vP.z += depth_offset;
+    return transform_point(viewinv, vP);
+  }
+
+  float4 surface_velocity_depth_offset(float3 P_prv,
+                                       float3 P,
+                                       float3 P_nxt,
+                                       float depth_offset) const
+  {
+    return surface_velocity(
+        depth_offset_position(camera_prev.viewmat, camera_prev.viewinv, P_prv, depth_offset),
+        depth_offset_position(camera_curr.viewmat, camera_curr.viewinv, P, depth_offset),
+        depth_offset_position(camera_next.viewmat, camera_next.viewinv, P_nxt, depth_offset));
+  }
+
   /**
    * Face-local variant of `surface_velocity()`, for `RenderBuffers::vector_tx`. Called from the
    * depth pre-pass with the true \a P_prv/\a P_nxt, and from `resolve_local()`'s static-geometry

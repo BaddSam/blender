@@ -68,11 +68,11 @@ static BaseSocketDeclarationBuilder &declare_existing_output(NodeDeclarationBuil
 {
   if (output->type == SOCK_VECTOR) {
     const int dimensions = output->default_value_typed<bNodeSocketValueVector>()->dimensions;
-    return b.add_output<decl::Vector>(output->identifier_ustr())
+    return b.add_output<decl::Vector>(UString(output->name), output->identifier_ustr())
         .dimensions(dimensions)
         .structure_type(StructureType::Dynamic);
   }
-  return b.add_output(output->type, output->identifier_ustr())
+  return b.add_output(output->type, UString(output->name), output->identifier_ustr())
       .structure_type(StructureType::Dynamic);
 }
 
@@ -90,7 +90,7 @@ static void declare_existing(NodeDeclarationBuilder &b)
 
 /* Declares an output that matches the type of the given pass. */
 static void declare_pass_callback(void *user_data,
-                                  Scene * /*scene*/,
+                                  Scene *scene,
                                   ViewLayer * /*view_layer*/,
                                   const char *pass_name,
                                   int channels_count,
@@ -100,15 +100,31 @@ static void declare_pass_callback(void *user_data,
   NodeDeclarationBuilder &b = *static_cast<NodeDeclarationBuilder *>(user_data);
 
   /* The combined pass is aliased as Image. */
-  const UString name = StringRef(pass_name) == RE_PASSNAME_COMBINED ? "Image"_ustr :
-                                                                      UString(pass_name);
+  UString name = StringRef(pass_name) == RE_PASSNAME_COMBINED ? "Image"_ustr : UString(pass_name);
+  if (StringRef(scene->r.engine) == RE_engine_id_BLENDER_EEVEE) {
+    for (const SceneRenderTexture *render_texture =
+             static_cast<const SceneRenderTexture *>(scene->eevee.render_textures.first_);
+         render_texture;
+         render_texture = render_texture->next)
+    {
+      if (render_texture->enabled && render_texture->camera &&
+          render_texture->use_compositor_output &&
+          BKE_scene_render_texture_pass_name(*render_texture) == pass_name)
+      {
+        name = UString(std::string("RT: ") + render_texture->name);
+        break;
+      }
+    }
+  }
+  const UString identifier = StringRef(pass_name) == RE_PASSNAME_COMBINED ? "Image"_ustr :
+                                                                            UString(pass_name);
   if (socket_type == SOCK_VECTOR) {
-    b.add_output<decl::Vector>(UString(name))
+    b.add_output<decl::Vector>(name, identifier)
         .dimensions(channels_count)
         .structure_type(StructureType::Dynamic);
   }
   else {
-    b.add_output(socket_type, name).structure_type(StructureType::Dynamic);
+    b.add_output(socket_type, name, identifier).structure_type(StructureType::Dynamic);
   }
 
   /* The Alpha pass is generated based on the combined pass. */
@@ -138,7 +154,8 @@ static void declare_extra_passes(NodeDeclarationBuilder &b,
  * exist in the new state. The outputs are set as unavailable, so they are not accessible to the
  * user. This is useful to retain links if the user changed the render engine and thus the passes
  * changed. */
-static void declare_old_linked_outputs(NodeDeclarationBuilder &b)
+static void declare_old_linked_outputs(NodeDeclarationBuilder &b,
+                                       const bool remove_disabled_outline_output)
 {
   Set<UString> added_outputs_identifiers;
   for (const SocketDeclaration *output_declaration : b.declaration().sockets(SOCK_OUT)) {
@@ -149,6 +166,9 @@ static void declare_old_linked_outputs(NodeDeclarationBuilder &b)
   node_tree->ensure_topology_cache();
   for (const bNodeSocket *output : node->output_sockets()) {
     if (added_outputs_identifiers.contains(output->identifier_ustr())) {
+      continue;
+    }
+    if (remove_disabled_outline_output && StringRef(output->identifier) == RE_PASSNAME_OUTLINE) {
       continue;
     }
     if (!output->is_directly_linked()) {
@@ -172,7 +192,8 @@ static void node_declare(NodeDeclarationBuilder &b)
     return;
   }
 
-  BLI_SCOPED_DEFER([&]() { declare_old_linked_outputs(b); });
+  bool remove_disabled_outline_output = false;
+  BLI_SCOPED_DEFER([&]() { declare_old_linked_outputs(b, remove_disabled_outline_output); });
 
   Scene *scene = reinterpret_cast<Scene *>(node->id);
   if (!scene) {
@@ -197,6 +218,10 @@ static void node_declare(NodeDeclarationBuilder &b)
     declare_existing(b);
     return;
   }
+
+  remove_disabled_outline_output = StringRef(scene->r.engine) == RE_engine_id_BLENDER_EEVEE &&
+                                   (view_layer->eevee.render_passes &
+                                    EEVEE_RENDER_PASS_OUTLINE) == 0;
 
   RenderEngine *engine = RE_engine_create(engine_type);
   RE_engine_update_render_passes(engine, scene, view_layer, declare_pass_callback, &b);

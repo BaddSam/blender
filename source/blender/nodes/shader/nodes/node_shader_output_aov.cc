@@ -10,14 +10,8 @@
 #include "node_util.hh"
 
 #include "BLI_hash_c.hh"
-
-#include "RNA_access.hh"
-#include "RNA_prototypes.hh"
-
-#include "BKE_context.hh"
-
-#include "UI_interface_layout.hh"
-#include "UI_resources.hh"
+#include "DEG_depsgraph_query.hh"
+#include "GPU_material.hh"
 
 namespace blender {
 
@@ -29,42 +23,9 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_input<decl::Float>("Value"_ustr).default_value(0.0f).min(0.0f).max(1.0f);
 }
 
-static BIFIconID aov_icon(const ViewLayer *view_layer, PointerRNA *ptr)
-{
-  std::string aov_name = RNA_string_get(ptr, "aov_name");
-  if (aov_name.empty()) {
-    return ICON_RECORD_OFF;
-  }
-
-  const ViewLayerAOV *aov = static_cast<const ViewLayerAOV *>(
-      BLI_findstring(&view_layer->aovs, aov_name.c_str(), offsetof(ViewLayerAOV, name)));
-
-  if (aov) {
-    switch (aov->type) {
-      case AOV_TYPE_COLOR:
-        return ICON_NODE_SOCKET_RGBA;
-      case AOV_TYPE_VALUE:
-        return ICON_NODE_SOCKET_FLOAT;
-    }
-  }
-
-  return ICON_RECORD_OFF;
-}
-
 static void node_shader_buts_output_aov(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
-  Scene *scene = CTX_data_scene(C);
-  ViewLayer *view_layer = CTX_data_view_layer(C);
-
-  if (scene && view_layer) {
-    PointerRNA view_layer_rna_ptr = RNA_pointer_create_id_subdata(
-        scene->id, RNA_ViewLayer, view_layer);
-    layout.prop_search(
-        ptr, "aov_name", &view_layer_rna_ptr, "aovs", "", aov_icon(view_layer, ptr));
-  }
-  else {
-    layout.prop(ptr, "aov_name", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
-  }
+  draw_aov_name_search(layout, C, ptr);
 }
 
 static void node_shader_init_output_aov(bNodeTree * /*ntree*/, bNode *node)
@@ -89,17 +50,22 @@ static int node_shader_gpu_output_aov(GPUMaterial *mat,
   GPUNodeLink *hash_link = GPU_constant(reinterpret_cast<float *>(&hash));
 
   GPU_material_flag_set(mat, GPU_MATFLAG_AOV | GPU_MATFLAG_OBJECT_INFO);
-  GPU_stack_link(mat,
-                 node,
-                 "node_output_aov",
-                 in,
-                 out,
-                 hash_link,
-                 GPU_kernel_globals(),
-                 GPU_shading_data(),
-                 &outlink);
+  Material *material = GPU_material_get_material(mat);
+  const ID *source = material ? DEG_get_original_id(&material->id) : nullptr;
+  const uint32_t identity = source ? source->session_uid : 0;
+  const float material_tag[3] = {
+      float(identity & 2047u), float((identity >> 11u) & 2047u), float(identity >> 22u)};
+  /* Keep per-material identity in the uniform buffer, so otherwise identical
+   * AOV materials can still share their compiled shader. */
+  GPU_stack_link(
+      mat, node, "node_output_aov", in, out, hash_link, GPU_uniform(material_tag), GPU_kernel_globals(), GPU_shading_data(), &outlink);
   GPU_material_add_output_link_aov(mat, outlink, hash);
   return true;
+}
+
+static bool node_add_ui_poll(const bContext *C)
+{
+  return !filter_eevee_shader_nodes_poll(C);
 }
 
 }  // namespace nodes::node_shader_output_aov_cc
@@ -121,6 +87,7 @@ void register_node_type_sh_output_aov()
   ntype.declare = file_ns::node_declare;
   ntype.draw_buttons = file_ns::node_shader_buts_output_aov;
   ntype.initfunc = file_ns::node_shader_init_output_aov;
+  ntype.add_ui_poll = file_ns::node_add_ui_poll;
   bke::node_type_storage(ntype,
                          "NodeShaderOutputAOV",
                          node_free_standard_storage<NodeShaderOutputAOV>,

@@ -58,6 +58,19 @@ enum eImbFileType : int8_t;
 
 namespace bke {
 
+struct ImageRuntimeGPUTexture3DLutStrip {
+  ImageRuntimeGPUTexture3DLutStrip *next = nullptr;
+  ImageRuntimeGPUTexture3DLutStrip *prev = nullptr;
+  gpu::Texture *texture = nullptr;
+  /* Hold the source to distinguish new frames/buffers from reused addresses. */
+  ImBuf *source = nullptr;
+  int64_t changeset_id = -1;
+  int width = 0;
+  int height = 0;
+  int depth = 0;
+  bool is_cube = false;
+};
+
 struct ImageRuntime {
   /* Mutex used to guarantee thread-safe access to the cached ImBuf of the corresponding image ID.
    */
@@ -65,6 +78,7 @@ struct ImageRuntime {
 
   ImBufCache *cache = nullptr;
 
+  ListBaseT<ImageRuntimeGPUTexture3DLutStrip> gputextures_3d_lut_strip = {nullptr, nullptr};
   /* The image's current update count. See deg::set_id_update_count for more information. */
   uint64_t update_count = 0;
 
@@ -594,6 +608,9 @@ void BKE_image_buf_fill_checker_color(unsigned char *rect,
 /* Image modifications */
 
 bool BKE_image_is_dirty(Image *image);
+
+/** Content revision of cached buffers without loading pixels or consuming changes. */
+uint64_t BKE_image_partial_update_revision(Image *image);
 bool BKE_image_buffer_format_writable(ImBuf *ibuf);
 
 bool BKE_image_is_dirty_writable(Image *image, bool *r_is_writable);

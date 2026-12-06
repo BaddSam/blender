@@ -110,6 +110,8 @@
 
 namespace blender {
 
+extern "C" char build_hash[];
+
 static void wm_window_csd_title_redraw_tag(wmWindowManager *wm, wmWindow *win);
 
 /* The global to talk to GHOST. */
@@ -578,6 +580,15 @@ static void wm_window_title_project_append(fmt::memory_buffer &win_title)
  * \param win_title: The title text is appended, the inline buffer avoids allocating in practice.
  * The text is *not* null terminated, callers that need a C string must terminate it.
  */
+static std::string wm_window_npr_port_label()
+{
+  if (build_hash[0] != '\0') {
+    return fmt::format("NPR Port [{}]", build_hash);
+  }
+
+  return "NPR Port";
+}
+
 static void wm_window_title_text(wmWindowManager *wm,
                                  wmWindow *win,
                                  std::optional<FunctionRef<void(const char *)>> window_filepath_fn,
@@ -692,6 +703,8 @@ static void wm_window_title_text(wmWindowManager *wm,
 
   win_title.append(StringRef(" — Blender "));
   win_title.append(StringRef(BKE_blender_version_string()));
+  win_title.append(StringRef(" "));
+  win_title.append(StringRef(wm_window_npr_port_label()));
 }
 
 static void wm_window_title_state_refresh(wmWindowManager *wm, wmWindow *win)

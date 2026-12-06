@@ -75,12 +75,21 @@ class Film {
 
   /** Incoming combined buffer with post FX applied (motion blur + depth of field). */
   gpu::Texture *combined_final_tx_ = nullptr;
+  gpu::Texture *history_display_tx_ = nullptr;
+  gpu::Texture *outline_resolved_input_tx_ = nullptr;
+  bool32_t use_outline_in_combined_ = false;
+  bool32_t has_outline_input_ = false;
+  int outline_id_ = -1;
+  int nr_mask_id_ = -1;
+  ViewLayerAOV *nr_mask_aov_ = nullptr;
+  std::string nr_mask_signature_;
 
   /** Are we using the compute shader/pipeline. */
   bool use_compute_ = false;
 
   /** Copy of v3d->shading properties used to detect viewport settings update. */
   eViewLayerEEVEEPassType ui_render_pass_ = eViewLayerEEVEEPassType(0);
+  int ui_stencil_preview_source_ = -1;
   std::string ui_aov_name_;
 
   /**
@@ -95,8 +104,14 @@ class Film {
   Texture cryptomatte_tx_;
   /** Combined "Color" buffer. Double buffered to allow re-projection. */
   SwapChain<Texture, 2> combined_tx_;
+  /** Final public Combined result for display and pass access. */
+  Texture combined_output_tx_ = {"combined_output_tx"};
   /** Weight buffers. Double buffered to allow updating it during accumulation. */
   SwapChain<Texture, 2> weight_tx_;
+  Texture dummy_outline_tx_ = {"dummy_outline_tx"};
+  /** Main-view input only; never allocated for Render Texture/probe captures. */
+  Texture pre_fx_input_tx_ = {"pre_fx_input"};
+  gpu::Texture *pre_fx_sample_tx_ = nullptr;
   /** Denoising depth accumulation texture. Separated because using a different format. */
   Texture denoising_depth_tx_;
 
@@ -112,9 +127,12 @@ class Film {
   /* Store the pass types needed by the viewport compositor separately, because some passes might
    * be enabled but not used by the viewport compositor, so they needn't be written. */
   eViewLayerEEVEEPassType viewport_compositor_enabled_passes_ = eViewLayerEEVEEPassType(0);
+  bool pre_fx_compositor_requested_ = false;
+  bool pre_fx_alias_combined_ = false;
   PassCategory enabled_categories_ = PassCategory(0);
   bool use_reprojection_ = false;
   bool is_valid_render_extent_ = true;
+  uint64_t native_postfx_outputs_hash_ = 0;
   /** Cached value for `render_extent_get`, to avoid computing on every call. */
   int2 render_extent_shading_view_ = int2(-1);
 
@@ -125,6 +143,11 @@ class Film {
   void init(const int2 &full_extent, const rcti *output_rect);
 
   void sync();
+  bool pre_fx_needs_capture() const
+  {
+    return data_.pre_fx_id != -1;
+  }
+  void capture_pre_fx(View &view, gpu::Texture *input_tx, gpu::Texture *outline_tx);
   void end_sync();
 
   const FilmData &get_data()
@@ -133,19 +156,26 @@ class Film {
   }
 
   /** Accumulate the newly rendered sample contained in #RenderBuffers and blit to display. */
-  void accumulate(View &view, gpu::Texture *combined_final_tx);
+  void accumulate(View &view,
+                  gpu::Texture *combined_final_tx,
+                  gpu::Texture *outline_raw_tx,
+                  gpu::Texture *outline_combined_tx);
 
   /** Sort and normalize cryptomatte samples. */
   void cryptomatte_sort();
 
   /** Blit to display. No rendered sample needed. */
   void display();
+  gpu::Texture *process_dlss(View &view, Instance &guides);
+  bool dlss_mask_valid();
 
   float *read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset);
   float *read_aov(ViewLayerAOV *aov);
+  float *read_native_postfx_output(ViewLayerNativePostFXOutput *output);
 
   gpu::Texture *get_pass_texture(eViewLayerEEVEEPassType pass_type, int layer_offset);
   gpu::Texture *get_aov_texture(ViewLayerAOV *aov);
+  gpu::Texture *get_native_postfx_output_texture(ViewLayerNativePostFXOutput *output);
 
   void write_viewport_compositor_passes();
 
@@ -203,6 +233,16 @@ class Film {
     return data_.scaling_factor;
   }
 
+  float2 render_ratio_get() const
+  {
+    return data_.sr_active ? data_.sr_render_ratio : float2(1.0f / data_.scaling_factor);
+  }
+
+  void discard_history()
+  {
+    data_.use_history = false;
+  }
+
   float2 pixel_jitter_get() const;
 
   float background_opacity_get() const
@@ -211,6 +251,12 @@ class Film {
   }
 
   eViewLayerEEVEEPassType enabled_passes_get() const;
+  eViewLayerEEVEEPassType render_buffer_passes_get() const;
+  /** Only passes with Film accumulation textures, excluding internal render dependencies. */
+  eViewLayerEEVEEPassType output_passes_get() const
+  {
+    return enabled_passes_;
+  }
   int cryptomatte_layer_len_get() const;
 
   /** WARNING: Film and RenderBuffers use different storage types for AO and Shadow. */
@@ -238,7 +284,9 @@ class Film {
            !ELEM(pass_type,
                  EEVEE_RENDER_PASS_COMBINED,
                  EEVEE_RENDER_PASS_VECTOR,
-                 EEVEE_RENDER_PASS_TRANSPARENT);
+                 EEVEE_RENDER_PASS_TRANSPARENT,
+                 EEVEE_RENDER_PASS_OUTLINE,
+                 EEVEE_RENDER_PASS_PRE_FX);
   }
 
   /* Returns layer offset in the accumulation texture. -1 if the pass is not enabled. */
@@ -247,6 +295,8 @@ class Film {
     switch (pass_type) {
       case EEVEE_RENDER_PASS_COMBINED:
         return data_.combined_id;
+      case EEVEE_RENDER_PASS_PRE_FX:
+        return data_.pre_fx_id;
       case EEVEE_RENDER_PASS_DEPTH:
         return data_.depth_id;
       case EEVEE_RENDER_PASS_MIST:
@@ -277,6 +327,8 @@ class Film {
         return data_.ambient_occlusion_id;
       case EEVEE_RENDER_PASS_TRANSPARENT:
         return data_.transparent_id;
+      case EEVEE_RENDER_PASS_OUTLINE:
+        return outline_id_;
       case EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT:
         return data_.cryptomatte_object_id;
       case EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET:
@@ -316,6 +368,9 @@ class Film {
     };
 
     switch (pass_type) {
+      case EEVEE_RENDER_PASS_PRE_FX:
+        result.append("Pre-FX");
+        break;
       case EEVEE_RENDER_PASS_COMBINED:
         result.append(RE_PASSNAME_COMBINED);
         break;
@@ -363,6 +418,9 @@ class Film {
         break;
       case EEVEE_RENDER_PASS_TRANSPARENT:
         result.append(RE_PASSNAME_TRANSPARENT);
+        break;
+      case EEVEE_RENDER_PASS_OUTLINE:
+        result.append(RE_PASSNAME_OUTLINE);
         break;
       case EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT:
         build_cryptomatte_passes(RE_PASSNAME_CRYPTOMATTE_OBJECT);

@@ -85,6 +85,7 @@ set(SRC
   intern/geometry_nodes_foreach_geometry_element_zone.cc
   intern/geometry_nodes_gizmos.cc
   intern/geometry_nodes_lazy_function.cc
+  intern/filter_graph.cc
   intern/geometry_nodes_physics_bundles.cc
   intern/geometry_nodes_repeat_zone.cc
   intern/geometry_nodes_srna.cc
@@ -106,6 +107,7 @@ set(SRC
   intern/partial_eval.cc
   intern/scene_compositor_effect_inputs_srna.cc
   intern/shader_nodes_inline.cc
+  intern/shader_light_nodes.cc
   intern/socket_items_name_util.cc
   intern/socket_search_link.cc
   intern/socket_usage_inference.cc
@@ -128,6 +130,7 @@ set(SRC
   NOD_defaults.hh
   NOD_dependencies.hh
   NOD_eval_log.hh
+  NOD_filter_graph.hh
   NOD_geometry.hh
   NOD_geometry_exec.hh
   NOD_geometry_nodes_bundle.hh
@@ -159,10 +162,13 @@ set(SRC
   NOD_node_in_compute_context.hh
   NOD_nodes_srna.hh
   NOD_partial_eval.hh
+  NOD_principled_npr.hh
   NOD_register.hh
   NOD_rna_define.hh
   NOD_scene_compositor_effect_inputs_srna.hh
   NOD_shader.h
+  NOD_shader_glsl_bundle.hh
+  NOD_shader_light_nodes.hh
   NOD_shader_nodes_inline.hh
   NOD_shader_nodes_multi_function.hh
   NOD_socket.hh

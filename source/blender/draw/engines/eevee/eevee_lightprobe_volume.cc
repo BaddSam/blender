@@ -310,6 +310,9 @@ void VolumeProbeModule::set_view(View & /*view*/)
   /* Upload data for each grid that need to be inserted in the atlas.
    * Upload by order of dependency. */
   /* Start at world index to not load any other grid (+1 because we decrement at loop start). */
+  int updated_grid_count = 0;
+  int max_grid_resolution = 0;
+  double estimated_grid_work = 0.0;
   int grid_start_index = grid_loaded.size() + 1;
   for (auto it = grid_loaded.rbegin(); it != grid_loaded.rend(); ++it) {
     grid_start_index--;
@@ -332,6 +335,10 @@ void VolumeProbeModule::set_view(View & /*view*/)
 
     eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
     int3 grid_size = int3(cache->size);
+    updated_grid_count++;
+    max_grid_resolution = max_ii(max_grid_resolution, math::reduce_max(grid_size));
+    estimated_grid_work += double(grid_size.x) * double(grid_size.y) * double(grid_size.z) /
+                           1000000.0;
     if (cache->baking.L0) {
       irradiance_a_tx.ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
                                 grid_size,
@@ -488,6 +495,14 @@ void VolumeProbeModule::set_view(View & /*view*/)
     irradiance_c_tx.free();
     irradiance_d_tx.free();
   }
+
+  inst_.light_probes.probe_cost_accumulate("Volume Probes",
+                                           "VOLUME",
+                                           updated_grid_count,
+                                           inst_.light_probes.volume_probe_count(),
+                                           0,
+                                           max_grid_resolution,
+                                           estimated_grid_work);
 
   do_update_world_ = false;
 }
@@ -786,6 +801,7 @@ void IrradianceBake::sync()
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.lights);
+    inst_.lights.bind_surfel_light_shader_resources(pass);
     pass.bind_resources(inst_.shadows);
     /* Sync with the surfel creation stage. */
     pass.barrier(GPU_BARRIER_SHADER_STORAGE);
@@ -1248,6 +1264,9 @@ void IrradianceBake::surfels_lights_eval()
   inst_.uniform_data.data.push_update();
   inst_.lights.set_view(view_z_, grid_pixel_extent_.xy());
   inst_.shadows.render(view_z_, grid_pixel_extent_.xy());
+  inst_.lights.eval_uniform_light_shaders(view_z_);
+  inst_.lights.eval_surfel_light_shaders(
+      view_z_, surfels_buf_, capture_info_buf_, capture_info_buf_.surfel_len);
   if (GPU_type_matches(GPU_DEVICE_ANY, GPU_OS_MAC, GPU_DRIVER_ANY)) {
     /* There seems to be a synchronization issue with shadow rendering pass. If not waiting, the
      * surfels are lit without shadows. Waiting for sync here shouldn't be a huge bottleneck

@@ -117,15 +117,28 @@ void VKCommandBuilder::groups_init(const VKRenderGraph &render_graph,
 {
   group_nodes_.clear();
   IndexRange nodes_range = node_handles.index_range();
+  bool in_rendering_scope = false;
+  const auto is_groupable = [&](VKNodeType type) {
+    return node_type_is_rendering(type) || (in_rendering_scope && type == VKNodeType::WRITE_TIMESTAMP);
+  };
   while (!nodes_range.is_empty()) {
     IndexRange node_group = nodes_range.slice(0, 1);
     NodeHandle node_handle = node_handles[nodes_range.first()];
     const VKRenderGraphNode &node = render_graph.nodes_[node_handle];
-    while (node_type_is_rendering(node.type) && node_group.size() < nodes_range.size()) {
+    if (node.type == VKNodeType::BEGIN_RENDERING) {
+      in_rendering_scope = true;
+    }
+    else if (node.type == VKNodeType::END_RENDERING) {
+      in_rendering_scope = false;
+    }
+    while (is_groupable(node.type) && node_group.size() < nodes_range.size()) {
       NodeHandle node_handle = node_handles[nodes_range[node_group.size()]];
       const VKRenderGraphNode &node = render_graph.nodes_[node_handle];
-      if (!node_type_is_rendering(node.type) || node.type == VKNodeType::BEGIN_RENDERING) {
+      if (!is_groupable(node.type) || node.type == VKNodeType::BEGIN_RENDERING) {
         break;
+      }
+      if (node.type == VKNodeType::END_RENDERING) {
+        in_rendering_scope = false;
       }
       node_group = nodes_range.slice(0, node_group.size() + 1);
     }
@@ -224,8 +237,6 @@ void VKCommandBuilder::groups_extract_barriers(VKRenderGraph &render_graph,
 
       else if (node.type == VKNodeType::END_RENDERING) {
         /* End rendering scope. */
-        BLI_assert(rendering_active);
-
         /* Save rendering scope handle for resource state update below. */
         const NodeHandle end_rendering_scope = rendering_scope;
         rendering_scope = 0;
@@ -274,7 +285,8 @@ void VKCommandBuilder::groups_extract_barriers(VKRenderGraph &render_graph,
         }
       }
 
-      else if (rendering_active && !node_type_is_within_rendering(node.type)) {
+      else if (rendering_active && !node_type_is_within_rendering(node.type) &&
+               node.type != VKNodeType::WRITE_TIMESTAMP) {
         /* Suspend active rendering scope. */
         rendering_active = false;
 
@@ -487,6 +499,9 @@ void VKCommandBuilder::groups_build_commands(VKRenderGraph &render_graph,
       }
 
       else if (node.type == VKNodeType::END_RENDERING) {
+        if (!rendering_active) {
+          continue;
+        }
         rendering_active = false;
       }
       else if (node_type_is_within_rendering(node.type)) {
@@ -819,6 +834,40 @@ void VKCommandBuilder::add_image_barriers(VKRenderGraph &render_graph,
   const ImageLinkFilter outside_filter = rendering_active ? ImageLinkFilter::OUTSIDE_RENDERING :
                                                             ImageLinkFilter::ALL;
   r_barrier.image_memory_barriers = IndexRange(vk_image_memory_barriers_.size(), 0);
+  const VKRenderGraphNode &node = render_graph.nodes_[node_handle];
+  if (node.type == VKNodeType::SYNCHRONIZATION &&
+      node.synchronization.src_queue_family != VK_QUEUE_FAMILY_IGNORED)
+  {
+    /* Imported D3D12 resources cross the API boundary in GENERAL layout. The
+     * external fence orders execution; this barrier transfers memory ownership.
+     * Keep the tracker in GENERAL so the first sample cannot discard NR output
+     * with an UNDEFINED transition. Imported images have one mip and one layer. */
+    const bool acquire = node.synchronization.src_queue_family == VK_QUEUE_FAMILY_EXTERNAL;
+    for (const VKRenderGraphImage &link : render_graph.linked_images(node_handle)) {
+      VKResourceStateTracker::Resource &resource = render_graph.resources_.get_image_resource(
+          link.resource.handle);
+      VKResourceBarrierState &state = resource.barrier_state;
+      vk_image_memory_barriers_.append({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        acquire ? VkAccessFlags(0) : state.vk_access,
+                                        acquire ? VkAccessFlags(VK_ACCESS_MEMORY_READ_BIT |
+                                                                VK_ACCESS_MEMORY_WRITE_BIT) : 0,
+                                        acquire ? VK_IMAGE_LAYOUT_GENERAL : state.image_layout,
+                                        VK_IMAGE_LAYOUT_GENERAL,
+                                        node.synchronization.src_queue_family,
+                                        node.synchronization.dst_queue_family,
+                                        resource.image.vk_image,
+                                        {link.vk_image_aspect, 0, 1, 0, 1}});
+      state.image_layout = VK_IMAGE_LAYOUT_GENERAL;
+      state.vk_access = acquire ? VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_NONE;
+      state.vk_pipeline_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    r_barrier.src_stage_mask |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    r_barrier.dst_stage_mask |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    r_barrier.image_memory_barriers = r_barrier.image_memory_barriers.with_new_end(
+        vk_image_memory_barriers_.size());
+    return;
+  }
   add_image_read_barriers(
       render_graph, node_handle, node_stages, image_tracker, outside_filter, r_barrier);
   add_image_write_barriers(

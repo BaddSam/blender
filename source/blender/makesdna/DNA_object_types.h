@@ -443,7 +443,10 @@ struct LightLinkingRuntime {
    * assigned zero. */
   uint8_t blocker_shadow_set = 0;
 
-  uint8_t _pad[6] = {};
+  /* For receiver objects: whether Eevee environment / light-probe lighting is disabled. */
+  uint8_t world_environment_disabled = 0;
+
+  uint8_t _pad[5] = {};
 };
 
 struct LightLinking {
@@ -600,8 +603,14 @@ struct Object {
 
   /** Custom index, for render-passes. */
   short index = 0;
+  /** The refraction layer this object is rendered in, for EEVEE. */
+  short refraction_layer_index = 0;
   /** Current deformation group, NOTE: index starts at 1. */
   DNA_DEPRECATED unsigned short actdef = 0;
+  /** Current face map, NOTE: index starts at 1. */
+  /** Opt this object's Forward surfaces into NPR refraction background layers. */
+  char use_npr_refraction_background = false;
+  char _pad2[1] = {};
   /** Object color (in most cases the material color is used for drawing). */
   float color[4] = {1, 1, 1, 1};
 
@@ -616,7 +625,7 @@ struct Object {
   /** Flag for pinning. */
   eObject_ShapeFlag shapeflag = {};
 
-  char _pad3[3] = {};
+  char _pad3[7] = {};
 
   /** Object constraints. */
   ListBaseT<bConstraint> constraints = {nullptr, nullptr};

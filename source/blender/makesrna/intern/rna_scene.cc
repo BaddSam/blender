@@ -7,7 +7,9 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
 
 #include "DNA_curve_types.h"
 #include "DNA_layer_types.h"
@@ -16,6 +18,7 @@
 #include "DNA_view3d_types.h"
 
 #include "IMB_colormanagement.hh"
+#include "GPU_capabilities.hh"
 
 #include "MOV_enums.hh"
 
@@ -24,7 +27,9 @@
 
 #include "BLT_translation.hh"
 
+#include "BKE_main_invariants.hh"
 #include "BKE_paint.hh"
+#include "BKE_scene_runtime.hh"
 
 #include "ED_object.hh"
 #include "ED_sequencer.hh"
@@ -589,6 +594,34 @@ static const EnumPropertyItem rna_enum_view_layer_aov_type_items[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+static const EnumPropertyItem rna_enum_view_layer_native_postfx_source_items[] = {
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH, "DEPTH", 0, "Depth", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL, "NORMAL", 0, "Normal", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION, "POSITION", 0, "Position", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR, "VECTOR", 0, "Vector", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT, "DIFFUSE_LIGHT", 0, "Diffuse Light", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR, "DIFFUSE_COLOR", 0, "Diffuse Color", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT,
+     "SPECULAR_LIGHT",
+     0,
+     "Specular Light",
+     ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR,
+     "SPECULAR_COLOR",
+     0,
+     "Specular Color",
+     ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT, "VOLUME_LIGHT", 0, "Volume Light", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION, "EMISSION", 0, "Emission", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT, "ENVIRONMENT", 0, "Environment", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW, "SHADOW", 0, "Shadow", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO, "AO", 0, "Ambient Occlusion", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT, "TRANSPARENT", 0, "Transparent", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV, "AOV", 0, "Shader AOV", ""},
+    {VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE, "OUTLINE", 0, "Outline", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 const EnumPropertyItem rna_enum_transform_pivot_full_items[] = {
     {V3D_AROUND_CENTER_BOUNDS,
      "BOUNDING_BOX_CENTER",
@@ -716,6 +749,13 @@ static const EnumPropertyItem eevee_resolution_scale_items[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+static const EnumPropertyItem eevee_gi_spatial_sample_items[] = {
+    {RAYTRACE_EEVEE_GI_SPATIAL_8, "8", 0, "8", "8 diffuse GI rays per gather point"},
+    {RAYTRACE_EEVEE_GI_SPATIAL_16, "16", 0, "16", "16 diffuse GI rays per gather point"},
+    {RAYTRACE_EEVEE_GI_SPATIAL_32, "32", 0, "32", "32 diffuse GI rays per gather point"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 }  // namespace blender
 
 #ifdef RNA_RUNTIME
@@ -733,6 +773,7 @@ static const EnumPropertyItem eevee_resolution_scale_items[] = {
 #  include "DNA_color_types.h"
 #  include "DNA_grease_pencil_types.h"
 #  include "DNA_linestyle_types.h"
+#  include "DNA_material_types.h"
 #  include "DNA_mesh_types.h"
 #  include "DNA_node_types.h"
 #  include "DNA_object_types.h"
@@ -775,6 +816,7 @@ static const EnumPropertyItem eevee_resolution_scale_items[] = {
 
 #  include "NOD_composite.hh"
 #  include "NOD_compositor_file_output.hh"
+#  include "NOD_filter_graph.hh"
 #  include "NOD_nodes_srna.hh"
 
 #  include "ED_grease_pencil.hh"
@@ -1316,6 +1358,58 @@ void rna_Scene_compositing_node_group_update(Main *bmain, Scene * /*scene*/, Poi
   }
 }
 
+static bool rna_Scene_eevee_filter_graph_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  bNodeTree *ntree = static_cast<bNodeTree *>(value.data);
+  return ntree != nullptr && ntree->type == NTREE_EEVEE_FILTER_GRAPH;
+}
+
+static void rna_Scene_eevee_filter_graph_set(PointerRNA *ptr,
+                                             const PointerRNA value,
+                                             ReportList *reports)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  bNodeTree *ntree = static_cast<bNodeTree *>(value.data);
+  if (ntree && ntree->type != NTREE_EEVEE_FILTER_GRAPH) {
+    BKE_reportf(
+        reports, RPT_ERROR, "Node tree '%s' is not an Eevee filter graph.", ntree->id.name + 2);
+    return;
+  }
+  if (eevee->filter_graph) {
+    id_us_min(&eevee->filter_graph->id);
+  }
+  eevee->filter_graph = ntree;
+  if (eevee->filter_graph) {
+    id_us_plus(&eevee->filter_graph->id);
+  }
+}
+
+static bool rna_Scene_geometry_line_tree_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  bNodeTree *ntree = static_cast<bNodeTree *>(value.data);
+  return ntree != nullptr && ntree->type == NTREE_NPR_LINE;
+}
+
+static void rna_Scene_geometry_line_tree_set(PointerRNA *ptr,
+                                             const PointerRNA value,
+                                             ReportList *reports)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  bNodeTree *ntree = static_cast<bNodeTree *>(value.data);
+  if (ntree && ntree->type != NTREE_NPR_LINE) {
+    BKE_reportf(
+        reports, RPT_ERROR, "Node tree '%s' is not a geometry line graph.", ntree->id.name + 2);
+    return;
+  }
+  if (eevee->geometry_line_tree) {
+    id_us_min(&eevee->geometry_line_tree->id);
+  }
+  eevee->geometry_line_tree = ntree;
+  if (eevee->geometry_line_tree) {
+    id_us_plus(&eevee->geometry_line_tree->id);
+  }
+}
+
 static std::optional<std::string> rna_SceneEEVEE_path(const PointerRNA * /*ptr*/)
 {
   return "eevee";
@@ -1324,6 +1418,30 @@ static std::optional<std::string> rna_SceneEEVEE_path(const PointerRNA * /*ptr*/
 static std::optional<std::string> rna_RaytraceEEVEE_path(const PointerRNA * /*ptr*/)
 {
   return "eevee.ray_tracing_options";
+}
+
+static int rna_RaytraceEEVEE_gi_spatial_samples_sanitize(const int value)
+{
+  switch (value) {
+    case RAYTRACE_EEVEE_GI_SPATIAL_8:
+    case RAYTRACE_EEVEE_GI_SPATIAL_16:
+    case RAYTRACE_EEVEE_GI_SPATIAL_32:
+      return value;
+    default:
+      return RAYTRACE_EEVEE_GI_SPATIAL_8;
+  }
+}
+
+static int rna_RaytraceEEVEE_gi_spatial_samples_get(PointerRNA *ptr)
+{
+  const RaytraceEEVEE *options = static_cast<const RaytraceEEVEE *>(ptr->data);
+  return rna_RaytraceEEVEE_gi_spatial_samples_sanitize(options->gi_spatial_samples);
+}
+
+static void rna_RaytraceEEVEE_gi_spatial_samples_set(PointerRNA *ptr, int value)
+{
+  RaytraceEEVEE *options = static_cast<RaytraceEEVEE *>(ptr->data);
+  options->gi_spatial_samples = rna_RaytraceEEVEE_gi_spatial_samples_sanitize(value);
 }
 
 static std::optional<std::string> rna_SceneGpencil_path(const PointerRNA * /*ptr*/)
@@ -1792,6 +1910,227 @@ static void rna_SceneRender_file_ext_get(PointerRNA *ptr, char *value)
   strcpy(value, ext_num ? ext_array[0] : "");
 }
 
+enum class SceneEEVEEPerformanceString {
+  FrameHistory,
+  LatestFrame,
+  ViewportSummary,
+  ViewportReport,
+  RenderReport,
+  Dlss5ViewportStatus,
+  Dlss5RenderStatus,
+  DlssSrViewportStatus,
+  DlssSrRenderStatus,
+};
+
+static std::string rna_SceneEEVEE_performance_string(
+    const PointerRNA *ptr, const SceneEEVEEPerformanceString which)
+{
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  if (scene == nullptr || scene->runtime == nullptr) {
+    return {};
+  }
+
+  switch (which) {
+    case SceneEEVEEPerformanceString::FrameHistory:
+    case SceneEEVEEPerformanceString::LatestFrame:
+      return scene->runtime->eevee_performance.frame_history_json(which == SceneEEVEEPerformanceString::LatestFrame);
+    case SceneEEVEEPerformanceString::DlssSrViewportStatus:
+    case SceneEEVEEPerformanceString::DlssSrRenderStatus: {
+      const bool viewport = which == SceneEEVEEPerformanceString::DlssSrViewportStatus;
+      if ((viewport ? scene->eevee.dlss_sr_viewport_quality :
+                      scene->eevee.dlss_sr_render_quality) == SCE_EEVEE_DLSS_SR_OFF)
+      {
+        return "Disabled";
+      }
+      const std::string status = scene->runtime->eevee_performance.dlss_sr_status_get(viewport);
+      return status.empty() ? "Waiting for EEVEE output" : status;
+    }
+    case SceneEEVEEPerformanceString::ViewportSummary:
+      return scene->runtime->eevee_performance.viewport_summary_get();
+    case SceneEEVEEPerformanceString::ViewportReport:
+      return scene->runtime->eevee_performance.viewport_report_get();
+    case SceneEEVEEPerformanceString::RenderReport:
+      return scene->runtime->eevee_performance.render_report_get();
+    case SceneEEVEEPerformanceString::Dlss5ViewportStatus:
+    case SceneEEVEEPerformanceString::Dlss5RenderStatus:
+      if (scene->eevee.dlss5_mode != SCE_EEVEE_DLSSNR) { return "Disabled"; }
+      if (scene->eevee.dlss5_intensity == 0.0f) { return "Bypassed (Intensity 0)"; }
+      {
+        const std::string status = scene->runtime->eevee_performance.dlss5_status_get(
+            which == SceneEEVEEPerformanceString::Dlss5ViewportStatus);
+        return status.empty() ? "Waiting for EEVEE output" : status;
+      }
+  }
+
+  return {};
+}
+
+struct RnaEeveePerformanceStringPin {
+  const Scene *scene = nullptr;
+  std::string text;
+  bool valid = false;
+};
+
+static thread_local std::array<RnaEeveePerformanceStringPin, 9> rna_eevee_performance_pins;
+
+static std::string rna_SceneEEVEE_performance_string_pinned(
+    const PointerRNA *ptr, const SceneEEVEEPerformanceString which)
+{
+  const int index = int(which);
+  RnaEeveePerformanceStringPin &pin = rna_eevee_performance_pins[index];
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  if (pin.valid && pin.scene == scene) {
+    pin.valid = false;
+    return pin.text;
+  }
+  return rna_SceneEEVEE_performance_string(ptr, which);
+}
+
+static int rna_SceneEEVEE_performance_string_length(
+    PointerRNA *ptr, const SceneEEVEEPerformanceString which)
+{
+  const int index = int(which);
+  RnaEeveePerformanceStringPin &pin = rna_eevee_performance_pins[index];
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  /* RNA's C API may call length() first and then call get() with the caller's buffer. Keep the
+   * exact value pinned across the second internal length() call so a worker-thread publication
+   * cannot make get() copy a longer string into a buffer sized for the old value. */
+  if (!pin.valid || pin.scene != scene) {
+    pin.scene = scene;
+    pin.text = rna_SceneEEVEE_performance_string(ptr, which);
+    pin.valid = true;
+  }
+  return int(pin.text.size());
+}
+
+static void rna_eevee_history_get(PointerRNA *ptr, char *value)
+{
+  const auto text = rna_SceneEEVEE_performance_string_pinned(ptr, SceneEEVEEPerformanceString::FrameHistory);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+static int rna_eevee_history_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(ptr, SceneEEVEEPerformanceString::FrameHistory);
+}
+static void rna_eevee_latest_get(PointerRNA *ptr, char *value)
+{
+  const auto text = rna_SceneEEVEE_performance_string_pinned(ptr, SceneEEVEEPerformanceString::LatestFrame);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+static int rna_eevee_latest_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(ptr, SceneEEVEEPerformanceString::LatestFrame);
+}
+
+static void rna_SceneEEVEE_performance_profiler_viewport_summary_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::ViewportSummary);
+  if (value != nullptr) {
+    memcpy(value, text.c_str(), text.size() + 1);
+  }
+}
+
+static int rna_SceneEEVEE_performance_profiler_viewport_summary_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::ViewportSummary);
+}
+
+static void rna_SceneEEVEE_performance_profiler_viewport_report_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::ViewportReport);
+  if (value != nullptr) {
+    memcpy(value, text.c_str(), text.size() + 1);
+  }
+}
+
+static int rna_SceneEEVEE_performance_profiler_viewport_report_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::ViewportReport);
+}
+
+static void rna_SceneEEVEE_performance_profiler_render_report_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::RenderReport);
+  if (value != nullptr) {
+    memcpy(value, text.c_str(), text.size() + 1);
+  }
+}
+
+static int rna_SceneEEVEE_performance_profiler_render_report_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::RenderReport);
+}
+
+static void rna_SceneEEVEE_dlss5_viewport_status_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::Dlss5ViewportStatus);
+  if (value != nullptr) { memcpy(value, text.c_str(), text.size() + 1); }
+}
+
+static int rna_SceneEEVEE_dlss5_viewport_status_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(ptr, SceneEEVEEPerformanceString::Dlss5ViewportStatus);
+}
+
+static void rna_SceneEEVEE_dlss5_render_status_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::Dlss5RenderStatus);
+  if (value != nullptr) { memcpy(value, text.c_str(), text.size() + 1); }
+}
+
+static int rna_SceneEEVEE_dlss5_render_status_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(ptr, SceneEEVEEPerformanceString::Dlss5RenderStatus);
+}
+
+static void rna_SceneEEVEE_dlss_sr_viewport_status_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::DlssSrViewportStatus);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+
+static int rna_SceneEEVEE_dlss_sr_viewport_status_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::DlssSrViewportStatus);
+}
+
+static void rna_SceneEEVEE_dlss_sr_render_status_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::DlssSrRenderStatus);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+
+static int rna_SceneEEVEE_dlss_sr_render_status_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(ptr,
+                                                  SceneEEVEEPerformanceString::DlssSrRenderStatus);
+}
+
+static int rna_SceneEEVEE_performance_profiler_average_window_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->performance_profiler_average_window > 0) ?
+             eevee->performance_profiler_average_window :
+             8;
+}
+
+static void rna_SceneEEVEE_performance_profiler_average_window_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->performance_profiler_average_window = max_ii(value, 1);
+}
+
 #  ifdef WITH_FFMPEG
 static void rna_FFmpegSettings_lossless_output_set(PointerRNA *ptr, bool value)
 {
@@ -1969,6 +2308,50 @@ void rna_Scene_render_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *pt
   DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
 }
 
+static bool rna_SceneEEVEE_is_hardware_raytracing_supported_get(PointerRNA * /*ptr*/)
+{
+  return GPU_viewport_hardware_raytracing_support();
+}
+
+static void rna_SceneEEVEE_dlss5_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  rna_Scene_render_update(bmain, scene, ptr);
+  WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, scene);
+}
+
+static void rna_SceneEEVEE_dlss_pass_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  Scene *owner = id_cast<Scene *>(ptr->owner_id);
+  BKE_ntree_update_tag_id_changed(bmain, &owner->id);
+  BKE_main_ensure_invariants(*bmain);
+  rna_SceneEEVEE_dlss5_update(bmain, scene, ptr);
+}
+
+static void rna_SceneEEVEE_mask_aov_search(
+    const bContext *C,
+    PointerRNA *ptr,
+    PropertyRNA * /*prop*/,
+    const char * /*edit_text*/,
+    FunctionRef<void(StringPropertySearchVisitParams)> visit_fn)
+{
+  if (C == nullptr) {
+    return;
+  }
+  const ViewLayer *view_layer = CTX_data_view_layer(C);
+  if (view_layer == nullptr || CTX_data_scene(C) == nullptr ||
+      &CTX_data_scene(C)->id != ptr->owner_id)
+  {
+    return;
+  }
+  for (const ViewLayerAOV &aov : view_layer->aovs) {
+    if (aov.type == AOV_TYPE_VALUE && !(aov.flag & AOV_CONFLICT)) {
+      StringPropertySearchVisitParams item{};
+      item.text = aov.name;
+      visit_fn(item);
+    }
+  }
+}
+
 static void rna_Scene_world_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   Scene *screen = id_cast<Scene *>(ptr->owner_id);
@@ -1976,6 +2359,19 @@ static void rna_Scene_world_update(Main *bmain, Scene *scene, PointerRNA *ptr)
   rna_Scene_render_update(bmain, scene, ptr);
   WM_main_add_notifier(NC_WORLD | ND_WORLD, &screen->id);
   DEG_relations_tag_update(bmain);
+}
+
+static void rna_Scene_eevee_profiler_view_update(Main * /*bmain*/,
+                                                 Scene *scene,
+                                                 PointerRNA *ptr)
+{
+  Scene *owner_scene = id_cast<Scene *>(ptr->owner_id);
+  if (owner_scene == nullptr) {
+    owner_scene = scene;
+  }
+
+  WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, &owner_scene->id);
+  WM_main_add_notifier(NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 }
 
 static void rna_Scene_mesh_quality_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
@@ -2080,7 +2476,7 @@ void rna_ViewLayer_pass_update(Main *bmain, Scene *activescene, PointerRNA *ptr)
   }
 
   BKE_ntree_update_tag_id_changed(bmain, &scene->id);
-  BKE_ntree_update(*bmain);
+  BKE_main_ensure_invariants(*bmain);
 
   rna_Scene_render_update(bmain, activescene, ptr);
 }
@@ -2143,6 +2539,400 @@ static void rna_SceneEEVEE_shadow_resolution_update(Main * /*bmain*/,
   WM_main_add_notifier(NC_GEOM | ND_DATA, nullptr);
   WM_main_add_notifier(NC_OBJECT | ND_DRAW, nullptr);
   DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+}
+
+static void rna_SceneEEVEE_render_texture_tag_update(Scene *scene)
+{
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+  RenderEngine *engine = RE_engine_create(RE_engines_find(scene->r.engine));
+  if (engine) {
+    for (ViewLayer &view_layer : scene->view_layers) {
+      BKE_view_layer_verify_aov(engine, scene, &view_layer);
+    }
+    RE_engine_free(engine);
+  }
+  BKE_ntree_update_tag_id_changed(G_MAIN, &scene->id);
+  BKE_main_ensure_invariants(*G_MAIN);
+  WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, scene);
+}
+
+static void rna_SceneEEVEE_render_texture_update(Main * /*bmain*/,
+                                                 Scene * /*scene*/,
+                                                 PointerRNA *ptr)
+{
+  Scene *scene = reinterpret_cast<Scene *>(ptr->owner_id);
+  rna_SceneEEVEE_render_texture_tag_update(scene);
+}
+
+static void rna_SceneEEVEE_filter_material_tag_update(Scene *scene)
+{
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+  WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, scene);
+}
+
+static void rna_SceneEEVEE_filter_material_sync_graph(Main *bmain, Scene *scene)
+{
+  if (bmain == nullptr || scene == nullptr) {
+    return;
+  }
+  if (blender::nodes::filter_graph_sync_legacy_filter_materials(*bmain, *scene, false) &&
+      scene->eevee.filter_graph != nullptr)
+  {
+    blender::nodes::filter_graph_tag_tree_changed(*bmain, *scene->eevee.filter_graph);
+  }
+}
+
+static void rna_SceneEEVEE_filter_material_update(Main *bmain,
+                                                  Scene * /*scene*/,
+                                                  PointerRNA *ptr)
+{
+  Scene *scene = reinterpret_cast<Scene *>(ptr->owner_id);
+  rna_SceneEEVEE_filter_material_sync_graph(bmain, scene);
+  rna_SceneEEVEE_filter_material_tag_update(scene);
+}
+
+static int rna_SceneEEVEE_filter_material_active_index_max(const SceneEEVEE *eevee)
+{
+  return max_ii(-1, BLI_listbase_count(&eevee->filter_materials) - 1);
+}
+
+static void rna_SceneEEVEE_active_filter_material_index_range(
+    PointerRNA *ptr, int *min, int *max, int * /*softmin*/, int * /*softmax*/)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  *min = -1;
+  *max = rna_SceneEEVEE_filter_material_active_index_max(eevee);
+}
+
+static int rna_SceneEEVEE_active_filter_material_index_get(PointerRNA *ptr)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  return std::clamp(
+      eevee->active_filter_material_index, -1, rna_SceneEEVEE_filter_material_active_index_max(eevee));
+}
+
+static void rna_SceneEEVEE_active_filter_material_index_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->active_filter_material_index = std::clamp(
+      value, -1, rna_SceneEEVEE_filter_material_active_index_max(eevee));
+}
+
+static std::optional<std::string> rna_SceneFilterMaterial_path(const PointerRNA *ptr)
+{
+  const SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(ptr->data);
+  char filter_material_name_esc[sizeof(filter_material->name) * 2];
+  BLI_str_escape(filter_material_name_esc, filter_material->name);
+  return fmt::format("eevee.filter_materials[\"{}\"]", filter_material_name_esc);
+}
+
+static void rna_SceneFilterMaterial_name_set(PointerRNA *ptr, const char *value)
+{
+  Scene *scene = reinterpret_cast<Scene *>(ptr->owner_id);
+  SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(ptr->data);
+  STRNCPY_UTF8(filter_material->name, value);
+  BLI_uniquename(&scene->eevee.filter_materials,
+                 filter_material,
+                 DATA_("Filter Material"),
+                 '.',
+                 offsetof(SceneFilterMaterial, name),
+                 sizeof(filter_material->name));
+}
+
+static PointerRNA rna_SceneFilterMaterial_material_get(PointerRNA *ptr)
+{
+  SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(ptr->data);
+  return RNA_id_pointer_create(reinterpret_cast<ID *>(filter_material->material));
+}
+
+static void rna_SceneFilterMaterial_material_set(PointerRNA *ptr,
+                                                 PointerRNA value,
+                                                 ReportList *reports)
+{
+  SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(ptr->data);
+
+  if (filter_material->material) {
+    id_us_min(&filter_material->material->id);
+  }
+
+  Material *material = static_cast<Material *>(value.data);
+  if (material && material->eevee_domain != MA_EEVEE_DOMAIN_FILTER) {
+    filter_material->material = nullptr;
+    BKE_reportf(reports,
+                RPT_ERROR,
+                "Material '%s' is not an Eevee filter-domain material",
+                material->id.name + 2);
+    return;
+  }
+
+  filter_material->material = material;
+
+  if (filter_material->material) {
+    id_us_plus(&filter_material->material->id);
+  }
+}
+
+static bool rna_SceneFilterMaterial_material_poll(PointerRNA * /*ptr*/, PointerRNA value)
+{
+  Material *material = static_cast<Material *>(value.data);
+  return material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
+}
+
+static SceneFilterMaterial *rna_SceneEEVEE_filter_material_add(ID *id, SceneEEVEE *eevee)
+{
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  SceneFilterMaterial *filter_material = MEM_new_zeroed<SceneFilterMaterial>(__func__);
+
+  filter_material->uid = max_ii(eevee->next_filter_material_uid, 1);
+  eevee->next_filter_material_uid = filter_material->uid + 1;
+  filter_material->enabled = true;
+  filter_material->execution_stage = SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE;
+  STRNCPY(filter_material->name, DATA_("Filter Material"));
+  BLI_uniquename(&eevee->filter_materials,
+                 filter_material,
+                 DATA_("Filter Material"),
+                 '.',
+                 offsetof(SceneFilterMaterial, name),
+                 sizeof(filter_material->name));
+  BLI_addtail(&eevee->filter_materials, filter_material);
+  eevee->active_filter_material_index = BLI_findindex(&eevee->filter_materials, filter_material);
+
+  rna_SceneEEVEE_filter_material_sync_graph(G_MAIN, scene);
+  rna_SceneEEVEE_filter_material_tag_update(scene);
+  return filter_material;
+}
+
+static void rna_SceneEEVEE_filter_material_remove(ID *id,
+                                                  SceneEEVEE *eevee,
+                                                  ReportList *reports,
+                                                  int index)
+{
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  SceneFilterMaterial *filter_material = static_cast<SceneFilterMaterial *>(
+      BLI_findlink(&eevee->filter_materials, index));
+
+  if (filter_material == nullptr) {
+    BKE_reportf(reports, RPT_ERROR, "Filter Material index '%d' not found", index);
+    return;
+  }
+
+  if (filter_material->material) {
+    id_us_min(&filter_material->material->id);
+  }
+  BLI_remlink(&eevee->filter_materials, filter_material);
+  MEM_delete(filter_material);
+  eevee->active_filter_material_index = std::clamp(
+      eevee->active_filter_material_index, -1, rna_SceneEEVEE_filter_material_active_index_max(eevee));
+
+  rna_SceneEEVEE_filter_material_sync_graph(G_MAIN, scene);
+  rna_SceneEEVEE_filter_material_tag_update(scene);
+}
+
+static void rna_SceneEEVEE_filter_material_move(ID *id,
+                                                SceneEEVEE *eevee,
+                                                ReportList *reports,
+                                                int from,
+                                                int to)
+{
+  if (from == to) {
+    return;
+  }
+
+  if (!BLI_listbase_move_index(&eevee->filter_materials, from, to)) {
+    BKE_reportf(
+        reports, RPT_ERROR, "Could not move filter material from index '%d' to '%d'", from, to);
+    return;
+  }
+
+  if (eevee->active_filter_material_index == from) {
+    eevee->active_filter_material_index = to;
+  }
+  else if (from < to && eevee->active_filter_material_index > from &&
+           eevee->active_filter_material_index <= to) {
+    eevee->active_filter_material_index--;
+  }
+  else if (to < from && eevee->active_filter_material_index >= to &&
+           eevee->active_filter_material_index < from) {
+    eevee->active_filter_material_index++;
+  }
+
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  rna_SceneEEVEE_filter_material_sync_graph(G_MAIN, scene);
+  rna_SceneEEVEE_filter_material_tag_update(scene);
+}
+
+static int rna_SceneEEVEE_render_texture_active_index_max(const SceneEEVEE *eevee)
+{
+  return max_ii(-1, BLI_listbase_count(&eevee->render_textures) - 1);
+}
+
+static constexpr int RNA_SCENE_EEVEE_RENDER_TEXTURE_SLOT_MAX = 4;
+
+static void rna_SceneEEVEE_active_render_texture_index_range(
+    PointerRNA *ptr, int *min, int *max, int * /*softmin*/, int * /*softmax*/)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+
+  *min = -1;
+  *max = rna_SceneEEVEE_render_texture_active_index_max(eevee);
+}
+
+static int rna_SceneEEVEE_active_render_texture_index_get(PointerRNA *ptr)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  return std::clamp(
+      eevee->active_render_texture_index, -1, rna_SceneEEVEE_render_texture_active_index_max(eevee));
+}
+
+static void rna_SceneEEVEE_active_render_texture_index_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->active_render_texture_index = std::clamp(
+      value, -1, rna_SceneEEVEE_render_texture_active_index_max(eevee));
+}
+
+static std::optional<std::string> rna_SceneRenderTexture_path(const PointerRNA *ptr)
+{
+  const SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(ptr->data);
+  char render_texture_name_esc[sizeof(render_texture->name) * 2];
+  BLI_str_escape(render_texture_name_esc, render_texture->name);
+  return fmt::format("eevee.render_textures[\"{}\"]", render_texture_name_esc);
+}
+
+static int rna_SceneRenderTexture_source_normalize(const int value)
+{
+  if (value == SCE_EEVEE_RENDER_TEXTURE_SOURCE_GRAYSCALE) {
+    return SCE_EEVEE_RENDER_TEXTURE_SOURCE_COLOR;
+  }
+  return value;
+}
+
+static int rna_SceneRenderTexture_source_get(PointerRNA *ptr)
+{
+  const SceneRenderTexture *render_texture = static_cast<const SceneRenderTexture *>(ptr->data);
+  return rna_SceneRenderTexture_source_normalize(render_texture->source);
+}
+
+static void rna_SceneRenderTexture_source_set(PointerRNA *ptr, int value)
+{
+  SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(ptr->data);
+  render_texture->source = rna_SceneRenderTexture_source_normalize(value);
+}
+
+static void rna_SceneRenderTexture_name_set(PointerRNA *ptr, const char *value)
+{
+  Scene *scene = reinterpret_cast<Scene *>(ptr->owner_id);
+  SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(ptr->data);
+  STRNCPY_UTF8(render_texture->name, value);
+  BLI_uniquename(&scene->eevee.render_textures,
+                 render_texture,
+                 DATA_("Render Texture"),
+                 '.',
+                 offsetof(SceneRenderTexture, name),
+                 sizeof(render_texture->name));
+}
+
+static SceneRenderTexture *rna_SceneEEVEE_render_texture_add(ID *id, SceneEEVEE *eevee)
+{
+  if (BLI_listbase_count(&eevee->render_textures) >=
+      RNA_SCENE_EEVEE_RENDER_TEXTURE_SLOT_MAX) {
+    return nullptr;
+  }
+
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  SceneRenderTexture *render_texture = MEM_new_zeroed<SceneRenderTexture>(__func__);
+
+  render_texture->uid = max_ii(eevee->next_render_texture_uid, 1);
+  eevee->next_render_texture_uid = render_texture->uid + 1;
+  render_texture->resolution_x = 1024;
+  render_texture->resolution_y = 1024;
+  render_texture->source = SCE_EEVEE_RENDER_TEXTURE_SOURCE_COLOR;
+  render_texture->update_mode = SCE_EEVEE_RENDER_TEXTURE_UPDATE_EVERY_FRAME;
+  render_texture->format = SCE_EEVEE_RENDER_TEXTURE_FORMAT_RGBA16F;
+  STRNCPY(render_texture->name, DATA_("Render Texture"));
+  BLI_uniquename(&eevee->render_textures,
+                 render_texture,
+                 DATA_("Render Texture"),
+                 '.',
+                 offsetof(SceneRenderTexture, name),
+                 sizeof(render_texture->name));
+  BLI_addtail(&eevee->render_textures, render_texture);
+  eevee->active_render_texture_index = BLI_findindex(&eevee->render_textures, render_texture);
+
+  rna_SceneEEVEE_render_texture_tag_update(scene);
+  return render_texture;
+}
+
+static void rna_SceneEEVEE_render_texture_remove(ID *id,
+                                                 SceneEEVEE *eevee,
+                                                 ReportList *reports,
+                                                 int index)
+{
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(
+      BLI_findlink(&eevee->render_textures, index));
+
+  if (render_texture == nullptr) {
+    BKE_reportf(reports, RPT_ERROR, "Render Texture index '%d' not found", index);
+    return;
+  }
+
+  BLI_remlink(&eevee->render_textures, render_texture);
+  MEM_delete(render_texture);
+  eevee->active_render_texture_index = std::clamp(
+      eevee->active_render_texture_index, -1, rna_SceneEEVEE_render_texture_active_index_max(eevee));
+
+  rna_SceneEEVEE_render_texture_tag_update(scene);
+}
+
+static void rna_SceneEEVEE_render_texture_request_update(ID *id,
+                                                         SceneEEVEE *eevee,
+                                                         ReportList *reports,
+                                                         int index)
+{
+  SceneRenderTexture *render_texture = static_cast<SceneRenderTexture *>(
+      BLI_findlink(&eevee->render_textures, index));
+  if (render_texture == nullptr) {
+    BKE_reportf(reports, RPT_ERROR, "Render Texture index '%d' not found", index);
+    return;
+  }
+
+  render_texture->manual_update = render_texture->manual_update == INT_MAX ?
+                                      0 :
+                                      render_texture->manual_update + 1;
+  rna_SceneEEVEE_render_texture_tag_update(reinterpret_cast<Scene *>(id));
+}
+
+static void rna_SceneEEVEE_render_texture_move(ID *id,
+                                               SceneEEVEE *eevee,
+                                               ReportList *reports,
+                                               int from,
+                                               int to)
+{
+  if (from == to) {
+    return;
+  }
+
+  if (!BLI_listbase_move_index(&eevee->render_textures, from, to)) {
+    BKE_reportf(
+        reports, RPT_ERROR, "Could not move render texture from index '%d' to '%d'", from, to);
+    return;
+  }
+
+  if (eevee->active_render_texture_index == from) {
+    eevee->active_render_texture_index = to;
+  }
+  else if (from < to && eevee->active_render_texture_index > from &&
+           eevee->active_render_texture_index <= to) {
+    eevee->active_render_texture_index--;
+  }
+  else if (to < from && eevee->active_render_texture_index >= to &&
+           eevee->active_render_texture_index < from) {
+    eevee->active_render_texture_index++;
+  }
+
+  Scene *scene = reinterpret_cast<Scene *>(id);
+  rna_SceneEEVEE_render_texture_tag_update(scene);
 }
 
 static std::optional<std::string> rna_SceneRenderView_path(const PointerRNA *ptr)
@@ -2892,6 +3682,46 @@ void rna_ViewLayer_active_aov_index_set(PointerRNA *ptr, int value)
   ViewLayer *view_layer = static_cast<ViewLayer *>(ptr->data);
   ViewLayerAOV *aov = static_cast<ViewLayerAOV *>(BLI_findlink(&view_layer->aovs, value));
   view_layer->active_aov = aov;
+}
+
+void rna_ViewLayer_active_native_postfx_output_index_range(
+    PointerRNA *ptr, int *min, int *max, int * /*softmin*/, int * /*softmax*/)
+{
+  ViewLayer *view_layer = static_cast<ViewLayer *>(ptr->data);
+
+  *min = 0;
+  *max = max_ii(0, view_layer->native_postfx_outputs.count() - 1);
+}
+
+int rna_ViewLayer_active_native_postfx_output_index_get(PointerRNA *ptr)
+{
+  ViewLayer *view_layer = static_cast<ViewLayer *>(ptr->data);
+  return BLI_findindex(&view_layer->native_postfx_outputs,
+                       view_layer->active_native_postfx_output);
+}
+
+void rna_ViewLayer_active_native_postfx_output_index_set(PointerRNA *ptr, int value)
+{
+  ViewLayer *view_layer = static_cast<ViewLayer *>(ptr->data);
+  ViewLayerNativePostFXOutput *output = static_cast<ViewLayerNativePostFXOutput *>(
+      BLI_findlink(&view_layer->native_postfx_outputs, value));
+  view_layer->active_native_postfx_output = output;
+}
+
+static std::optional<std::string> rna_ViewLayerNativePostFXOutput_path(const PointerRNA *ptr)
+{
+  const ViewLayerNativePostFXOutput *output = static_cast<ViewLayerNativePostFXOutput *>(ptr->data);
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  for (const ViewLayer &view_layer : scene->view_layers) {
+    if (BLI_findindex(&view_layer.native_postfx_outputs, output) != -1) {
+      char view_layer_path[sizeof(view_layer.name) * 3];
+      rna_ViewLayer_path_buffer_get(&view_layer, view_layer_path);
+      char output_name_esc[sizeof(output->name) * 2];
+      BLI_str_escape(output_name_esc, output->name);
+      return fmt::format("{}.native_postfx_outputs[\"{}\"]", view_layer_path, output_name_esc);
+    }
+  }
+  return std::nullopt;
 }
 
 void rna_ViewLayer_active_lightgroup_index_range(
@@ -5113,6 +5943,14 @@ static void rna_def_view_layer_eevee(BlenderRNA *brna)
   srna = RNA_def_struct(brna, "ViewLayerEEVEE", nullptr);
   RNA_def_struct_path_func(srna, "rna_ViewLayerEEVEE_path");
   RNA_def_struct_ui_text(srna, "EEVEE Settings", "View Layer settings for EEVEE");
+  prop = RNA_def_property(srna, "use_geometry_lines", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "geometry_lines_disabled", 1);
+  RNA_def_property_ui_text(prop, "Geometry Lines", "Enable the scene geometry line graph for this view layer");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+  prop = RNA_def_property(srna, "use_pass_geometry_line", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_pass_geometry_line", 1);
+  RNA_def_property_ui_text(prop, "Geometry Line", "Deliver geometry lines in an independent RGBA pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
 
   prop = RNA_def_property(srna, "use_pass_volume_direct", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "render_passes", EEVEE_RENDER_PASS_VOLUME_LIGHT);
@@ -5132,6 +5970,11 @@ static void rna_def_view_layer_eevee(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "render_passes", EEVEE_RENDER_PASS_TRANSPARENT);
   RNA_def_property_ui_text(
       prop, "Transparent", "Deliver alpha blended surfaces in a separate pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
+  prop = RNA_def_property(srna, "use_pass_outline", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "render_passes", EEVEE_RENDER_PASS_OUTLINE);
+  RNA_def_property_ui_text(prop, "Outline", "Deliver screen-space outlines in a separate pass");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
 
   prop = RNA_def_property(srna, "ambient_occlusion_distance", PROP_FLOAT, PROP_DISTANCE);
@@ -5203,11 +6046,112 @@ static void rna_def_view_layer_aov(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", AOV_CONFLICT);
   RNA_def_property_ui_text(prop, "Valid", "Is the name of the AOV conflicting");
 
+  prop = RNA_def_property(srna, "use_sr_nearest", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", AOV_SR_NEAREST);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop,
+                           "SR Nearest Sample",
+                           "Preserve discrete AOV values during super resolution instead of "
+                           "interpolating or averaging them; does not increase AOV storage precision");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
   prop = RNA_def_property(srna, "type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "type");
   RNA_def_property_enum_items(prop, rna_enum_view_layer_aov_type_items);
   RNA_def_property_enum_default(prop, AOV_TYPE_COLOR);
   RNA_def_property_ui_text(prop, "Type", "Data type of the AOV");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+}
+
+static void rna_def_view_layer_native_postfx_outputs(BlenderRNA *brna, PropertyRNA *cprop)
+{
+  StructRNA *srna;
+  FunctionRNA *func;
+  PropertyRNA *parm;
+
+  RNA_def_property_srna(cprop, "NativePostFXOutputs");
+  srna = RNA_def_struct(brna, "NativePostFXOutputs", nullptr);
+  RNA_def_struct_sdna(srna, "ViewLayer");
+  RNA_def_struct_ui_text(
+      srna, "Native Camera FX Outputs", "Collection of Eevee native camera FX outputs");
+
+  func = RNA_def_function(srna, "add", "rna_ViewLayer_native_postfx_output_add");
+  RNA_def_function_ui_description(func, "Add a native camera FX output");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  parm = RNA_def_pointer(
+      func, "output", "NativePostFXOutput", "", "Newly created native camera FX output");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "remove", "rna_ViewLayer_native_postfx_output_remove");
+  RNA_def_function_ui_description(func, "Remove a native camera FX output");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "index", -1, INT_MIN, INT_MAX, "Index", "Index to remove", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "move", "rna_ViewLayer_native_postfx_output_move");
+  RNA_def_function_ui_description(func, "Move a native camera FX output");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "from_index", -1, INT_MIN, INT_MAX, "From Index", "Index to move", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(
+      func, "to_index", -1, INT_MIN, INT_MAX, "To Index", "Target index", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+}
+
+static void rna_def_view_layer_native_postfx_output(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "NativePostFXOutput", nullptr);
+  RNA_def_struct_sdna(srna, "ViewLayerNativePostFXOutput");
+  RNA_def_struct_path_func(srna, "rna_ViewLayerNativePostFXOutput_path");
+  RNA_def_struct_ui_text(srna, "Native Camera FX Output", "");
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "name");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Name", "Name of the generated render pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", VIEW_LAYER_NATIVE_POSTFX_OUTPUT_ENABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Generate this native camera FX output");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
+  prop = RNA_def_property(srna, "is_valid", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop,
+                                        nullptr,
+                                        "flag",
+                                        VIEW_LAYER_NATIVE_POSTFX_OUTPUT_CONFLICT |
+                                            VIEW_LAYER_NATIVE_POSTFX_OUTPUT_SOURCE_INVALID);
+  RNA_def_property_ui_text(prop, "Valid", "Name and source are valid");
+
+  prop = RNA_def_property(srna, "source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "source");
+  RNA_def_property_enum_items(prop, rna_enum_view_layer_native_postfx_source_items);
+  RNA_def_property_enum_default(prop, VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE);
+  RNA_def_property_ui_text(prop, "Source", "Render pass to process with native camera effects");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
+  prop = RNA_def_property(srna, "source_aov", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "source_aov");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Source AOV", "Shader AOV name used when Source is Shader AOV");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
+  prop = RNA_def_property(srna, "use_motion_blur", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "effects", VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_MOTION_BLUR);
+  RNA_def_property_ui_text(prop, "Motion Blur", "Apply Eevee native motion blur");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+
+  prop = RNA_def_property(srna, "use_depth_of_field", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "effects", VIEW_LAYER_NATIVE_POSTFX_OUTPUT_EFFECT_DOF);
+  RNA_def_property_ui_text(prop, "Depth of Field", "Apply Eevee native depth of field");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
 }
 
@@ -5332,6 +6276,27 @@ void rna_def_view_layer_common(BlenderRNA *brna, StructRNA *srna, const bool sce
                                "rna_ViewLayer_active_aov_index_set",
                                "rna_ViewLayer_active_aov_index_range");
     RNA_def_property_ui_text(prop, "Active AOV Index", "Index of active AOV");
+    RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+    prop = RNA_def_property(srna, "native_postfx_outputs", PROP_COLLECTION, PROP_NONE);
+    RNA_def_property_collection_sdna(prop, nullptr, "native_postfx_outputs", nullptr);
+    RNA_def_property_struct_type(prop, "NativePostFXOutput");
+    RNA_def_property_ui_text(prop, "Native Camera FX Outputs", "");
+    rna_def_view_layer_native_postfx_outputs(brna, prop);
+
+    prop = RNA_def_property(srna, "active_native_postfx_output", PROP_POINTER, PROP_NONE);
+    RNA_def_property_struct_type(prop, "NativePostFXOutput");
+    RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+    RNA_def_property_ui_text(
+        prop, "Native Camera FX Output", "Active native camera FX output");
+
+    prop = RNA_def_property(srna, "active_native_postfx_output_index", PROP_INT, PROP_UNSIGNED);
+    RNA_def_property_int_funcs(prop,
+                               "rna_ViewLayer_active_native_postfx_output_index_get",
+                               "rna_ViewLayer_active_native_postfx_output_index_set",
+                               "rna_ViewLayer_active_native_postfx_output_index_range");
+    RNA_def_property_ui_text(
+        prop, "Active Native Camera FX Output Index", "Index of active native camera FX output");
     RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
     prop = RNA_def_property(srna, "lightgroups", PROP_COLLECTION, PROP_NONE);
@@ -5466,6 +6431,18 @@ void rna_def_view_layer_common(BlenderRNA *brna, StructRNA *srna, const bool sce
   }
 
   /* passes */
+  if (scene) {
+    prop = RNA_def_property(srna, "use_pass_pre_fx", PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(prop, nullptr, "eevee.render_passes", EEVEE_RENDER_PASS_PRE_FX);
+    RNA_def_property_ui_text(
+        prop,
+        "Pre-FX",
+        "Output the accumulated image before camera post-processing, later filters, Grease "
+        "Pencil, "
+        "and compositing; lens and shutter sampling remain, without separate DLSS processing");
+    RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_ViewLayer_pass_update");
+  }
+
   prop = RNA_def_property(srna, "use_pass_combined", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "passflag", SCE_PASS_COMBINED);
   RNA_def_property_ui_text(prop, "Combined", "Deliver full combined RGBA buffer");
@@ -8488,6 +9465,28 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "gi_spatial_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_gi_spatial_sample_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_RaytraceEEVEE_gi_spatial_samples_get",
+                              "rna_RaytraceEEVEE_gi_spatial_samples_set",
+                              nullptr);
+  RNA_def_property_ui_text(
+      prop,
+      "GI Spatial",
+      "Diffuse Hardware RT GI rays per low-resolution gather point before OIDN reconstruction");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_hardware_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS);
+  RNA_def_property_ui_text(prop,
+                           "Hardware Shadows",
+                           "Replace shadow maps with hardware ray-traced shadows when the scene "
+                           "and GPU support it. Shader Info follows this scene setting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "use_backface_hit", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_USE_BACKFACE);
   RNA_def_property_ui_text(prop, "Hit Backfaces", "Consider rays hitting backfaces as valid");
@@ -8558,6 +9557,305 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 }
 
+static void rna_def_scene_eevee_render_textures(BlenderRNA *brna, PropertyRNA *cprop)
+{
+  StructRNA *srna;
+  FunctionRNA *func;
+  PropertyRNA *parm;
+
+  RNA_def_property_srna(cprop, "SceneRenderTextures");
+  srna = RNA_def_struct(brna, "SceneRenderTextures", nullptr);
+  RNA_def_struct_sdna(srna, "SceneEEVEE");
+  RNA_def_struct_ui_text(srna, "Scene Render Textures", "Collection of Eevee render textures");
+
+  func = RNA_def_function(srna, "add", "rna_SceneEEVEE_render_texture_add");
+  RNA_def_function_ui_description(func, "Add a render texture entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+  parm = RNA_def_pointer(
+      func, "render_texture", "SceneRenderTexture", "", "Newly created render texture");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "remove", "rna_SceneEEVEE_render_texture_remove");
+  RNA_def_function_ui_description(func, "Remove a render texture entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "index", -1, INT_MIN, INT_MAX, "Index", "Index to remove", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "request_update", "rna_SceneEEVEE_render_texture_request_update");
+  RNA_def_function_ui_description(func, "Request a manual render texture capture");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", -1, INT_MIN, INT_MAX, "Index", "Index to update", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "move", "rna_SceneEEVEE_render_texture_move");
+  RNA_def_function_ui_description(func, "Move a render texture entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "from_index", -1, INT_MIN, INT_MAX, "From Index", "Index to move", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(
+      func, "to_index", -1, INT_MIN, INT_MAX, "To Index", "Target index", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+}
+
+static void rna_def_scene_eevee_filter_materials(BlenderRNA *brna, PropertyRNA *cprop)
+{
+  StructRNA *srna;
+  FunctionRNA *func;
+  PropertyRNA *parm;
+
+  RNA_def_property_srna(cprop, "SceneFilterMaterials");
+  srna = RNA_def_struct(brna, "SceneFilterMaterials", nullptr);
+  RNA_def_struct_sdna(srna, "SceneEEVEE");
+  RNA_def_struct_ui_text(srna, "Scene Filter Materials", "Collection of Eevee filter materials");
+
+  func = RNA_def_function(srna, "add", "rna_SceneEEVEE_filter_material_add");
+  RNA_def_function_ui_description(func, "Add a filter material entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+  parm = RNA_def_pointer(
+      func, "filter_material", "SceneFilterMaterial", "", "Newly created filter material");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "remove", "rna_SceneEEVEE_filter_material_remove");
+  RNA_def_function_ui_description(func, "Remove a filter material entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "index", -1, INT_MIN, INT_MAX, "Index", "Index to remove", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "move", "rna_SceneEEVEE_filter_material_move");
+  RNA_def_function_ui_description(func, "Move a filter material entry");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
+  parm = RNA_def_int(
+      func, "from_index", -1, INT_MIN, INT_MAX, "From Index", "Index to move", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(
+      func, "to_index", -1, INT_MIN, INT_MAX, "To Index", "Target index", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+}
+
+static void rna_def_scene_filter_material(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+  static const EnumPropertyItem filter_execution_stage_items[] = {
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG,
+       "BEFORE_VOLUME_FOG",
+       0,
+       "Before Volume Fog",
+       "Run after deferred/background rendering and before Eevee volume fog is resolved"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX,
+       "BEFORE_POSTFX",
+       0,
+       "Before PostFX",
+       "Run after forward rendering and before Eevee post-processing"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD,
+       "BEFORE_DEPTH_OF_FIELD",
+       0,
+       "Before Depth of Field",
+       "Run after motion blur and before depth of field"},
+      {SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE,
+       "BEFORE_COMPOSITE",
+       0,
+       "Before Composite",
+       "Run after Eevee depth of field and before final film compositing"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  srna = RNA_def_struct(brna, "SceneFilterMaterial", nullptr);
+  RNA_def_struct_sdna(srna, "SceneFilterMaterial");
+  RNA_def_struct_path_func(srna, "rna_SceneFilterMaterial_path");
+  RNA_def_struct_ui_text(srna, "Scene Filter Material", "Scene-level Eevee filter material entry");
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_SceneFilterMaterial_name_set");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Name", "Display name of this filter material entry");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_filter_material_update");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "uid", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "uid");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "UID", "Stable identifier used by the filter stack");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "enabled", 1);
+  RNA_def_property_ui_text(prop, "Enabled", "Run this filter material in the stack");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_filter_material_update");
+
+  prop = RNA_def_property(srna, "execution_stage", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "execution_stage");
+  RNA_def_property_enum_items(prop, filter_execution_stage_items);
+  RNA_def_property_ui_text(prop,
+                           "Execution Stage",
+                           "Where this filter material runs in Eevee post-processing");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_filter_material_update");
+
+  prop = RNA_def_property(srna, "material", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Material");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_SceneFilterMaterial_material_get",
+                                 "rna_SceneFilterMaterial_material_set",
+                                 nullptr,
+                                 "rna_SceneFilterMaterial_material_poll");
+  RNA_def_property_ui_text(prop, "Material", "Filter-domain material to run for this stack entry");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_filter_material_update");
+}
+
+static void rna_def_scene_render_texture(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  static const EnumPropertyItem render_texture_source_items[] = {
+      {SCE_EEVEE_RENDER_TEXTURE_SOURCE_COLOR,
+       "COLOR",
+       0,
+       "Color",
+       "Capture the final Eevee color buffer"},
+      {SCE_EEVEE_RENDER_TEXTURE_SOURCE_DEPTH,
+       "DEPTH",
+       0,
+       "Depth",
+       "Capture the scene depth as a grayscale texture"},
+      {SCE_EEVEE_RENDER_TEXTURE_SOURCE_NORMAL,
+       "NORMAL",
+       0,
+       "Normal",
+       "Capture the GBuffer surface normal encoded as RGB"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem render_texture_update_mode_items[] = {
+      {SCE_EEVEE_RENDER_TEXTURE_UPDATE_EVERY_SAMPLE,
+       "EVERY_SAMPLE",
+       0,
+       "Every Sample",
+       "Update this render texture for every render sample"},
+      {SCE_EEVEE_RENDER_TEXTURE_UPDATE_EVERY_FRAME,
+       "EVERY_FRAME",
+       0,
+       "Every Frame",
+       "Update this render texture once per frame"},
+      {SCE_EEVEE_RENDER_TEXTURE_UPDATE_MANUAL,
+       "MANUAL",
+       0,
+       "Manual",
+       "Only update this render texture when requested"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem render_texture_format_items[] = {
+      {SCE_EEVEE_RENDER_TEXTURE_FORMAT_RGBA16F,
+       "RGBA16F",
+       0,
+       "RGBA16F",
+       "Store the render texture using 16-bit float RGBA"},
+      {SCE_EEVEE_RENDER_TEXTURE_FORMAT_RGBA32F,
+       "RGBA32F",
+       0,
+       "RGBA32F",
+       "Store the render texture using 32-bit float RGBA"},
+      {SCE_EEVEE_RENDER_TEXTURE_FORMAT_R16F,
+       "R16F",
+       0,
+       "R16F",
+       "Store only a single 16-bit float channel; intended for grayscale or depth output"},
+      {SCE_EEVEE_RENDER_TEXTURE_FORMAT_R32F,
+       "R32F",
+       0,
+       "R32F",
+       "Store only a single 32-bit float channel; intended for grayscale or depth output"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  srna = RNA_def_struct(brna, "SceneRenderTexture", nullptr);
+  RNA_def_struct_sdna(srna, "SceneRenderTexture");
+  RNA_def_struct_path_func(srna, "rna_SceneRenderTexture_path");
+  RNA_def_struct_ui_text(srna, "Scene Render Texture", "Scene-level Eevee render texture entry");
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_SceneRenderTexture_name_set");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Name", "Display name of this render texture entry");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "uid", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "uid");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "UID", "Stable identifier used by shader nodes");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "enabled", 1);
+  RNA_def_property_ui_text(prop, "Enabled", "Render this render texture");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "source");
+  RNA_def_property_enum_items(prop, render_texture_source_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_SceneRenderTexture_source_get", "rna_SceneRenderTexture_source_set", nullptr);
+  RNA_def_property_ui_text(prop, "Source", "What data this render texture captures");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "camera", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "camera");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Camera_object_poll");
+  RNA_def_property_ui_text(prop, "Camera", "Camera used to render this render texture");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "resolution_x", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "resolution_x");
+  RNA_def_property_range(prop, 1, 65536);
+  RNA_def_property_ui_text(prop, "Resolution X", "Width of the render texture");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "resolution_y", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "resolution_y");
+  RNA_def_property_range(prop, 1, 65536);
+  RNA_def_property_ui_text(prop, "Resolution Y", "Height of the render texture");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "update_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "update_mode");
+  RNA_def_property_enum_items(prop, render_texture_update_mode_items);
+  RNA_def_property_ui_text(prop, "Update Mode", "How often this render texture is updated");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "format");
+  RNA_def_property_enum_items(prop, render_texture_format_items);
+  RNA_def_property_ui_text(prop, "Format", "Storage format used by this render texture");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+
+  prop = RNA_def_property(srna, "use_compositor_output", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_compositor_output", 1);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop,
+                           "Output to Compositor",
+                           "Export this capture as a Render Layers pass at the main image size");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_render_texture_update");
+}
+
 static void rna_def_scene_eevee(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -8594,6 +9892,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {1024, "1024", 0, "1 GB", ""},
       {1536, "1536", 0, "1.5 GB", ""},
       {2048, "2048", 0, "2 GB", ""},
+      {4096, "4096", 0, "4 GB", ""},
+      {8192, "8192", 0, "8 GB", ""},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8616,6 +9916,11 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        0,
        "Screen-Trace",
        "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
+      {RAYTRACE_EEVEE_METHOD_HARDWARE,
+       "HARDWARE",
+       0,
+       "Hardware Ray Tracing (Experimental)",
+       "Trace scene geometry using NVIDIA RTX and Vulkan; unsupported devices use screen tracing"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8633,9 +9938,204 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {0, nullptr, 0, nullptr, nullptr},
   };
 
+  static const EnumPropertyItem dlss5_mode_items[] = {
+      {SCE_EEVEE_DLSS5_OFF,
+       "OFF",
+       0,
+       "Off",
+       "Use the regular EEVEE viewport output"},
+      {SCE_EEVEE_DLSSNR,
+       "DLSSNR",
+       0,
+       "DLSSNR",
+       "Run NVIDIA DLSS Ray Reconstruction on the EEVEE Rendered viewport"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem dlss5_style_items[] = {
+      {0, "DEFAULT", 0, "Default", "OptiScaler / Unity Default style"},
+      {1, "NATURAL", 0, "Natural", "OptiScaler Natural style"},
+      {2,
+       "CINEMATIC",
+       0,
+       "Cinematic",
+       "OptiScaler / Unity Cinematic. Image Converter measured ~50% more change than Natural"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem dlss5_render_scale_items[] = {
+      {1,
+       "FULL",
+       0,
+       "100%",
+       "Offline Film stays at the final resolution. Viewport ignores this and uses Preview Pixel Size"},
+      {2,
+       "HALF",
+       0,
+       "50% (F12 Film)",
+       "Offline Film renders at half resolution then upscales before DLSSNR. Not DLSS Super Resolution. Viewport ignores this"},
+      {4,
+       "QUARTER",
+       0,
+       "25% (F12 Film)",
+       "Offline Film renders at quarter resolution then upscales before DLSSNR. Not DLSS Super Resolution. Viewport ignores this"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
   srna = RNA_def_struct(brna, "SceneEEVEE", nullptr);
   RNA_def_struct_path_func(srna, "rna_SceneEEVEE_path");
   RNA_def_struct_ui_text(srna, "Scene Display", "Scene display settings for 3D viewport");
+
+  prop = RNA_def_property(srna, "filter_graph", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "filter_graph");
+  RNA_def_property_struct_type(prop, "NodeTree");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Filter Graph", "Scene-level Eevee filter material graph");
+  RNA_def_property_update(prop, NC_SCENE | ND_NODES, "rna_Scene_set_update");
+  RNA_def_property_pointer_funcs(prop,
+                                 nullptr,
+                                 "rna_Scene_eevee_filter_graph_set",
+                                 nullptr,
+                                 "rna_Scene_eevee_filter_graph_poll");
+
+  prop = RNA_def_property(srna, "geometry_line_tree", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "geometry_line_tree");
+  RNA_def_property_struct_type(prop, "NodeTree");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Geometry Lines", "Scene-level geometry line node tree");
+  RNA_def_property_update(prop, NC_SCENE | ND_NODES, "rna_Scene_set_update");
+  RNA_def_property_pointer_funcs(prop,
+                                 nullptr,
+                                 "rna_Scene_geometry_line_tree_set",
+                                 nullptr,
+                                 "rna_Scene_geometry_line_tree_poll");
+
+  prop = RNA_def_property(srna, "use_geometry_lines", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_geometry_lines", 1);
+  RNA_def_property_ui_text(prop, "Geometry Lines", "Render the scene geometry line graph");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_set_update");
+
+  prop = RNA_def_property(srna, "filter_materials", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "filter_materials", nullptr);
+  RNA_def_property_struct_type(prop, "SceneFilterMaterial");
+  RNA_def_property_ui_text(prop, "Filter Materials", "Scene-level Eevee filter material stack");
+  rna_def_scene_eevee_filter_materials(brna, prop);
+
+  prop = RNA_def_property(srna, "active_filter_material_index", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_active_filter_material_index_get",
+                             "rna_SceneEEVEE_active_filter_material_index_set",
+                             "rna_SceneEEVEE_active_filter_material_index_range");
+  RNA_def_property_ui_text(
+      prop, "Active Filter Material Index", "Index of the active filter material");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "render_textures", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "render_textures", nullptr);
+  RNA_def_property_struct_type(prop, "SceneRenderTexture");
+  RNA_def_property_ui_text(prop, "Render Textures", "Scene-level Eevee render textures");
+  rna_def_scene_eevee_render_textures(brna, prop);
+
+  prop = RNA_def_property(srna, "active_render_texture_index", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_active_render_texture_index_get",
+                             "rna_SceneEEVEE_active_render_texture_index_set",
+                             "rna_SceneEEVEE_active_render_texture_index_range");
+  RNA_def_property_ui_text(prop, "Active Render Texture Index", "Index of the active render texture");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_performance_profiler", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", SCE_EEVEE_PERFORMANCE_PROFILER);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "Performance Profiler",
+      "Collect Eevee CPU stage timings and show summaries for viewport and final render");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "performance_profiler_average_window", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_performance_profiler_average_window_get",
+                             "rna_SceneEEVEE_performance_profiler_average_window_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_range(prop, 1, 64, 1, 3);
+  RNA_def_property_ui_text(
+      prop,
+      "Performance Average Window",
+      "Number of recent frames averaged for viewport profiler timings");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_gpu", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 2);
+  RNA_def_property_ui_text(prop, "Final Render GPU Timings", "Collect asynchronous GPU timestamps for major final-render passes");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+
+  prop = RNA_def_property(srna, "performance_profiler_frame_history", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, "rna_eevee_history_get", "rna_eevee_history_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Final Frame History", "Measured final frames as JSON, oldest first (up to 256)");
+
+  prop = RNA_def_property(srna, "performance_profiler_latest_frame", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, "rna_eevee_latest_get", "rna_eevee_latest_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Latest Final Frame", "Latest measured final frame as a JSON array");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_pause", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 1);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Pause", "Freeze displayed viewport profiler data without interrupting Eevee rendering");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_stage_list", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", SCE_EEVEE_PERFORMANCE_PROFILER_STAGE_LIST);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "Show Stage List",
+      "Show the detailed per-stage timing list in the viewport overlay and profiler panels");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_time_sort", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "flag", SCE_EEVEE_PERFORMANCE_PROFILER_SORT_BY_TIME);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Sort by Time", "Sort profiler stage lists by current frame CPU cost instead of pipeline order");
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "performance_profiler_viewport_summary", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_performance_profiler_viewport_summary_get",
+                                "rna_SceneEEVEE_performance_profiler_viewport_summary_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Viewport Performance Summary", "Latest Eevee viewport performance summary");
+
+  prop = RNA_def_property(srna, "performance_profiler_viewport_report", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_performance_profiler_viewport_report_get",
+                                "rna_SceneEEVEE_performance_profiler_viewport_report_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Viewport Performance Report", "Latest Eevee viewport detailed stage report");
+
+  prop = RNA_def_property(srna, "performance_profiler_render_report", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_performance_profiler_render_report_get",
+                                "rna_SceneEEVEE_performance_profiler_render_report_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Render Performance Report", "Latest Eevee final render performance report");
 
   /* Indirect Lighting */
   prop = RNA_def_property(srna, "gi_diffuse_bounces", PROP_INT, PROP_NONE);
@@ -8702,10 +10202,338 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
   RNA_def_property_flag(prop, PROP_ANIMATABLE);
 
+  /* DLSS5 / DLSSNR viewport reconstruction. */
+  static const EnumPropertyItem sr_quality_items[] = {
+      {SCE_EEVEE_DLSS_SR_OFF, "OFF", 0, "Off", "Render at native resolution"},
+      {SCE_EEVEE_DLSS_SR_QUALITY, "QUALITY", 0, "Quality", "DLSS Super Resolution: quality"},
+      {SCE_EEVEE_DLSS_SR_BALANCED, "BALANCED", 0, "Balanced", "DLSS Super Resolution: balanced"},
+      {SCE_EEVEE_DLSS_SR_PERFORMANCE,
+       "PERFORMANCE",
+       0,
+       "Performance",
+       "DLSS Super Resolution: performance"},
+      {SCE_EEVEE_DLSS_SR_CUSTOM,
+       "CUSTOM",
+       0,
+       "Custom",
+       "DLSS Super Resolution: custom input resolution using the Quality preset"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  for (const char *name : {"dlss_sr_viewport_quality", "dlss_sr_render_quality"}) {
+    prop = RNA_def_property(srna, name, PROP_ENUM, PROP_NONE);
+    RNA_def_property_enum_sdna(prop, nullptr, name);
+    RNA_def_property_enum_items(prop, sr_quality_items);
+    RNA_def_property_enum_default(prop, SCE_EEVEE_DLSS_SR_OFF);
+    RNA_def_property_ui_text(prop,
+                             STREQ(name, "dlss_sr_viewport_quality") ? "Viewport SR" : "Render SR",
+                             "Super resolution with resampled auxiliary passes; "
+                             "explicit precise mask output uses native rendering");
+    RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+    RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss_pass_update");
+  }
+  for (const char *name : {"dlss_sr_viewport_percentage", "dlss_sr_render_percentage"}) {
+    prop = RNA_def_property(srna, name, PROP_FLOAT, PROP_PERCENTAGE);
+    RNA_def_property_float_sdna(prop, nullptr, name);
+    RNA_def_property_range(prop, 50.0f, 100.0f);
+    RNA_def_property_ui_range(prop, 50.0f, 100.0f, 100, 1);
+    RNA_def_property_ui_text(prop,
+                             "Input Resolution",
+                             "Input width and height as a percentage of output, rounded to pixels "
+                             "and limited to the runtime-supported range. 100% does not upscale");
+    RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+    RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss_pass_update");
+  }
+  prop = RNA_def_property(srna, "dlss_sr_viewport_status", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_dlss_sr_viewport_status_get",
+                                "rna_SceneEEVEE_dlss_sr_viewport_status_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Viewport SR Status", "Latest Super Resolution status");
+  prop = RNA_def_property(srna, "dlss_sr_render_status", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_dlss_sr_render_status_get",
+                                "rna_SceneEEVEE_dlss_sr_render_status_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Render SR Status", "Latest Super Resolution status");
+  prop = RNA_def_property(srna, "dlss5_mask_aov", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "dlss5_mask_aov");
+  RNA_def_property_ui_text(
+      prop,
+      "Mask AOV",
+      "Value AOV: black preserves the pre-NR image, white uses NR. Empty means full image");
+  RNA_def_property_string_search_func(
+      prop, "rna_SceneEEVEE_mask_aov_search", PROP_STRING_SEARCH_SUGGESTION);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss_pass_update");
+  prop = RNA_def_property(srna, "dlss5_mask_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "dlss5_mask_invert", 1);
+  RNA_def_property_ui_text(
+      prop, "Invert Mask", "Invert finite mask values after clamping to zero through one");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+  prop = RNA_def_property(srna, "dlss5_mask_aov_output", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "dlss5_mask_aov_output", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Output Precise Mask AOV",
+      "Use native rendering for an exact mask pass instead of a resampled SR pass");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss_pass_update");
+  prop = RNA_def_property(srna, "dlss5_viewport_status", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, "rna_SceneEEVEE_dlss5_viewport_status_get",
+                                "rna_SceneEEVEE_dlss5_viewport_status_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Viewport Status", "Latest DLSSNR execution status for this scene");
+
+  prop = RNA_def_property(srna, "dlss5_render_status", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, "rna_SceneEEVEE_dlss5_render_status_get",
+                                "rna_SceneEEVEE_dlss5_render_status_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Render Status", "Latest DLSSNR execution status for this scene");
+
+  prop = RNA_def_property(srna, "dlss5_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "dlss5_mode");
+  RNA_def_property_enum_items(prop, dlss5_mode_items);
+  RNA_def_property_enum_default(prop, SCE_EEVEE_DLSS5_OFF);
+  RNA_def_property_ui_text(
+      prop,
+      "DLSS5",
+      "Enable NVIDIA Neural Rendering for the EEVEE viewport and final render");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_render_scale", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "dlss5_render_scale");
+  RNA_def_property_enum_items(prop, dlss5_render_scale_items);
+  RNA_def_property_enum_default(prop, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Legacy Film Scale",
+      "Deprecated compatibility setting; final renders now retain native resolution, "
+      "including when Neural Rendering is unavailable");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "dlss5_intensity");
+  RNA_def_property_range(prop, 0.0f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01f, 3);
+  RNA_def_property_ui_text(
+      prop,
+      "Intensity",
+      "Neural Rendering strength. RenoDX / OptiScaler / Image Converter use 0-2; "
+      "2.0 is the measured ceiling");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_style", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "dlss5_style");
+  RNA_def_property_enum_items(prop, dlss5_style_items);
+  RNA_def_property_enum_default(prop, 2);
+  RNA_def_property_ui_text(
+      prop, "Style", "DLSSNR style. Cinematic matches Unity DLSSNR and the Image Converter demo");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_local_tone_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "dlss5_local_tone_strength");
+  RNA_def_property_range(prop, 0.0f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01f, 3);
+  RNA_def_property_ui_text(
+      prop, "Local Tone", "Preserve local tone structure during reconstruction");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_local_structure_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "dlss5_local_structure_strength");
+  RNA_def_property_range(prop, 0.0f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01f, 3);
+  RNA_def_property_ui_text(
+      prop, "Local Structure", "Preserve local geometric and shading structure");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_skin_structure_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "dlss5_skin_structure_strength");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 0.01f, 3);
+  RNA_def_property_ui_text(
+      prop, "Skin Structure", "Adjust preservation of fine skin-like surface structure");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_use_auto_mask", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "dlss5_use_auto_mask", 1);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Auto Mask", "Enable the DLSSNR automatic reconstruction mask");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  prop = RNA_def_property(srna, "dlss5_ui_correction", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "dlss5_ui_correction", 1);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "UI Correction", "Preserve screen-space UI elements during reconstruction");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_dlss5_update");
+
+  static const EnumPropertyItem stencil_surface_resolution_items[] = {
+      {0, "FULL", 0, "Full", "Use the current render-buffer resolution"},
+      {1, "HALF", 0, "Half", "Use half width and height"},
+      {2, "QUARTER", 0, "Quarter", "Use quarter width and height"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "stencil_surface_resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_surface_resolution");
+  RNA_def_property_enum_items(prop, stencil_surface_resolution_items);
+  RNA_def_property_enum_default(prop, 0);
+  RNA_def_property_ui_text(
+      prop, "Writer Surface Resolution", "Resolution of stencil writer surface sampling");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_render_update");
+
+  static const EnumPropertyItem npr_forward_refraction_items[] = {
+      {0, "LEGACY", 0, "Traditional", "Draw Forward surfaces after all Deferred layers"},
+      {1,
+       "LAYERED",
+       0,
+       "Forward Refraction Layers",
+       "Include opted-in Forward objects in the backgrounds sampled by higher NPR refraction "
+       "layers"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "npr_forward_refraction_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "npr_forward_refraction_mode");
+  RNA_def_property_enum_items(prop, npr_forward_refraction_items);
+  RNA_def_property_ui_text(
+      prop, "Forward Refraction", "Forward background scheduling for NPR Refraction");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_outline", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_outline", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Outline",
+      "Enable Eevee screen-space outlines from Outline Control nodes and the Outline render pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem outline_surface_identity_items[] = {
+      {0, "LEGACY", 0, "Outline ID (Compatible)", "Use the outline region ID for occlusion"},
+      {1,
+       "OBJECT_INSTANCE",
+       0,
+       "Object Instance",
+       "Separate surface occlusion from outline regions"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "outline_surface_identity", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, outline_surface_identity_items);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop, "Occlusion Identity", "How outlines identify the receiving surface");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem outline_viewport_resolution_items[] = {
+      {0, "FULL", 0, "1\xC3\x97", "Full viewport resolution"},
+      {1, "THREE_QUARTERS", 0, "0.75\xC3\x97", "Three-quarter width and height"},
+      {2, "HALF", 0, "0.5\xC3\x97", "Half width and height"},
+      {3, "QUARTER", 0, "0.25\xC3\x97", "Quarter width and height"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "outline_viewport_resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, outline_viewport_resolution_items);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop,
+                           "Viewport Resolution",
+                           "Resolution of screen-space outlines in the viewport. Lower values "
+                           "improve performance but soften or lose fine outlines. Final renders "
+                           "always use full resolution");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "ray_tracing_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, ray_tracing_method_items);
   RNA_def_property_ui_text(
       prop, "Tracing Method", "Select the tracing method used to find scene-ray intersections");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "is_hardware_raytracing_supported", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_boolean_funcs(
+      prop, "rna_SceneEEVEE_is_hardware_raytracing_supported_get", nullptr);
+  RNA_def_property_ui_text(
+      prop, "Hardware Ray Tracing Supported", "The active GPU backend supports hardware ray queries");
+
+  prop = RNA_def_property(srna, "use_hardware_raytracing_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "hardware_raytracing_features", RAYTRACE_EEVEE_HARDWARE_SHADOWS);
+  RNA_def_property_ui_text(prop, "Hardware Shadows", "Trace shadow rays against scene geometry");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_hardware_raytracing_reflections", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "hardware_raytracing_features", RAYTRACE_EEVEE_HARDWARE_REFLECTIONS);
+  RNA_def_property_ui_text(prop, "Hardware Reflections", "Trace reflections against scene geometry");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_hardware_raytracing_refractions", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "hardware_raytracing_features", RAYTRACE_EEVEE_HARDWARE_REFRACTIONS);
+  RNA_def_property_ui_text(prop, "Hardware Refractions", "Trace transmission through scene geometry");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_hardware_raytracing_gi", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "hardware_raytracing_features", RAYTRACE_EEVEE_HARDWARE_GI);
+  RNA_def_property_ui_text(prop, "Hardware GI", "Trace diffuse indirect lighting against scene geometry");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_hardware_raytracing_secondary_gi", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "hardware_raytracing_features", RAYTRACE_EEVEE_HARDWARE_SECONDARY_GI);
+  RNA_def_property_ui_text(prop,
+                           "GI in Reflections/Refractions",
+                           "Trace one diffuse bounce at reflected and refracted surfaces using "
+                           "physical material proxies (additional ray cost)");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hardware_raytracing_secondary_gi_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_text(prop, "Receiver GI Rays", "Diffuse rays per specular hit and render sample");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ray_tracing_reflection_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 16);
+  RNA_def_property_ui_text(prop, "Reflection Bounces", "Maximum hardware reflection traversal depth");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ray_tracing_refraction_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 16);
+  RNA_def_property_ui_text(prop, "Refraction Bounces", "Maximum hardware refraction traversal depth");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hardware_raytracing_shadow_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 16);
+  RNA_def_property_ui_text(prop, "Shadow Rays", "Rays per pixel and light for hardware shadows");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hardware_raytracing_shadow_color_intensity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Shadow Color", "Saturation of transmission shadows");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hardware_raytracing_shadow_transparency", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Shadow Transparency", "Blend opaque and transmission shadows");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_jitter_viewport", PROP_BOOLEAN, PROP_NONE);
@@ -9945,11 +11773,14 @@ void RNA_def_scene(BlenderRNA *brna)
   rna_def_view3d_cursor(brna);
   rna_def_selected_uv_element(brna);
   rna_def_display_safe_areas(brna);
+  rna_def_scene_filter_material(brna);
+  rna_def_scene_render_texture(brna);
   rna_def_scene_display(brna);
   rna_def_raytrace_eevee(brna);
   rna_def_scene_eevee(brna);
   rna_def_scene_hydra(brna);
   rna_def_view_layer_aov(brna);
+  rna_def_view_layer_native_postfx_output(brna);
   rna_def_view_layer_lightgroup(brna);
   rna_def_view_layer_eevee(brna);
   rna_def_scene_gpencil(brna);

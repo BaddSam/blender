@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "DNA_node_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_space_types.h"
 
 #include "BLI_math_rotation_c.hh"
@@ -18,10 +19,19 @@
 #include "BKE_context.hh"
 #include "BKE_node_runtime.hh"
 
+#include "CLG_log.h"
+
 #include "IMB_colormanagement.hh"
+
+#include "RNA_access.hh"
+#include "RNA_prototypes.hh"
+
+#include "UI_interface_layout.hh"
+#include "UI_resources.hh"
 
 #include "node_shader_util.hh"
 
+#include "NOD_shader_light_nodes.hh"
 #include "NOD_socket_search_link.hh"
 
 #include "RE_engine.h"
@@ -30,10 +40,20 @@
 
 namespace blender {
 
-bool sh_node_poll_default(const bke::bNodeType * /*ntype*/,
+static bool line_field_node(const bke::bNodeType *type, const bNodeTree *tree)
+{
+  return tree->type == NTREE_NPR_LINE &&
+         ELEM(type->type_legacy, SH_NODE_VALUE, SH_NODE_RGB, SH_NODE_MATH,
+              SH_NODE_VECTOR_MATH, SH_NODE_MAP_RANGE, SH_NODE_VALTORGB,
+              SH_NODE_MIX, SH_NODE_COMBXYZ, SH_NODE_SEPXYZ, SH_NODE_TEX_IMAGE,
+              SH_NODE_CURVE_FLOAT, SH_NODE_TEX_WHITE_NOISE);
+}
+
+bool sh_node_poll_default(const bke::bNodeType *ntype,
                           const bNodeTree *ntree,
                           const char **r_disabled_hint)
 {
+  if (line_field_node(ntype, ntree)) { return true; }
   if (!STREQ(ntree->idname, "ShaderNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader node tree");
     return false;
@@ -41,10 +61,11 @@ bool sh_node_poll_default(const bke::bNodeType * /*ntype*/,
   return true;
 }
 
-static bool sh_geo_poll_default(const bke::bNodeType * /*ntype*/,
+static bool sh_geo_poll_default(const bke::bNodeType *ntype,
                                 const bNodeTree *ntree,
                                 const char **r_disabled_hint)
 {
+  if (line_field_node(ntype, ntree)) { return true; }
   if (!STR_ELEM(ntree->idname, "ShaderNodeTree", "GeometryNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader or geometry node tree");
     return false;
@@ -52,10 +73,11 @@ static bool sh_geo_poll_default(const bke::bNodeType * /*ntype*/,
   return true;
 }
 
-static bool common_poll_default(const bke::bNodeType * /*ntype*/,
+static bool common_poll_default(const bke::bNodeType *ntype,
                                 const bNodeTree *ntree,
                                 const char **r_disabled_hint)
 {
+  if (line_field_node(ntype, ntree)) { return true; }
   if (!STR_ELEM(ntree->idname, "ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader, geometry, or compositor node tree");
     return false;
@@ -121,19 +143,130 @@ bool object_cycles_shader_nodes_poll(const bContext *C)
   return STREQ(engine_type->idname, "CYCLES");
 }
 
+bool eevee_shader_nodes_poll(const bContext *C)
+{
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  if (!ELEM(
+          snode->shaderfrom, SNODE_SHADER_OBJECT, SNODE_SHADER_WORLD, SNODE_SHADER_FILTER, SNODE_SHADER_NPR))
+  {
+    return false;
+  }
+  const RenderEngineType *engine_type = CTX_data_engine_type(C);
+  return STREQ(engine_type->idname, "BLENDER_EEVEE");
+}
+
 bool object_eevee_shader_nodes_poll(const bContext *C)
 {
   if (!object_shader_nodes_poll(C)) {
     return false;
   }
   const RenderEngineType *engine_type = CTX_data_engine_type(C);
-  return STREQ(engine_type->idname, "BLENDER_EEVEE") ||
-         STREQ(engine_type->idname, "BLENDER_EEVEE");
+  return STREQ(engine_type->idname, "BLENDER_EEVEE");
+}
+
+bool light_eevee_shader_nodes_poll(const bContext *C)
+{
+  return nodes::light_eevee_shader_nodes_poll(C);
+}
+
+bool object_or_npr_eevee_shader_nodes_poll(const bContext *C)
+{
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  if (!ELEM(snode->shaderfrom, SNODE_SHADER_OBJECT, SNODE_SHADER_NPR)) {
+    return false;
+  }
+  const RenderEngineType *engine_type = CTX_data_engine_type(C);
+  return STREQ(engine_type->idname, "BLENDER_EEVEE");
+}
+
+bool object_filter_or_npr_eevee_shader_nodes_poll(const bContext *C)
+{
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  if (!ELEM(snode->shaderfrom, SNODE_SHADER_OBJECT, SNODE_SHADER_FILTER, SNODE_SHADER_NPR)) {
+    return false;
+  }
+  const RenderEngineType *engine_type = CTX_data_engine_type(C);
+  return STREQ(engine_type->idname, "BLENDER_EEVEE");
+}
+
+bool filter_eevee_shader_nodes_poll(const bContext *C)
+{
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  if (snode->shaderfrom != SNODE_SHADER_FILTER) {
+    return false;
+  }
+  const RenderEngineType *engine_type = CTX_data_engine_type(C);
+  return STREQ(engine_type->idname, "BLENDER_EEVEE");
+}
+
+bool npr_shader_nodes_poll(const bContext *C)
+{
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  return snode->shaderfrom == SNODE_SHADER_NPR;
+}
+
+bool filter_or_npr_eevee_shader_nodes_poll(const bContext *C)
+{
+  return filter_eevee_shader_nodes_poll(C) || npr_shader_nodes_poll(C);
+}
+
+static BIFIconID aov_icon(const ViewLayer &view_layer, PointerRNA &ptr)
+{
+  const std::string aov_name = RNA_string_get(&ptr, "aov_name");
+  if (aov_name.empty()) {
+    return ICON_RECORD_OFF;
+  }
+
+  const ViewLayerAOV *aov = static_cast<const ViewLayerAOV *>(
+      BLI_findstring(&view_layer.aovs, aov_name.c_str(), offsetof(ViewLayerAOV, name)));
+  if (aov == nullptr) {
+    return ICON_RECORD_OFF;
+  }
+
+  switch (aov->type) {
+    case AOV_TYPE_COLOR:
+      return ICON_NODE_SOCKET_RGBA;
+    case AOV_TYPE_VALUE:
+      return ICON_NODE_SOCKET_FLOAT;
+  }
+  return ICON_RECORD_OFF;
+}
+
+void draw_aov_name_search(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+{
+  Scene *scene = CTX_data_scene(C);
+  if (scene == nullptr) {
+    layout.prop(ptr, "aov_name", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    return;
+  }
+
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  if (view_layer == nullptr) {
+    layout.prop(ptr, "aov_name", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    return;
+  }
+
+  PointerRNA view_layer_rna_ptr = RNA_pointer_create_id_subdata(
+      scene->id, RNA_ViewLayer, view_layer);
+  layout.prop_search(ptr, "aov_name", &view_layer_rna_ptr, "aovs", "", aov_icon(*view_layer, *ptr));
 }
 
 /* ****** */
 
-static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
+const bNodeSocket *node_shader_portal_out_source_socket(const bNode &portal_out)
+{
+  if (portal_out.type_legacy != SH_NODE_PORTAL_OUT) {
+    return nullptr;
+  }
+  const bNodeTree *tree = portal_out.runtime->owner_tree;
+  if (tree == nullptr) {
+    return nullptr;
+  }
+  tree->ensure_topology_cache();
+  return bke::node_tree_runtime::find_shader_portal_source_socket(*tree, portal_out);
+}
+
+static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const int /*dimensions*/)
 {
   const float *from = ns->vec;
 
@@ -159,6 +292,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
         case SOCK_STRING:
         case SOCK_MENU:
         case SOCK_BUNDLE:
+        case SOCK_IMAGE:
         case SOCK_CLOSURE:
           break;
         default:
@@ -187,6 +321,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
         case SOCK_STRING:
         case SOCK_MENU:
         case SOCK_BUNDLE:
+        case SOCK_IMAGE:
         case SOCK_CLOSURE:
           break;
         default:
@@ -211,6 +346,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
         case SOCK_STRING:
         case SOCK_MENU:
         case SOCK_BUNDLE:
+        case SOCK_IMAGE:
         case SOCK_CLOSURE:
           break;
         default:
@@ -239,6 +375,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
         case SOCK_STRING:
         case SOCK_MENU:
         case SOCK_BUNDLE:
+        case SOCK_IMAGE:
         case SOCK_CLOSURE:
           break;
         default:
@@ -267,6 +404,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
         case SOCK_STRING:
         case SOCK_MENU:
         case SOCK_BUNDLE:
+        case SOCK_IMAGE:
         case SOCK_CLOSURE:
           break;
         default:
@@ -279,6 +417,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns)
     case SOCK_STRING:
     case SOCK_MENU:
     case SOCK_BUNDLE:
+    case SOCK_IMAGE:
     case SOCK_CLOSURE:
       break;
     default:
@@ -306,7 +445,9 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
 
     /* The value is retrieved as float4, then stored using the type of the socket. */
     float4 vec(0.0f);
-    nodestack_get_vec(vec, socket->type, ns);
+    const int dimensions = socket->type == SOCK_VECTOR ?
+        socket->default_value_typed<bNodeSocketValueVector>()->dimensions : 0;
+    nodestack_get_vec(vec, socket->type, ns, dimensions);
 
     switch (socket->type) {
       case SOCK_FLOAT:
@@ -344,6 +485,10 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
       case SOCK_ROTATION:
         gs->type = GPU_VEC4;
         gs->value = vec;
+        break;
+      case SOCK_IMAGE:
+        gs->type = GPU_TEX_HANDLE;
+        gs->value = std::monostate{};
         break;
       case SOCK_SHADER:
         gs->type = GPU_CLOSURE;
@@ -395,6 +540,40 @@ void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs)
   ns->sockettype = gs->sockettype;
 }
 
+void node_shader_gpu_stack_from_portal_out(const bNode &portal_out,
+                                           bNodeStack *stack,
+                                           GPUNodeStack *out)
+{
+  int output_index = 0;
+  const bNodeSocket *available_output = nullptr;
+  for (const bNodeSocket &socket : portal_out.outputs) {
+    node_gpu_stack_from_data(&out[output_index], const_cast<bNodeSocket *>(&socket), nullptr);
+    if (socket.is_available() && available_output == nullptr) {
+      available_output = &socket;
+    }
+    output_index++;
+  }
+  out[output_index].end = true;
+
+  if (available_output == nullptr) {
+    return;
+  }
+
+  const bNodeSocket *source_socket = node_shader_portal_out_source_socket(portal_out);
+  if (source_socket == nullptr) {
+    return;
+  }
+
+  const bNodeStack *source_stack = node_get_socket_stack(stack, const_cast<bNodeSocket *>(source_socket));
+  if (source_stack == nullptr) {
+    return;
+  }
+
+  const int available_index = available_output->index();
+  node_gpu_stack_from_data(
+      &out[available_index], const_cast<bNodeSocket *>(available_output), const_cast<bNodeStack *>(source_stack));
+}
+
 static void gpu_stack_from_data_list(GPUNodeStack *gs,
                                      ListBaseT<bNodeSocket> *sockets,
                                      bNodeStack **ns)
@@ -414,7 +593,14 @@ static void data_from_gpu_stack_list(ListBaseT<bNodeSocket> *sockets,
 {
   int i = 0;
   for (bNodeSocket &socket : *sockets) {
-    if (ELEM(socket.type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA, SOCK_SHADER))
+    if (ELEM(socket.type,
+             SOCK_FLOAT,
+             SOCK_INT,
+             SOCK_BOOLEAN,
+             SOCK_VECTOR,
+             SOCK_RGBA,
+             SOCK_SHADER,
+             SOCK_IMAGE))
     {
       node_data_from_gpu_stack(ns[i], &gs[i]);
       i++;
@@ -548,6 +734,9 @@ void ntreeExecGPUNodes(bNodeTreeExec *exec,
         node_get_stack(node, stack, nsin, nsout);
         gpu_stack_from_data_list(gpuin, &node->inputs, nsin);
         gpu_stack_from_data_list(gpuout, &node->outputs, nsout);
+        if (node->type_legacy == SH_NODE_PORTAL_OUT) {
+          nodeexec->data.data = stack;
+        }
         if (node->typeinfo->gpu_fn(mat, node, &nodeexec->data, gpuin, gpuout)) {
           data_from_gpu_stack_list(&node->outputs, nsout, gpuout);
         }
@@ -567,6 +756,27 @@ void node_shader_gpu_default_tex_coord(GPUMaterial *mat, bNode *node, GPUNodeLin
     *link = GPU_attribute(mat, CD_ORCO, "");
     node_shader_gpu_bump_tex_coord(mat, node, link);
   }
+}
+
+void *node_shader_gpu_image_user_storage(GPUMaterial *mat, const bNode &node)
+{
+  const bNode &original = node.runtime->original ? *node.runtime->original : node;
+  if (node.storage && original.storage) {
+    return original.storage;
+  }
+
+  static CLG_LogRef texture_log = {"node.shader.texture"};
+  CLOG_WARN(&texture_log,
+            "Missing %s storage in GPU shader '%s', node '%s' (%s, id %d), compiled node '%s'. "
+            "%s",
+            node.storage ? "original node" : "compiled node",
+            GPU_material_get_name(mat),
+            original.name,
+            node.idname,
+            original.identifier,
+            node.name,
+            node.storage ? "Using the compiled node's ImageUser." : "Using an empty texture.");
+  return node.storage;
 }
 
 void node_shader_gpu_tex_mapping(GPUMaterial *mat,

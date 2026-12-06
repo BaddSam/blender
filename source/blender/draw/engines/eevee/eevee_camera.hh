@@ -19,6 +19,17 @@
 
 namespace blender::eevee {
 
+bool camera_data_from_object(const Scene *scene,
+                            const Object *camera_ob,
+                            int2 extent,
+                            CameraData &r_data,
+                            bool use_panorama = false);
+
+void camera_view_matrices(const CameraData &cam,
+                          ePanoramicFace face,
+                          float4x4 &r_viewmat,
+                          float4x4 &r_winmat);
+
 class Instance;
 
 inline float4x4 cubeface_mat(int face)
@@ -118,6 +129,12 @@ class Camera {
   /** Just for tracking camera changes, use Instance::camera_orig_object for data access. */
   Object *last_camera_object_ = nullptr;
   bool camera_changed_ = false;
+  /** View projection matrix of the last #sync, to detect view changes. */
+  float4x4 last_persmat_ = float4x4::zero();
+  bool view_changed_ = true;
+  float3 last_position_ = float3(0.0f);
+  int2 last_render_extent_ = int2(-1);
+  bool position_changed_ = true;
 
  public:
   Camera(Instance &inst, CameraData &data) : inst_(inst), data_(data) {};
@@ -125,6 +142,7 @@ class Camera {
 
   void init();
   void sync();
+  void override(const CameraData &data, bool is_camera_object);
 
   /**
    * Getters
@@ -177,6 +195,15 @@ class Camera {
   bool camera_changed() const
   {
     return camera_changed_;
+  }
+  /** True if the view or projection changed since the previous sync. */
+  bool view_changed() const
+  {
+    return view_changed_;
+  }
+  bool position_changed() const
+  {
+    return position_changed_;
   }
 
  private:

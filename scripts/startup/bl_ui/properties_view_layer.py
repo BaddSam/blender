@@ -5,6 +5,7 @@
 from bpy.types import Menu, Panel, UIList, ViewLayer
 from bpy.app.translations import contexts as i18n_contexts
 
+from bl_ui.generic_ui_list import draw_ui_list
 from rna_prop_ui import PropertyPanel
 
 
@@ -35,6 +36,26 @@ class VIEWLAYER_UL_aov(UIList):
         split = row.split(factor=0.65)
         split.row().prop(item, "name", text="", icon=self.aov_icon(item), emboss=False)
         split.row().prop(item, "type", text="", emboss=False)
+
+
+class VIEWLAYER_UL_native_postfx_outputs(UIList):
+    def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_propname, _index):
+        output = item
+        if self.layout_type in {'DEFAULT', 'COMPACT'}:
+            row = layout.row(align=True)
+            row.prop(
+                output,
+                "enabled",
+                text="",
+                emboss=False,
+                icon='HIDE_OFF' if output.enabled else 'HIDE_ON',
+            )
+            icon = 'ERROR' if not output.is_valid else 'RENDERLAYERS'
+            row.prop(output, "name", text="", icon=icon, emboss=False)
+            row.prop(output, "source", text="", emboss=False)
+        elif self.layout_type == 'GRID':
+            layout.alignment = 'CENTER'
+            layout.label(text="", icon='RENDERLAYERS')
 
 
 class ViewLayerButtonsPanel:
@@ -121,9 +142,11 @@ class VIEWLAYER_PT_eevee_layer_passes_data(ViewLayerButtonsPanel, Panel):
 
         scene = context.scene
         view_layer = context.view_layer
+        view_layer_eevee = view_layer.eevee
 
         col = layout.column()
         col.prop(view_layer, "use_pass_combined")
+        col.prop(view_layer, "use_pass_pre_fx")
         col.prop(view_layer, "use_pass_z")
         col.prop(view_layer, "use_pass_mist")
         col.prop(view_layer, "use_pass_normal")
@@ -132,6 +155,13 @@ class VIEWLAYER_PT_eevee_layer_passes_data(ViewLayerButtonsPanel, Panel):
         sub.active = not scene.render.use_motion_blur
         sub.prop(view_layer, "use_pass_vector")
         col.prop(view_layer, "use_pass_grease_pencil", text="Grease Pencil")
+        sub = col.column()
+        sub.active = scene.eevee.use_outline
+        sub.prop(view_layer_eevee, "use_pass_outline", text="Outline")
+        sub = col.column()
+        sub.active = scene.eevee.use_geometry_lines
+        sub.prop(view_layer_eevee, "use_geometry_lines", text="Geometry Lines")
+        sub.prop(view_layer_eevee, "use_pass_geometry_line", text="Geometry Line Pass")
 
         view_layer_eevee = view_layer.eevee
         prefs = context.preferences
@@ -227,6 +257,8 @@ class ViewLayerAOVPanelHelper(ViewLayerButtonsPanel):
         sub.operator("scene.view_layer_remove_aov", icon='REMOVE', text="")
 
         aov = view_layer.active_aov
+        if aov and context.engine == 'BLENDER_EEVEE':
+            layout.prop(aov, "use_sr_nearest")
         if aov and not aov.is_valid:
             layout.label_multiline(text="Conflicts with another render pass with the same name", icon='STATUS_ERROR')
 
@@ -234,6 +266,49 @@ class ViewLayerAOVPanelHelper(ViewLayerButtonsPanel):
 class VIEWLAYER_PT_layer_passes_aov(ViewLayerAOVPanelHelper, Panel):
     bl_parent_id = "VIEWLAYER_PT_layer_passes"
     COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+
+class VIEWLAYER_PT_layer_passes_native_postfx(ViewLayerButtonsPanel, Panel):
+    bl_label = "Native Camera FX Outputs"
+    bl_parent_id = "VIEWLAYER_PT_layer_passes"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        view_layer = context.view_layer
+
+        list_col = layout.column()
+        list_col.use_property_split = False
+        list_col.use_property_decorate = False
+        draw_ui_list(
+            list_col,
+            context,
+            class_name="VIEWLAYER_UL_native_postfx_outputs",
+            unique_id="view_layer_native_postfx_outputs",
+            list_path="view_layer.native_postfx_outputs",
+            active_index_path="view_layer.active_native_postfx_output_index",
+        )
+
+        output = view_layer.active_native_postfx_output
+        if output is None:
+            return
+
+        col = layout.column()
+        col.prop(output, "name")
+        col.prop(output, "enabled")
+        col.prop(output, "source")
+        if output.source == 'AOV':
+            col.prop_search(output, "source_aov", view_layer, "aovs", text="AOV")
+
+        row = col.row(align=True)
+        row.prop(output, "use_motion_blur", toggle=True)
+        row.prop(output, "use_depth_of_field", toggle=True)
+
+        if not output.is_valid:
+            col.label(text="Conflicts with another pass, has an unavailable source, or exceeds the limit", icon='ERROR')
 
 
 class ViewLayerCryptomattePanelHelper(ViewLayerButtonsPanel):
@@ -370,11 +445,13 @@ classes = (
     VIEWLAYER_PT_eevee_layer_passes_light,
     VIEWLAYER_PT_layer_passes_cryptomatte,
     VIEWLAYER_PT_layer_passes_aov,
+    VIEWLAYER_PT_layer_passes_native_postfx,
     VIEWLAYER_PT_layer_passes_lightgroups,
     VIEWLAYER_PT_filter,
     VIEWLAYER_PT_override,
     VIEWLAYER_PT_layer_custom_props,
     VIEWLAYER_UL_aov,
+    VIEWLAYER_UL_native_postfx_outputs,
 )
 
 if __name__ == "__main__":  # only for live edit.

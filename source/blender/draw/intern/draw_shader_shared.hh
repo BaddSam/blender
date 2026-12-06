@@ -506,6 +506,11 @@ inline uint blocker_shadow_set_get(ObjectInfos object_infos)
   return (object_infos.light_and_shadow_set_membership >> 8u) & 0xFFu;
 }
 
+inline bool world_environment_disabled_get(ObjectInfos object_infos)
+{
+  return (object_infos.light_and_shadow_set_membership & 0x10000u) != 0u;
+}
+
 struct [[host_shared]] ObjectBounds {
   /**
    * Uploaded as vertex (0, 4, 3, 1) of the bbox in local space, matching XYZ axis order.
@@ -646,6 +651,15 @@ struct [[host_shared]] ObjectAttribute {
 #ifndef GPU_SHADER
 BLI_STATIC_ASSERT_ALIGN(ObjectAttribute, 20)
 #endif
+
+/* Referenced-object records are packed into the existing ObjectAttribute SSBO. */
+#define DRW_REFERENCED_OBJECT_DATA_MAGIC 0x524F4431u /* "ROD1" */
+#define DRW_REFERENCED_OBJECT_DATA_ABI_VERSION 1u
+#define DRW_REFERENCED_OBJECT_DATA_RECORD_STRIDE 10u
+
+/* Independent dynamic table in the shared ObjectAttribute SSBO, not a per-light fixed array. */
+#define DRW_LIGHT_SHADER_PARAMETER_HEADER 1u
+#define DRW_LIGHT_SHADER_PARAMETER_MAGIC 0x4C535031u /* "LSP1" */
 
 struct [[host_shared]] LayerAttribute {
   float4 data;

@@ -16,6 +16,7 @@
 #include "eevee_light_data.bsl.hh"
 #include "eevee_light_eval.bsl.hh"
 #include "eevee_light_iter.bsl.hh"
+#include "eevee_material_shadow.bsl.hh"
 #include "eevee_lightprobe.bsl.hh"
 #include "eevee_lightprobe_plane.bsl.hh"
 #include "eevee_nodetree.bsl.hh"
@@ -31,6 +32,41 @@
 #include "gpu_shader_math_base.bsl.hh"
 #include "gpu_shader_sampling.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
+
+#if defined(NPR_SHADER) || defined(MAT_FILTER)
+void input_aov_impl(uint hash, TextureHandle &color, TextureHandle &value);
+bool TextureHandle_is_scene_depth(TextureHandle tex);
+#endif
+
+#ifdef MAT_FILTER
+int2 filter_graph_output_extent();
+bool TextureHandle_stores_transmittance_alpha(TextureHandle tex);
+int2 filter_output_extent();
+#endif
+
+#ifdef NPR_SHADER
+float4 g_combined_color;
+float4 g_diffuse_color;
+float4 g_diffuse_direct;
+float4 g_diffuse_indirect;
+float3 g_average_normal;
+float4 g_specular_color;
+float4 g_specular_direct;
+float4 g_specular_indirect;
+
+void npr_input_impl(TextureHandle &combined_color,
+                    TextureHandle &diffuse_color,
+                    TextureHandle &diffuse_direct,
+                    TextureHandle &diffuse_indirect,
+                    TextureHandle &specular_color,
+                    TextureHandle &specular_direct,
+                    TextureHandle &specular_indirect,
+                    TextureHandle &emission,
+                    TextureHandle &position,
+                    TextureHandle &normal);
+void npr_refraction_impl(TextureHandle &combined_color, TextureHandle &position);
+#endif
+
 
 namespace eevee {
 
@@ -80,6 +116,7 @@ struct ShadingData {
   /** Ray properties (approximation). */
   float ray_depth;
   float ray_length;
+  packed_float3 hit_view_origin;
   uchar ray_type;
   /** Is hair. */
   bool is_strand;
@@ -87,6 +124,19 @@ struct ShadingData {
   bool front_facing;
 
   LightAccumulation light_accum;
+
+  /* NPR state is scoped to each material evaluation, not process-wide globals. */
+  packed_float4 npr_diffusion;
+  float npr_diffusion_weight;
+  bool npr_diffusion_scope;
+  packed_float3 npr_rim;
+  packed_float3 bake_color;
+  float bake_color_weight;
+  int bake_principled_depth;
+  packed_float3 displacement_base;
+  packed_float3 forward_lighting_P;
+  float depth_offset_base_view_z;
+  packed_float3 world_view_position;
 
   packed_float3 emission;
   packed_float3 transmittance;
@@ -134,6 +184,7 @@ struct ShadingData {
     Reservoir<ClosureUndetermined> r = closure_get(pipe, i);
     ClosureUndetermined cl = r.data;
     cl.color *= r.get_final_weight() * additional_weight;
+    cl.npr.additive *= r.get_final_weight() * additional_weight;
     return cl;
   }
 };
@@ -155,25 +206,31 @@ struct KernelGlobals {
 
   [[resource_table]] [[condition(!is_occupancy_pipe)]] UtilityTexture util_tx;
 
-  [[resource_table]] [[condition(use_ambient_occlusion)]] eevee::HiZ hiz;
+  [[resource_table]] [[condition(use_ambient_occlusion || use_hiz_data)]] eevee::HiZ hiz;
 
   [[resource_table]] [[condition(use_aov_output)]] eevee::RenderPassOutput renderpass_out;
 
   [[resource_table]] [[condition(use_raycast)]] eevee::Raycast raycast;
   [[resource_table]] [[condition(use_raycast)]] draw::ViewCulling view_culling;
+  [[resource_table]] [[condition(use_hardware_raycast)]] eevee::HardwareRaycast hardware_raycast;
 
   [[resource_table]] [[condition(use_forward_lighting)]] eevee::LightEvalIterator light_eval;
-  [[resource_table]] [[condition(use_forward_lighting)]] eevee::LightprobeRenderData lightprobes;
+  [[resource_table]] [[condition(use_forward_lighting || use_lightprobe_data)]]
+  eevee::LightprobeRenderData lightprobes;
   [[resource_table]] [[condition(use_forward_lighting)]]
   eevee::LightprobePlaneRenderData lightprobe_planes;
 
-  [[resource_table]] [[condition(use_forward_lighting && use_transparency)]]
+  [[resource_table]] [[condition(use_forward_lighting && use_transparency || use_screenspace_info)]]
   eevee::PreviousLayerHiZ previous_layer_hiz;
-  [[resource_table]] [[condition(use_forward_lighting && use_transparency)]]
+  [[resource_table]] [[condition(use_forward_lighting && use_transparency || use_screenspace_info)]]
   eevee::PreviousLayerRadiance previous_layer_radiance;
 
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::LightRenderData lrd;
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::ShadowRenderData srd;
+  [[resource_table, condition(use_material_shadow_query)]] eevee::MaterialShadowQuery material_shadow;
+  [[resource_table]] eevee::LightEvalConstants light_eval_constants;
+  [[resource_table]] [[condition(use_lighting_nodes && use_light_shader_texture_eval)]]
+  eevee::LightShaderEvalData light_shader;
 
   uint resource_id_get(const ShadingData &sd)
   {
@@ -225,6 +282,61 @@ struct KernelGlobals {
   }
 };
 
+#if defined(NPR_SHADER) || defined(MAT_FILTER)
+float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 offset, bool texel_offset);
+float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex);
+float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv);
+#else
+float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 offset, bool texel_offset)
+{
+  return float4(0.0f);
+}
+float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex)
+{
+  return TextureHandle_eval(kg, sd, tex, float2(0.0f), false);
+}
+float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv)
+{
+  return TextureHandle_eval(kg, sd, tex, uv, false);
+}
+#endif
+
+uint draw_info_context_flags()
+{
+  [[resource_table]] const eevee::Uniform &uni = resource_table_get(eevee::Uniform);
+  return uni.pipeline_buf.draw_context;
+}
+
+float2 render_info_samples()
+{
+#ifdef CREATE_INFO_eevee_Sampling
+  [[resource_table]] const eevee::Sampling &sampling = resource_table_get(eevee::Sampling);
+  return float2(float(sampling.sampling_buf.sample_index),
+                float(max(sampling.sampling_buf.sample_count, 1)));
+#else
+  return float2(0.0f, 1.0f);
+#endif
+}
+
+float3 coordinate_incoming(KernelGlobals &kg, const ShadingData &sd, float3 P)
+{
+#ifdef MAT_HIT_EVAL
+  return safe_normalize(sd.hit_view_origin - P);
+#else
+  return kg.view_matrices_get(sd).world_incident_vector(P);
+#endif
+}
+
+float3 lightprobe_world_sample(KernelGlobals &kg, ShadingData &sd, float3 L, float lod)
+{
+  if (kg.pipe.use_forward_lighting || kg.pipe.use_lightprobe_data) [[static_branch]] {
+    float3 V = coordinate_incoming(kg, sd, sd.P);
+    eevee::LightProbeSample probe_sample = kg.lightprobes.load(sd.frag_co.xy, sd.P, sd.Ng, V);
+    return kg.lightprobes.spheres.spherical_sample_normalized_with_parallax(probe_sample, sd.P, L, lod);
+  }
+  return float3(0.0f);
+}
+
 void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_rand)
 {
   sd.closure_bins[0].reset(closure_rand);
@@ -240,6 +352,7 @@ void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_ran
   sd.volume_absorption = float3(0.0f);
 
   sd.emission = float3(0.0f);
+  sd.npr_rim = float3(0.0f);
   sd.transmittance = float3(0.0f);
   sd.volume_scattering = float3(0.0f);
   sd.volume_absorption = float3(0.0f);
@@ -256,6 +369,8 @@ template<typename T> void closure_base_copy(ClosureUndetermined &cl, T in_cl)
   cl.color = in_cl.color;
   cl.N = in_cl.N;
   cl.type = closure_type_get(in_cl);
+  cl.data = float4(0.0f);
+  cl.npr = closure_npr_direct_default();
 }
 
 template void closure_base_copy<ClosureDiffuse>(ClosureUndetermined &, ClosureDiffuse);
@@ -268,75 +383,93 @@ template void closure_base_copy<ClosureThinRefraction>(ClosureUndetermined &,
                                                        ClosureThinRefraction);
 template void closure_base_copy<ClosureSheen>(ClosureUndetermined &, ClosureSheen);
 
-/* Single BSDFs. */
-Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)
+#ifdef MAT_BAKE_COLOR
+
+void bake_color_accumulate(ShadingData &sd, float3 color, float weight)
+{
+  if (weight <= 1e-5f) {
+    return;
+  }
+  sd.bake_color += max(color, float3(0.0f)) * weight;
+  sd.bake_color_weight += weight;
+}
+
+void bake_color_principled_begin(ShadingData &sd, float3 base_color, float weight)
+{
+  bake_color_accumulate(sd, base_color, weight);
+  sd.bake_principled_depth += 1;
+}
+
+void bake_color_principled_end(ShadingData &sd)
+{
+  sd.bake_principled_depth = max(sd.bake_principled_depth - 1, 0);
+}
+
+bool bake_color_use_closure_accumulator(const ShadingData &sd)
+{
+  return sd.bake_principled_depth == 0;
+}
+
+float3 bake_color_resolve(const ShadingData &sd)
+{
+  return sd.bake_color;
+}
+#endif
+
+
+void closure_select(ShadingData &sd,
+                    Reservoir<ClosureUndetermined> &reservoir,
+                    ClosureUndetermined candidate)
+{
+  if (sd.npr_diffusion_weight <= 0.0f) {
+    return;
+  }
+  candidate.color *= sd.npr_diffusion_weight;
+  candidate.npr.additive *= sd.npr_diffusion_weight;
+  float sampling_weight = candidate.weight();
+#if defined(MAT_NPR_SURFACE_DIFFUSION) && !defined(MAT_CAPTURE) && !defined(MAT_BAKE_COLOR)
+  candidate.npr.diffusion = sd.npr_diffusion;
+  if (candidate.npr.diffusion.w > 0.0f && reduce_max(candidate.npr.diffusion.xyz) > 0.0f) {
+    /* Dark texels still need the diffusion metadata to receive neighboring radiance. */
+    sampling_weight = max(sampling_weight, sd.npr_diffusion_weight);
+  }
+#endif
+  reservoir.add(candidate, sampling_weight);
+}
+
+void closure_select_diffuse(KernelGlobals &kg, ShadingData &sd, ClosureUndetermined cl)
 {
   if (kg.pipe.use_diffuse) [[static_branch]] {
-    ClosureUndetermined cl;
-    closure_base_copy(cl, diffuse);
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]
     {
       /* Use second slot so we can have diffuse + translucent without noise. */
-      closure_select(sd.closure_bins[1], cl);
+      closure_select(sd, sd.closure_bins[1], cl);
     }
     else {
       /* Either is single closure or use same bin as transmission bin. */
-      closure_select(sd.closure_bins[0], cl);
+      closure_select(sd, sd.closure_bins[0], cl);
     }
   }
-  return Closure(0);
 }
 
 Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureOrenNayar oren_nayar)
 {
-  if (kg.pipe.use_diffuse) [[static_branch]] {
-    ClosureUndetermined cl;
-    closure_base_copy(cl, oren_nayar);
-    cl.data.x = oren_nayar.roughness;
-    if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
-        [[static_branch]]
-    {
-      /* Use second slot so we can have diffuse + translucent without noise. */
-      closure_select(sd.closure_bins[1], cl);
-    }
-    else {
-      /* Either is single closure or use same bin as transmission bin. */
-      closure_select(sd.closure_bins[0], cl);
-    }
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, oren_nayar.color, 1.0f);
   }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, oren_nayar);
+  cl.data.x = oren_nayar.roughness;
+  closure_select_diffuse(kg, sd, cl);
   return Closure(0);
 }
 
-Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsurface)
-{
-  if (kg.pipe.use_sss) [[static_branch]] {
-    ClosureUndetermined cl;
-    closure_base_copy(cl, subsurface);
-    cl.data.rgb = subsurface.sss_radius;
-    /* Transmission Closures are always in first bin. */
-    closure_select(sd.closure_bins[0], cl);
-  }
-  return Closure(0);
-}
-
-Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent translucent)
-{
-  if (kg.pipe.use_translucent) [[static_branch]] {
-    ClosureUndetermined cl;
-    closure_base_copy(cl, translucent);
-    /* Transmission Closures are always in first bin. */
-    closure_select(sd.closure_bins[0], cl);
-  }
-  return Closure(0);
-}
-
-Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection)
+void closure_select_reflection(KernelGlobals &kg, ShadingData &sd, ClosureUndetermined cl)
 {
   if (kg.pipe.use_reflection) [[static_branch]] {
-    ClosureUndetermined cl;
-    closure_base_copy(cl, reflection);
-    cl.data.r = reflection.roughness;
     if (kg.pipe.use_clearcoat) [[static_branch]] {
       /* Alternate between two bins on a per closure basis.
        * Allow clearcoat layer without noise.
@@ -348,19 +481,19 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection refle
       if (kg.pipe.closure_bin_count == 2) [[static_branch]] {
         /* Multiple reflection closures. */
         if (sd.closure_reflection_bin) {
-          closure_select(sd.closure_bins[1], cl);
+          closure_select(sd, sd.closure_bins[1], cl);
         }
         else {
-          closure_select(sd.closure_bins[0], cl);
+          closure_select(sd, sd.closure_bins[0], cl);
         }
       }
       else if (kg.pipe.closure_bin_count == 3) [[static_branch]] {
         /* Multiple reflection closures and one other closure. */
         if (sd.closure_reflection_bin) {
-          closure_select(sd.closure_bins[2], cl);
+          closure_select(sd, sd.closure_bins[2], cl);
         }
         else {
-          closure_select(sd.closure_bins[1], cl);
+          closure_select(sd, sd.closure_bins[1], cl);
         }
       }
       else {
@@ -372,31 +505,333 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection refle
     else {
       if (kg.pipe.closure_bin_count == 1) [[static_branch]] {
         /* Only one reflection closure is present in the whole tree. */
-        closure_select(sd.closure_bins[0], cl);
+        closure_select(sd, sd.closure_bins[0], cl);
       }
       else if (kg.pipe.closure_bin_count == 2) [[static_branch]] {
         /* Only one reflection and one other closure. */
-        closure_select(sd.closure_bins[1], cl);
+        closure_select(sd, sd.closure_bins[1], cl);
       }
       else if (kg.pipe.closure_bin_count == 3) [[static_branch]] {
         /* Only one reflection and two other closures. */
-        closure_select(sd.closure_bins[2], cl);
+        closure_select(sd, sd.closure_bins[2], cl);
       }
     }
   }
 
+}
+
+/* Color and additive radiance are weighted on entry, as for native 5.3 closures.
+ * The multiplier is illumination and must not be multiplied by the closure weight twice. */
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse,
+                         float3 multiplier,
+                         float3 additive,
+                         float indirect_weight,
+                         ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, diffuse.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, diffuse);
+  cl.npr.multiplier = multiplier;
+  cl.npr.additive = additive;
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  cl.npr.enabled = true;
+  closure_select_diffuse(kg, sd, cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse,
+                         float3 multiplier,
+                         float3 additive,
+                         float indirect_weight)
+{
+  return closure_eval_npr(kg, sd, diffuse, multiplier, additive, indirect_weight,
+                          closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse, float3 multiplier, float3 additive)
+{
+  return closure_eval_npr(kg, sd, diffuse, multiplier, additive, 1.0f);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsurface,
+                         float3 multiplier,
+                         float3 additive,
+                         float indirect_weight,
+                         ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, subsurface.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, subsurface);
+  cl.data.rgb = subsurface.sss_radius;
+  cl.npr.multiplier = multiplier;
+  cl.npr.additive = additive;
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  cl.npr.enabled = true;
+  closure_select(sd, sd.closure_bins[0], cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsurface,
+                         float3 multiplier,
+                         float3 additive,
+                         float indirect_weight)
+{
+  return closure_eval_npr(kg, sd, subsurface, multiplier, additive, indirect_weight,
+                          closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsurface, float3 multiplier, float3 additive)
+{
+  return closure_eval_npr(kg, sd, subsurface, multiplier, additive, 1.0f);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection,
+                         float3 multiplier,
+                         float3 additive,
+                         float anisotropy,
+                         float3 tangent,
+                         float indirect_weight,
+                         ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, reflection.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, reflection);
+  tangent = closure_tangent_orthogonalize(reflection.N, tangent);
+  cl.data = float4(reflection.roughness, clamp(anisotropy, 0.0f, 1.0f), closure_tangent_pack(tangent));
+  cl.npr.multiplier = multiplier;
+  cl.npr.additive = additive;
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  cl.npr.enabled = true;
+  closure_select_reflection(kg, sd, cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection,
+                         float3 multiplier,
+                         float3 additive,
+                         float anisotropy,
+                         float3 tangent,
+                         float indirect_weight)
+{
+  return closure_eval_npr(kg, sd, reflection, multiplier, additive, anisotropy, tangent, indirect_weight,
+                          closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection, float3 multiplier, float3 additive)
+{
+  return closure_eval_npr(kg, sd, reflection, multiplier, additive, 0.0f, float3(0.0f), 1.0f);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection,
+                         float3 multiplier,
+                         float3 additive,
+                         float anisotropy,
+                         float3 tangent)
+{
+  return closure_eval_npr(kg, sd, reflection, multiplier, additive, anisotropy, tangent, 1.0f);
+}
+
+void closure_npr_rim_add(KernelGlobals &kg, ShadingData &sd, float3 radiance, float weight)
+{
+#if defined(MAT_NPR_SURFACE_DIFFUSION) && !defined(MAT_CAPTURE) && !defined(MAT_BAKE_COLOR)
+  if (sd.npr_diffusion.w > 0.0f && reduce_max(sd.npr_diffusion.xyz) > 0.0f) {
+    ClosureUndetermined cl = closure_new(CLOSURE_BSDF_DIFFUSE_ID);
+    cl.N = sd.N;
+    cl.npr.enabled = true;
+    cl.npr.indirect_weight = 0.0f;
+    cl.npr.additive = radiance * weight;
+    closure_select_diffuse(kg, sd, cl);
+    return;
+  }
+#endif
+  sd.npr_rim += radiance * weight * sd.npr_diffusion_weight;
+}
+
+/* Native layers inside the NPR node retain native direct-light evaluation. Their independent
+ * indirect gain is metadata, not albedo and not a request to replace direct lighting. */
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse,
+                                float indirect_weight,
+                                ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, diffuse.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, diffuse);
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  closure_select_diffuse(kg, sd, cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse, float indirect_weight)
+{
+  return closure_eval_npr_native(kg, sd, diffuse, indirect_weight, closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection,
+                                float indirect_weight,
+                                ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, reflection.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, reflection);
+  cl.data = float4(reflection.roughness, 0.0f, 0.0f, 0.0f);
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  closure_select_reflection(kg, sd, cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection, float indirect_weight)
+{
+  return closure_eval_npr_native(kg, sd, reflection, indirect_weight, closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent translucent,
+                                float indirect_weight,
+                                ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, translucent.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, translucent);
+  cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+  cl.npr.light_policy = policy;
+  closure_select(sd, sd.closure_bins[0], cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent translucent, float indirect_weight)
+{
+  return closure_eval_npr_native(kg, sd, translucent, indirect_weight, closure_npr_light_policy_default());
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refraction, ClosureNPRLightPolicy policy)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, refraction.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, refraction);
+  cl.data = float4(refraction.roughness, refraction.ior, 0.0f, 0.0f);
+  cl.npr.light_policy = policy;
+  closure_select(sd, sd.closure_bins[0], cl);
+  return Closure(0);
+}
+
+Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction refraction, ClosureNPRLightPolicy policy)
+{
+  ClosureUndetermined cl;
+  closure_base_copy(cl, refraction);
+  cl.data = float4(refraction.roughness, 0.0f, 0.0f, 0.0f);
+  cl.npr.light_policy = policy;
+  closure_select(sd, sd.closure_bins[0], cl);
+  return Closure(0);
+}
+
+
+/* Single BSDFs. */
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, diffuse.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, diffuse);
+  closure_select_diffuse(kg, sd, cl);
+  return Closure(0);
+}
+
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsurface)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, subsurface.color, 1.0f);
+  }
+#endif
+  if (kg.pipe.use_sss) [[static_branch]] {
+    ClosureUndetermined cl;
+    closure_base_copy(cl, subsurface);
+    cl.data.rgb = subsurface.sss_radius;
+    /* Transmission Closures are always in first bin. */
+    closure_select(sd, sd.closure_bins[0], cl);
+  }
+  return Closure(0);
+}
+
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent translucent)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, translucent.color, 1.0f);
+  }
+#endif
+  if (kg.pipe.use_translucent) [[static_branch]] {
+    ClosureUndetermined cl;
+    closure_base_copy(cl, translucent);
+    /* Transmission Closures are always in first bin. */
+    closure_select(sd, sd.closure_bins[0], cl);
+  }
+  return Closure(0);
+}
+
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection reflection)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, reflection.color, 1.0f);
+  }
+#endif
+  ClosureUndetermined cl;
+  closure_base_copy(cl, reflection);
+  cl.data.r = reflection.roughness;
+  closure_select_reflection(kg, sd, cl);
   return Closure(0);
 }
 
 Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refraction)
 {
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, refraction.color, 1.0f);
+  }
+#endif
   if (kg.pipe.use_refraction) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, refraction);
     cl.data.r = refraction.roughness;
     cl.data.g = refraction.ior;
     /* Transmission Closures are always in first bin. */
-    closure_select(sd.closure_bins[0], cl);
+    closure_select(sd, sd.closure_bins[0], cl);
   }
   return Closure(0);
 }
@@ -408,21 +843,32 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction r
     closure_base_copy(cl, refraction);
     cl.data.r = refraction.roughness;
     /* Transmission Closures are always in first bin. */
-    closure_select(sd.closure_bins[0], cl);
+    closure_select(sd, sd.closure_bins[0], cl);
   }
   return Closure(0);
 }
 
-Closure closure_eval(KernelGlobals & /*kg*/, ShadingData &sd, ClosureEmission emission)
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureEmission emission)
 {
-  sd.emission += emission.emission;
+#if defined(MAT_NPR_SURFACE_DIFFUSION) && !defined(MAT_CAPTURE) && !defined(MAT_BAKE_COLOR)
+  if (sd.npr_diffusion.w > 0.0f && reduce_max(sd.npr_diffusion.xyz) > 0.0f) {
+    ClosureUndetermined cl = closure_new(CLOSURE_BSDF_DIFFUSE_ID);
+    cl.N = sd.N;
+    cl.npr.enabled = true;
+    cl.npr.indirect_weight = 0.0f;
+    cl.npr.additive = emission.emission;
+    closure_select_diffuse(kg, sd, cl);
+    return Closure(0);
+  }
+#endif
+  sd.emission += emission.emission * sd.npr_diffusion_weight;
   return Closure(0);
 }
 
 Closure closure_eval(KernelGlobals & /*kg*/, ShadingData &sd, ClosureTransparency transparency)
 {
-  sd.transmittance += transparency.transmittance;
-  sd.holdout += transparency.holdout;
+  sd.transmittance += transparency.transmittance * sd.npr_diffusion_weight;
+  sd.holdout += transparency.holdout * sd.npr_diffusion_weight;
   return Closure(0);
 }
 
@@ -509,6 +955,11 @@ Closure closure_eval(KernelGlobals &kg,
 /* Sheen BSDF. */
 Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSheen sheen)
 {
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, sheen.color, 1.0f);
+  }
+#endif
   if (kg.pipe.use_diffuse) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, sheen);
@@ -517,11 +968,11 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSheen sheen)
         [[static_branch]]
     {
       /* Use second slot so we can have sheen + translucent without noise. */
-      closure_select(sd.closure_bins[1], cl);
+      closure_select(sd, sd.closure_bins[1], cl);
     }
     else {
       /* Either is single closure or use same bin as transmission bin. */
-      closure_select(sd.closure_bins[0], cl);
+      closure_select(sd, sd.closure_bins[0], cl);
     }
   }
   return Closure(0);
@@ -667,7 +1118,62 @@ void raycast_eval(KernelGlobals &kg,
   }
 }
 
+void hardware_raycast_eval(KernelGlobals &kg,
+                           const ShadingData &sd,
+                           float3 position,
+                           float3 direction,
+                           float max_distance,
+                           bool self_only,
+                           bool &is_hit,
+                           bool &self_hit,
+                           float &hit_distance,
+                           float3 &hit_position,
+                           float3 &hit_normal,
+                           float4 &hit_attributes)
+{
+  if (kg.pipe.use_hardware_raycast) [[static_branch]] {
+    kg.hardware_raycast.trace(position,
+                              direction,
+                              max_distance,
+                              kg.resource_id_get(sd),
+                              sd.P,
+                              self_only,
+                              is_hit,
+                              self_hit,
+                              hit_distance,
+                              hit_position,
+                              hit_normal,
+                              hit_attributes);
+  }
+  else {
+    raycast_eval(kg,
+                 sd,
+                 position,
+                 direction,
+                 max_distance,
+                 self_only,
+                 is_hit,
+                 self_hit,
+                 hit_distance,
+                 hit_position,
+                 hit_normal);
+  }
+}
+
+float4 hardware_raycast_attribute(KernelGlobals &kg, float4 hit, int attribute_id, int &components)
+{
+  components = 0;
+#ifdef MAT_HARDWARE_RAYCAST_ATTRIBUTES
+  if (kg.pipe.use_hardware_raycast) [[static_branch]] {
+    return kg.hardware_raycast.attribute(hit, uint(attribute_id), components);
+  }
+#endif
+  return float4(0.0f);
+}
+
 float3 nodetree_displacement(KernelGlobals &kg, ShadingData &sd);
+float nodetree_depth_offset(KernelGlobals &kg, ShadingData &sd);
+float4 nodetree_npr(KernelGlobals &kg, ShadingData &sd);
 float4 closure_to_rgba(KernelGlobals &kg, ShadingData &sd, Closure cl);
 
 /**
@@ -932,10 +1438,51 @@ float derivative_scale_get(KernelGlobals &kg)
  *
  * \{ */
 
+#if defined(MAT_DISPLACEMENT_BUMP) && defined(GPU_FRAGMENT_SHADER) && \
+    (defined(TESS_NORMAL_GEOMETRY) || defined(MAT_DISPLACEMENT_GEOM_NORMAL))
+float3 displaced_surface_normal(KernelGlobals &kg, ShadingData &sd)
+{
+  constexpr float filter_width = 0.1f;
+
+
+  const float3 P_shading = sd.P;
+  const float3 N_shading = sd.N;
+  /* Same inputs as the vertex shader displacement. */
+  sd.P = sd.displacement_base;
+  sd.N = safe_normalize(sd.Ni);
+
+  /* Equivalent to `dF_branch` for a vector result. */
+  g_derivative_filter_width = filter_width * derivative_scale_get(kg);
+  g_derivative_flag = 1;
+  const float3 disp_x = nodetree_displacement(kg, sd);
+  g_derivative_flag = -1;
+  const float3 disp_y = nodetree_displacement(kg, sd);
+  g_derivative_flag = 0;
+  const float3 disp = nodetree_displacement(kg, sd);
+
+  const float3 dPdx = gpu_dfdx(sd.P) * g_derivative_filter_width;
+  const float3 dPdy = gpu_dfdy(sd.P) * g_derivative_filter_width;
+  const float3 T_x = dPdx - dot(dPdx, sd.N) * sd.N;
+  const float3 T_y = dPdy - dot(dPdy, sd.N) * sd.N;
+  float3 Ng = cross(T_x + disp_x - disp, T_y + disp_y - disp);
+
+  sd.P = P_shading;
+  sd.N = N_shading;
+  if (dot(Ng, Ng) < 1e-30f) {
+    return N_shading;
+  }
+  /* Keep the side of the shading normal, relative to the un-displaced surface. */
+  return normalize((dot(cross(T_x, T_y), N_shading) < 0.0f) ? -Ng : Ng);
+}
+#endif
+
 #if defined(MAT_DISPLACEMENT_BUMP) || defined(GLSL_CPP_STUBS)
 /* Return new shading normal. */
 float3 displacement_bump([[maybe_unused]] KernelGlobals &kg, ShadingData &sd)
 {
+#if defined(GPU_FRAGMENT_SHADER) && (defined(TESS_NORMAL_GEOMETRY) || defined(MAT_DISPLACEMENT_GEOM_NORMAL))
+  return displaced_surface_normal(kg, sd);
+#endif
   if (!kg.pipe.is_curves) [[static_branch]] {
     /* This is the filter width for automatic displacement + bump mapping, which is fixed.
      * NOTE: keep the same as default bump node filter width. */
@@ -1009,8 +1556,8 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
         coords.screen.xy = eevee::camera::uv_from_world(cam, P) * cam.uv_scale + cam.uv_bias;
       }
       else {
-        /* Using P and N both works in this case. In world shader P==N. */
-        coords.screen.xy = view.point_view_to_screen(view.normal_world_to_view(N)).xy;
+        /* Orthographic world rays share a direction; retain their varying view position. */
+        coords.screen.xy = view.point_view_to_screen(sd.world_view_position).xy;
         coords.screen.xy = coords.screen.xy * cam.uv_scale + cam.uv_bias;
       }
     }
@@ -1036,8 +1583,8 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
     coords.incoming = -P;
   }
   else {
-    coords.reflect = -reflect(view.world_incident_vector(P), N);
-    coords.incoming = view.world_incident_vector(P);
+    coords.incoming = coordinate_incoming(kg, sd, P);
+    coords.reflect = -reflect(coords.incoming, N);
   }
   return coords;
 }
@@ -1103,12 +1650,13 @@ float4 node_attribute_layer_impl(KernelGlobals &kg, const uint attr_hash)
   return vl_attributes.get(attr_hash);
 }
 
-void scene_time_uniforms(KernelGlobals &kg, float &seconds, float &frame)
+void scene_time_uniforms(KernelGlobals &kg, float &seconds, float &frame, float &timeline)
 {
   const eevee::Uniform &uni = kg.uniforms;
 
   seconds = uni.uniform_buf.scene.time;
   frame = uni.uniform_buf.scene.frame;
+  timeline = uni.uniform_buf.scene.timeline;
 }
 
 void light_iter_init(KernelGlobals &kg,
@@ -1176,8 +1724,27 @@ bool light_iter_should_skip(KernelGlobals &kg, eevee::light::VisibleLightIterato
   } \
   }
 
-void node_light_info_impl(
-    KernelGlobals &kg, const int light_index, float4 &color, float &power, float3 &position)
+bool native_light_shader_fetch([[resource_table]] KernelGlobals &kg,
+                               const ShadingData &sd,
+                               int light_index,
+                               float4 &result)
+{
+#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (kg.pipe.use_lighting_nodes && kg.light_eval_constants.use_light_shader_texture_eval)
+      [[static_branch]]
+  {
+    return kg.light_shader.fetch(light_index, int2(sd.frag_co.xy), result);
+  }
+#endif
+  return false;
+}
+
+void node_light_info_impl(KernelGlobals &kg,
+                          const ShadingData &sd,
+                          const int light_index,
+                          float4 &color,
+                          float &power,
+                          float3 &position)
 {
   if (kg.pipe.use_lighting_nodes) [[static_branch]] {
     const eevee::LightRenderData &lrd = kg.lrd;
@@ -1185,7 +1752,10 @@ void node_light_info_impl(
 
     LightData light = lrd.light_buf[light_index];
 
-    color = float4(light.color, 1.0f);
+    float4 evaluated;
+    color = native_light_shader_fetch(kg, sd, light_index, evaluated) ?
+                float4(evaluated.rgb, 1.0f) :
+                float4(light.color, 1.0f);
     /* Pre-divide power by PI,
      * so users get a closer match to physically correct energy by default. */
     power = light.point_power * M_1_PI;
@@ -1250,6 +1820,12 @@ void node_light_evaluation_impl(KernelGlobals &kg,
     /* Remove the base power (exposed in Light Info).
      * The goal is to get a somewhat normalized factor. */
     factor /= (light.point_power * M_1_PI);
+
+    float4 evaluated;
+    if (!is_directional && native_light_shader_fetch(kg, sd, light_index, evaluated)) {
+      /* The light shader defines distance falloff. Keep the LTC angular response. */
+      factor *= safe_rcp(light_point_light(light, is_directional, lv));
+    }
   }
 }
 
@@ -1259,11 +1835,53 @@ template void node_light_evaluation_impl<true>(
 template void node_light_evaluation_impl<false>(
     KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);
 
+float material_shadow_thickness(KernelGlobals &kg, const ShadingData &sd, float thickness)
+{
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    const eevee::MaterialShadowQuery &query = kg.material_shadow;
+    if (query.is_enabled() && thickness != 0.0f) {
+      const eevee::LightRenderData &lights = query.lights;
+      float total = 0.0f, count = 0.0f;
+      float limit = abs(thickness);
+      float3 position = sd.P;
+#ifdef MAT_DEPTH_OFFSET_NO_LIGHTING
+      position = sd.forward_lighting_P;
+#endif
+      float bias = min(limit * 0.001f, max(reduce_max(abs(position)) * 1.25e-6f, 1e-7f));
+      float3 inside = position - sd.Ng * bias;
+      for (uint index = 0u; index < lights.light_cull_buf.items_count; index++) {
+        LightData light = lights.light_buf[index];
+        bool directional = is_sun_light(light.type);
+        if (light.hwrt_shadow_layer < 0) {
+          continue;
+        }
+        LightVector vector = LightVector::get(light, directional, inside);
+        float attenuation = light_attenuation_surface(light, directional, vector) *
+                            light_attenuation_facing(light, vector.L, vector.dist, -sd.Ng, true);
+        if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
+          continue;
+        }
+        eevee::MaterialShadowTap hit = query.trace(inside, vector.L,
+            directional ? limit : min(limit, vector.dist), light.shadow_set_membership,
+            kg.resource_id_get(sd), false);
+        float distance = hit.blocker_distance + bias;
+        if (hit.visibility < 1.0f && distance > limit * 0.001f && distance < limit) {
+          total += distance;
+          count += 1.0f;
+        }
+      }
+      return count > 0.0f ? sign(thickness) * min(limit, total / count) : thickness;
+    }
+  }
+  return thickness;
+}
+
 void node_shadow_raycast_impl(KernelGlobals &kg,
                               const ShadingData &sd,
                               const int light_index,
                               float3 position,
                               float softness,
+                              float surface_position,
                               float4 &color)
 {
   if (kg.pipe.use_lighting_nodes) [[static_branch]] {
@@ -1272,6 +1890,27 @@ void node_shadow_raycast_impl(KernelGlobals &kg,
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
     LightData light = kg.lrd.light_buf[light_index];
 
+    if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+      const eevee::MaterialShadowQuery &query = kg.material_shadow;
+      if (query.is_enabled()) {
+#if defined(MAT_DEPTH_OFFSET_NO_LIGHTING) || defined(MAT_DEPTH)
+        if (surface_position > 0.5f) {
+          position = sd.forward_lighting_P;
+        }
+#endif
+        if (light.hwrt_shadow_layer >= 0) {
+          const bool directional = is_sun_light(light.type);
+          const ObjectInfos object = kg.object_infos_get(sd);
+          const float3 shadow = eevee::material_shadow_filter(
+              query, kg.uniforms, kg.view, light, directional, position, sd.Ng, sd.N,
+              object.shadow_terminator_normal_offset, object.shadow_terminator_geometry_offset,
+              kg.resource_id_get(sd), false, 1, -1.0f, 0.0f, query.samples(), float2(0.5f),
+              saturate(softness));
+          color.rgb = float3(shadow.x);
+        }
+        return;
+      }
+    }
     if (light.tilemap_index == LIGHT_NO_SHADOW) {
       return;
     }
@@ -1369,14 +2008,24 @@ void node_light_accumulation_impl(KernelGlobals &kg,
                                   float3 transmission_light,
                                   float3 transmission_color,
                                   float weight,
+                                  int active_lobes,
+                                  int explicit_color_lobes,
                                   Closure &result)
 {
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
   if (kg.pipe.use_lighting_nodes) [[static_branch]] {
     LightData light = kg.lrd.light_buf[light_index];
-    float3 diffuse_color_weight = diffuse_color * weight;
-    float3 glossy_color_weight = glossy_color * weight;
-    float3 transmission_color_weight = transmission_color * weight;
+    float3 diffuse_color_weight = (active_lobes & 1) != 0 ? diffuse_color * weight : float3(0.0f);
+    float3 glossy_color_weight = (active_lobes & 2) != 0 ? glossy_color * weight : float3(0.0f);
+    float3 transmission_color_weight = (active_lobes & 4) != 0 ? transmission_color * weight :
+                                                               float3(0.0f);
+    float4 evaluated;
+    if (native_light_shader_fetch(kg, sd, light_index, evaluated)) {
+      diffuse_light *= evaluated.a * ((explicit_color_lobes & 1) != 0 ? float3(1.0f) : evaluated.rgb);
+      glossy_light *= evaluated.a * ((explicit_color_lobes & 2) != 0 ? float3(1.0f) : evaluated.rgb);
+      transmission_light *= evaluated.a *
+                            ((explicit_color_lobes & 4) != 0 ? float3(1.0f) : evaluated.rgb);
+    }
     sd.light_accum.diffuse_light += diffuse_color_weight * diffuse_light *
                                     light.power_factor[LIGHT_DIFFUSE];
     sd.light_accum.glossy_light += glossy_color_weight * glossy_light *
@@ -1401,10 +2050,34 @@ void output_aov(KernelGlobals &kg,
                 float value,
                 uint hash,
                 float holdout,
-                eObjectInfoFlag ob_flag)
+                eObjectInfoFlag ob_flag,
+                uint source_resource,
+                float3 source_material)
 {
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    if (kg.material_shadow.material_shadow_phase == 1) {
+      return;
+    }
+  }
   if (kg.pipe.use_aov_output) [[static_branch]] {
+#ifdef MAT_FILTER
+  /* Filter passes render at a potentially reduced pass extent, but the render-pass buffers
+   * span the full stage extent. Rescale the fragment texel so scaled filter materials write
+   * their AOVs across the whole render-pass layer instead of the bottom-left corner. */
+  {
+    int2 pass_extent = filter_output_extent();
+    if (pass_extent.x > 0 && pass_extent.y > 0) {
+      int2 rp_extent = int2(imageSize(kg.renderpass_out.rp_color_img).xy);
+      if (rp_extent.x > 0 && rp_extent.y > 0) {
+        texel = clamp(int2(float2(texel) * (float2(rp_extent) / float2(pass_extent))),
+                      int2(0),
+                      rp_extent - int2(1));
+      }
+    }
+  }
+#endif
+
     const RenderBuffersInfoData &render_pass = kg.uniforms.uniform_buf.render_pass;
 
     uint total_len = render_pass.aovs.color_len + render_pass.aovs.value_len;
@@ -1443,7 +2116,34 @@ void output_aov(KernelGlobals &kg,
       else {
         rp_out.store_color(texel, int(render_pass.color_len + aov_index), out_aov);
       }
+#ifdef MAT_DEFERRED
+      int marker_base = render_pass.line_aov_marker_layers[hash_index / 4u][hash_index % 4u];
+      if (marker_base >= 0) {
+        rp_out.store_color(texel,
+                           marker_base,
+                           float4(float(source_resource & 2047u),
+                                  float((source_resource >> 11u) & 2047u),
+                                  float(source_resource >> 22u),
+                                  1.0f));
+        rp_out.store_color(texel, marker_base + 1, float4(source_material, 1.0f));
+      }
+#endif
     }
   }
 #endif
 }
+
+#ifndef REPEAT_BEGIN
+#  define REPEAT_BEGIN(count, var) \
+    for (var = 0; round(float(var)) < round(float(count)); var += 1) {
+#endif
+
+#ifndef REPEAT_END
+#  define REPEAT_END() }
+#endif
+
+#if (!defined(NPR_SHADER) || !defined(GPU_FRAGMENT_SHADER)) && !defined(FOREACH_LIGHT_BEGIN)
+#  define FOREACH_LIGHT_BEGIN( \
+      N, out_color, out_vector, out_distance, out_attenuation, out_shadow_mask)
+#  define FOREACH_LIGHT_END()
+#endif

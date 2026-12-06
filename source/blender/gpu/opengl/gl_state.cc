@@ -44,6 +44,9 @@ GLStateManager::GLStateManager()
 
   /* Limits. */
   glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, line_width_range_);
+  /* Binding indices use the combined unit domain; per-stage sampler counts are separate. */
+  glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &texture_unit_count_);
+  texture_unit_count_ = min_ii(texture_unit_count_, int(ARRAY_SIZE(textures_)));
 
   /* Force update using default state. */
   current_ = ~state;
@@ -188,6 +191,12 @@ void GLStateManager::set_depth_test(const GPUDepthTest value)
     case GPU_DEPTH_GREATER_EQUAL:
       func = GL_GEQUAL;
       break;
+    case GPU_DEPTH_NOT_EQUAL:
+      func = GL_NOTEQUAL;
+      break;
+    case GPU_DEPTH_NEVER:
+      func = GL_NEVER;
+      break;
     case GPU_DEPTH_ALWAYS:
     default:
       func = GL_ALWAYS;
@@ -203,23 +212,53 @@ void GLStateManager::set_depth_test(const GPUDepthTest value)
   }
 }
 
-void GLStateManager::set_stencil_test(const GPUStencilTest test, const GPUStencilOp operation)
+static GLenum stencil_op_to_gl(const GPUStencilOpType operation)
 {
   switch (operation) {
-    case GPU_STENCIL_OP_REPLACE:
-      glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-      break;
-    case GPU_STENCIL_OP_COUNT_DEPTH_PASS:
-      glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
-      glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
-      break;
-    case GPU_STENCIL_OP_COUNT_DEPTH_FAIL:
-      glStencilOpSeparate(GL_BACK, GL_KEEP, GL_DECR_WRAP, GL_KEEP);
-      glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_INCR_WRAP, GL_KEEP);
-      break;
-    case GPU_STENCIL_OP_NONE:
+    case GPU_STENCIL_OP_ZERO:
+      return GL_ZERO;
+    case GPU_STENCIL_OP_REPLACE_VALUE:
+      return GL_REPLACE;
+    case GPU_STENCIL_OP_INCREMENT_CLAMP:
+      return GL_INCR;
+    case GPU_STENCIL_OP_DECREMENT_CLAMP:
+      return GL_DECR;
+    case GPU_STENCIL_OP_INVERT:
+      return GL_INVERT;
+    case GPU_STENCIL_OP_INCREMENT_WRAP:
+      return GL_INCR_WRAP;
+    case GPU_STENCIL_OP_DECREMENT_WRAP:
+      return GL_DECR_WRAP;
+    case GPU_STENCIL_OP_KEEP:
     default:
-      glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+      return GL_KEEP;
+  }
+}
+
+void GLStateManager::set_stencil_test(const GPUStencilTest test, const GPUStencilOp operation)
+{
+  if (!GPU_stencil_op_is_custom(operation)) {
+    switch (operation) {
+      case GPU_STENCIL_OP_REPLACE:
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        break;
+      case GPU_STENCIL_OP_COUNT_DEPTH_PASS:
+        glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
+        glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
+        break;
+      case GPU_STENCIL_OP_COUNT_DEPTH_FAIL:
+        glStencilOpSeparate(GL_BACK, GL_KEEP, GL_DECR_WRAP, GL_KEEP);
+        glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_INCR_WRAP, GL_KEEP);
+        break;
+      default:
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        break;
+    }
+  }
+  else {
+    glStencilOp(stencil_op_to_gl(GPU_stencil_op_stencil_fail(operation)),
+                stencil_op_to_gl(GPU_stencil_op_depth_fail(operation)),
+                stencil_op_to_gl(GPU_stencil_op_depth_pass(operation)));
   }
 
   if (test != GPU_STENCIL_NONE) {
@@ -239,6 +278,21 @@ void GLStateManager::set_stencil_mask(const GPUStencilTest test, const GPUStateM
       break;
     case GPU_STENCIL_EQUAL:
       func = GL_EQUAL;
+      break;
+    case GPU_STENCIL_NEVER:
+      func = GL_NEVER;
+      break;
+    case GPU_STENCIL_LESS:
+      func = GL_LESS;
+      break;
+    case GPU_STENCIL_LEQUAL:
+      func = GL_LEQUAL;
+      break;
+    case GPU_STENCIL_GREATER:
+      func = GL_GREATER;
+      break;
+    case GPU_STENCIL_GEQUAL:
+      func = GL_GEQUAL;
       break;
     case GPU_STENCIL_ALWAYS:
       func = GL_ALWAYS;
@@ -435,7 +489,7 @@ void GLStateManager::set_blend(const GPUBlend value)
 
 void GLStateManager::texture_bind(Texture *tex_, GPUSamplerState sampler_state, int unit)
 {
-  BLI_assert(unit < GPU_max_textures());
+  BLI_assert(unit >= 0 && unit < texture_unit_count_);
   GLTexture *tex = static_cast<GLTexture *>(tex_);
   if (G.debug & G_DEBUG_GPU) {
     tex->check_feedback_loop();

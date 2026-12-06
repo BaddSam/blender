@@ -47,6 +47,11 @@ BsdfEval BsdfClosure::eval(const UtilityTexture &util_tx,
                            float3 L,
                            Thickness thickness) const
 {
+  if (closure_is_npr_reflection(*this)) {
+    float3x3 frame = closure_reflection_frame(*this);
+    return bxdf_ggx_anisotropic_eval(
+        L * frame, V * frame, bxdf_ggx_anisotropic_axes(this->data.x, this->data.y));
+  }
   switch (this->type) {
     case CLOSURE_BSDF_TRANSLUCENT_ID:
       return BsdfTranslucent::unpack(*this).eval(V, L, thickness);
@@ -166,9 +171,11 @@ void BsdfClosure::context_amend(float3 &V, Thickness thickness)
     case CLOSURE_BSDF_SHEEN_ID:
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID: {
+      ClosureNPRDirect saved_npr = this->npr;
       auto bsdf = BsdfMicrofacetRefract::unpack(*this);
       bsdf.context_amend(V, thickness);
       *this = bsdf.pack();
+      this->npr = saved_npr;
       break;
     }
     case CLOSURE_NONE_ID:

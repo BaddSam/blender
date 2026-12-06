@@ -86,7 +86,7 @@ class Sampling {
   Sampling(Instance &inst, ClampData &clamp_data) : inst_(inst), clamp_data_(clamp_data) {};
   ~Sampling() {};
 
-  void init(const Scene *scene);
+  void init(const Scene *scene, int viewport_pixel_size = 0);
   void init(const Object &probe_object);
   void end_sync();
   void step();
@@ -94,6 +94,14 @@ class Sampling {
   /* Viewport Only: Function to call to notify something in the scene changed.
    * This will reset accumulation. Do not call after end_sync() or during sample rendering. */
   void reset();
+
+  /** Discard all samples of a failed offline SR frame before a native retry. */
+  void restart_render()
+  {
+    sample_ = 0;
+    viewport_sample_ = 0;
+    reset_ = true;
+  }
 
   /* Viewport Only: true if an update happened in the scene and accumulation needs reset. */
   bool is_reset() const;
@@ -156,6 +164,12 @@ class Sampling {
   uint64_t sample_index() const
   {
     return sample_;
+  }
+
+  /* 0 based accumulation progress for the current viewport view. */
+  uint64_t viewport_sample_index() const
+  {
+    return max_ii(viewport_sample_, 0);
   }
 
   /* Updates the current progress towards the time limit. Must be called after a sample has been

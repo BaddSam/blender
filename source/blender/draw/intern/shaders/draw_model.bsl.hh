@@ -110,3 +110,10 @@ struct Attributes {
 };
 
 }  // namespace draw
+
+/* NPR referenced objects share the draw attribute buffer, including non-material light data. */
+ObjectAttribute draw_referenced_attribute_get(uint index)
+{
+  [[resource_table]] const draw::Attributes &attributes = resource_table_get(draw::Attributes);
+  return attributes.drw_attrs[index];
+}

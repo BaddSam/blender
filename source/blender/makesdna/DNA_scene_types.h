@@ -2631,6 +2631,7 @@ struct SceneDisplay {
 enum RaytraceEEVEE_Flag : int {
   RAYTRACE_EEVEE_USE_DENOISE = (1 << 0),
   RAYTRACE_EEVEE_USE_BACKFACE = (1 << 1),
+  RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS = (1 << 2),
 };
 ENUM_OPERATORS(RaytraceEEVEE_Flag)
 
@@ -2645,8 +2646,22 @@ enum RaytraceEEVEE_Method : int {
   /* NOTE: Each method contains the previous one. */
   RAYTRACE_EEVEE_METHOD_PROBE = 0,
   RAYTRACE_EEVEE_METHOD_SCREEN = 1,
-  /* TODO(fclem): Hardware ray-tracing. */
-  // RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
+  RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
+};
+
+enum RaytraceEEVEE_HardwareFeature : int {
+  RAYTRACE_EEVEE_HARDWARE_GI = (1 << 0),
+  RAYTRACE_EEVEE_HARDWARE_SHADOWS = (1 << 1),
+  RAYTRACE_EEVEE_HARDWARE_REFLECTIONS = (1 << 2),
+  RAYTRACE_EEVEE_HARDWARE_REFRACTIONS = (1 << 3),
+  RAYTRACE_EEVEE_HARDWARE_SECONDARY_GI = (1 << 4),
+};
+ENUM_OPERATORS(RaytraceEEVEE_HardwareFeature)
+
+enum RaytraceEEVEE_GISpatialSamples : int {
+  RAYTRACE_EEVEE_GI_SPATIAL_8 = 8,
+  RAYTRACE_EEVEE_GI_SPATIAL_16 = 16,
+  RAYTRACE_EEVEE_GI_SPATIAL_32 = 32,
 };
 
 /**
@@ -2668,7 +2683,8 @@ struct RaytraceEEVEE {
   /** Allow to scale radiance contribution for backface hits. */
   float backface_radiance_scale = 0.25f;
 
-  char _pad[4] = {};
+  /** Diffuse hardware GI rays per low-resolution gather point. */
+  int gi_spatial_samples = RAYTRACE_EEVEE_GI_SPATIAL_16;
 };
 
 /** #SceneEEVEE::flag */
@@ -2702,12 +2718,98 @@ enum eSceneEEVEE_Flag : int {
   SCE_EEVEE_SHADOW_JITTERED_VIEWPORT = (1 << 26),
   SCE_EEVEE_VOLUME_CUSTOM_RANGE = (1 << 27),
   SCE_EEVEE_FAST_GI_ENABLED = (1 << 28),
+  SCE_EEVEE_PERFORMANCE_PROFILER = (1 << 29),
+  SCE_EEVEE_PERFORMANCE_PROFILER_STAGE_LIST = (1 << 30),
+  SCE_EEVEE_PERFORMANCE_PROFILER_SORT_BY_TIME = (1 << 31),
 };
 ENUM_OPERATORS(eSceneEEVEE_Flag)
+
+/** #SceneEEVEE.dlss5_mode */
+enum SceneEEVEEDLSS5Mode : char {
+  SCE_EEVEE_DLSS5_OFF = 0,
+  SCE_EEVEE_DLSSNR = 1,
+};
+
+enum SceneEEVEEDLSSSRQuality : char {
+  SCE_EEVEE_DLSS_SR_OFF = 0,
+  SCE_EEVEE_DLSS_SR_QUALITY = 1,
+  SCE_EEVEE_DLSS_SR_BALANCED = 2,
+  SCE_EEVEE_DLSS_SR_PERFORMANCE = 3,
+  SCE_EEVEE_DLSS_SR_CUSTOM = 4,
+};
 
 enum FastGI_Method : char {
   FAST_GI_FULL = 0,
   FAST_GI_AO_ONLY = 1,
+};
+
+enum SceneEEVEERenderTextureSource {
+  SCE_EEVEE_RENDER_TEXTURE_SOURCE_COLOR = 0,
+  SCE_EEVEE_RENDER_TEXTURE_SOURCE_GRAYSCALE = 1,
+  SCE_EEVEE_RENDER_TEXTURE_SOURCE_DEPTH = 2,
+  SCE_EEVEE_RENDER_TEXTURE_SOURCE_NORMAL = 3,
+};
+
+enum SceneEEVEERenderTextureUpdateMode {
+  SCE_EEVEE_RENDER_TEXTURE_UPDATE_EVERY_SAMPLE = 0,
+  SCE_EEVEE_RENDER_TEXTURE_UPDATE_EVERY_FRAME = 1,
+  SCE_EEVEE_RENDER_TEXTURE_UPDATE_MANUAL = 2,
+};
+
+enum SceneEEVEERenderTextureFormat {
+  SCE_EEVEE_RENDER_TEXTURE_FORMAT_RGBA16F = 0,
+  SCE_EEVEE_RENDER_TEXTURE_FORMAT_RGBA32F = 1,
+  SCE_EEVEE_RENDER_TEXTURE_FORMAT_R16F = 2,
+  SCE_EEVEE_RENDER_TEXTURE_FORMAT_R32F = 3,
+};
+
+enum SceneEEVEEFilterExecutionStage {
+  SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD = 0,
+  SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE = 1,
+  SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG = 2,
+  SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX = 3,
+};
+
+enum SceneEEVEEStageOutputView {
+  SCE_EEVEE_STAGE_VIEW_OFF = 0,
+  SCE_EEVEE_STAGE_VIEW_BACKGROUND = 1,
+  SCE_EEVEE_STAGE_VIEW_DEFERRED = 2,
+  SCE_EEVEE_STAGE_VIEW_FILTER_BEFORE_VOLUME_FOG = 3,
+  SCE_EEVEE_STAGE_VIEW_VOLUME_RESOLVE = 4,
+  SCE_EEVEE_STAGE_VIEW_AMBIENT_OCCLUSION = 5,
+  SCE_EEVEE_STAGE_VIEW_FORWARD = 6,
+  SCE_EEVEE_STAGE_VIEW_FILTER_BEFORE_POSTFX = 7,
+  SCE_EEVEE_STAGE_VIEW_MOTION_BLUR = 8,
+  SCE_EEVEE_STAGE_VIEW_FILTER_BEFORE_DEPTH_OF_FIELD = 9,
+  SCE_EEVEE_STAGE_VIEW_DEPTH_OF_FIELD = 10,
+  SCE_EEVEE_STAGE_VIEW_FILTER_BEFORE_COMPOSITE = 11,
+  SCE_EEVEE_STAGE_VIEW_FINAL = 12,
+};
+
+struct SceneRenderTexture {
+  SceneRenderTexture *next, *prev;
+  char name[64];
+  struct Object *camera;
+  int uid;
+  int resolution_x;
+  int resolution_y;
+  char enabled;
+  char source;
+  char update_mode;
+  char format;
+  int manual_update;
+  char use_compositor_output;
+  char _pad[3];
+};
+
+struct SceneFilterMaterial {
+  SceneFilterMaterial *next, *prev;
+  char name[64];
+  int uid;
+  char enabled;
+  char execution_stage;
+  char _pad[2];
+  struct Material *material;
 };
 
 struct SceneEEVEE {
@@ -2723,6 +2825,9 @@ struct SceneEEVEE {
 
   int taa_samples = 16;
   int taa_render_samples = 64;
+  /** Writer-surface buffer size: full, half or quarter per dimension. */
+  int stencil_surface_resolution = 0;
+  char _pad_stencil_surface[4] = {};
 
   float volumetric_start = 0.1f;
   float volumetric_end = 100.0f;
@@ -2776,13 +2881,69 @@ struct SceneEEVEE {
 
   RaytraceEEVEE_Method ray_tracing_method = RAYTRACE_EEVEE_METHOD_SCREEN;
 
+  /** Explicit opt-in through ray_tracing_method; never enabled when loading older files. */
+  int hardware_raytracing_features = RAYTRACE_EEVEE_HARDWARE_GI |
+                                    RAYTRACE_EEVEE_HARDWARE_SHADOWS |
+                                    RAYTRACE_EEVEE_HARDWARE_REFLECTIONS |
+                                    RAYTRACE_EEVEE_HARDWARE_REFRACTIONS;
+  int ray_tracing_reflection_bounces = 3;
+  int ray_tracing_refraction_bounces = 3;
+  int hardware_raytracing_shadow_samples = 2;
+  /** Independent diffuse ray budget for surfaces seen in reflections/refractions. Opt-in. */
+  int hardware_raytracing_secondary_gi_samples = 8;
+  char _pad_hwrt[4] = {};
+  float hardware_raytracing_shadow_color_intensity = 0.5f;
+  float hardware_raytracing_shadow_transparency = 0.5f;
+
   struct RaytraceEEVEE ray_tracing_options;
 
   float overscan = 3.0f;
   float light_threshold = 0.01f;
 
+  ListBase filter_materials = {};
+  ListBase render_textures = {};
+  struct bNodeTree *filter_graph = nullptr;
+  struct bNodeTree *geometry_line_tree = nullptr;
+  void *_pad_geometry_line_tree = nullptr;
+  int use_geometry_lines = 0;
+  int _pad_geometry_lines = 0;
+  void *_pad3 = nullptr;
+  int active_filter_material_index = -1;
+  int active_render_texture_index = -1;
+  int next_filter_material_uid = 1;
+  int next_render_texture_uid = 1;
+  int performance_profiler_average_window = 8;
+  int performance_profiler_viewport_pause = 0;
+  int stage_output_view = SCE_EEVEE_STAGE_VIEW_OFF;
+  float dlss5_intensity = 1.0f;
+  float dlss5_local_tone_strength = 1.0f;
+  float dlss5_local_structure_strength = 1.0f;
+  float dlss5_skin_structure_strength = -1.0f;
+  SceneEEVEEDLSS5Mode dlss5_mode = SCE_EEVEE_DLSS5_OFF;
+  char dlss5_use_auto_mask = false;
+  char dlss5_ui_correction = false;
+  char dlss5_render_scale = 1;
+  /* 0 Default, 1 Natural, 2 Cinematic — OptiScaler / Unity DLSSNR. */
+  char dlss5_style = 2;
+  char _pad_dlss5[3] = {};
+  SceneEEVEEDLSSSRQuality dlss_sr_viewport_quality = SCE_EEVEE_DLSS_SR_OFF;
+  SceneEEVEEDLSSSRQuality dlss_sr_render_quality = SCE_EEVEE_DLSS_SR_OFF;
+  char dlss5_mask_invert = false;
+  char dlss5_mask_aov_output = false;
+  char dlss5_mask_aov[64] = "";
+  char _pad_dlss_sr[4] = {};
+  char use_outline = true;
+  /** Zero preserves the traditional Forward-after-Deferred pipeline. */
+  char npr_forward_refraction_mode = 0;
+  /** Viewport outline resolution: 0 = full, 1 = 3/4, 2 = half, 3 = quarter. */
+  char outline_viewport_resolution = 0;
+  /** Outline occlusion identity: 0 = legacy region ID, 1 = draw instance. */
+  char outline_surface_identity = 0;
+  float dlss_sr_viewport_percentage = 80.0f;
+  float dlss_sr_render_percentage = 80.0f;
+
   float time_limit = 0.0f;
-  char _pad2[12] = {};
+  char _pad_time_limit[4] = {};
 };
 
 struct SceneGpencil {

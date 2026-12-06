@@ -1793,6 +1793,10 @@ void blo_do_versions_userdef(UserDef *userdef)
     }
   }
 
+  if (!USER_VERSION_ATLEAST(501, 34)) {
+    userdef->uiflag |= USER_MATERIAL_SELECTOR_PREVIEWS;
+  }
+
   if (!USER_VERSION_ATLEAST(502, 13)) {
     userdef->nodes_stack_limit = 100;
   }

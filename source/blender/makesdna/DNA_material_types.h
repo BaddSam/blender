@@ -173,6 +173,31 @@ enum eMaterial_SurfaceRenderMethod : char {
   MA_SURFACE_METHOD_FORWARD = 1,
 };
 
+/** #Material::eevee_domain */
+enum {
+  MA_EEVEE_DOMAIN_SURFACE = 0,
+  MA_EEVEE_DOMAIN_FILTER = 1,
+};
+
+/** #Material::outline_shell_render_method */
+enum eMaterial_OutlineShellRenderMethod : char {
+  MA_OUTLINE_SHELL_DEFERRED = 0,
+  MA_OUTLINE_SHELL_FORWARD = 1,
+};
+
+/** #Material::outline_shell_transparency_method */
+enum eMaterial_OutlineShellTransparencyMethod : char {
+  MA_OUTLINE_SHELL_DITHERED = 0,
+  MA_OUTLINE_SHELL_CLIP = 1,
+  MA_OUTLINE_SHELL_BLENDED = 2,
+};
+
+/** #Material::outline_shell_flag */
+enum eMaterial_OutlineShellFlag : char {
+  MA_OUTLINE_SHELL_CAST_SHADOW = 1 << 0,
+  MA_OUTLINE_SHELL_SELF_OCCLUSION = 1 << 1,
+};
+
 /** #Material::volume_intersection_method */
 enum eMaterial_VolumeIntersectionMethod : char {
   MA_VOLUME_ISECT_FAST = 0,
@@ -201,6 +226,56 @@ enum eMaterial_BlendFlag : char {
   MA_BL_THICKNESS_FROM_SHADOW = static_cast<char>(1 << 7),
 };
 ENUM_OPERATORS(eMaterial_BlendFlag)
+
+/** #Material::surface_cull_method */
+enum eMaterialCullMethod {
+  MA_SURFACE_CULL_NONE = 0,
+  MA_SURFACE_CULL_BACK = 1,
+  MA_SURFACE_CULL_FRONT = 2,
+};
+
+/** #Material::ztest_mode */
+enum eMaterialZTestMode {
+  MA_ZTEST_LESS_EQUAL = 0,
+  MA_ZTEST_LESS = 1,
+  MA_ZTEST_GREATER = 2,
+  MA_ZTEST_GREATER_EQUAL = 3,
+  MA_ZTEST_EQUAL = 4,
+  MA_ZTEST_NOT_EQUAL = 5,
+  MA_ZTEST_ALWAYS = 6,
+  MA_ZTEST_NEVER = 7,
+};
+
+/** #Material::stencil_mode */
+enum eMaterialStencilMode {
+  MA_STENCIL_STANDARD = 0,
+  MA_STENCIL_EARLY_MARKER = 1,
+  MA_STENCIL_MARKER_ONLY = 2,
+};
+
+/** #Material::stencil_test */
+enum eMaterialStencilTest {
+  MA_STENCIL_ALWAYS = 0,
+  MA_STENCIL_NEVER = 1,
+  MA_STENCIL_EQUAL = 2,
+  MA_STENCIL_NOT_EQUAL = 3,
+  MA_STENCIL_LESS = 4,
+  MA_STENCIL_LESS_EQUAL = 5,
+  MA_STENCIL_GREATER = 6,
+  MA_STENCIL_GREATER_EQUAL = 7,
+};
+
+/** #Material::stencil_pass_op, #Material::stencil_fail_op, #Material::stencil_zfail_op */
+enum eMaterialStencilOp {
+  MA_STENCIL_OP_KEEP = 0,
+  MA_STENCIL_OP_ZERO = 1,
+  MA_STENCIL_OP_REPLACE = 2,
+  MA_STENCIL_OP_INCREMENT_CLAMP = 3,
+  MA_STENCIL_OP_DECREMENT_CLAMP = 4,
+  MA_STENCIL_OP_INVERT = 5,
+  MA_STENCIL_OP_INCREMENT_WRAP = 6,
+  MA_STENCIL_OP_DECREMENT_WRAP = 7,
+};
 
 /** #Material::blend_shadow */
 enum eMaterial_BlendShadow : char {
@@ -391,7 +466,7 @@ struct Material {
   eMaterial_Flag flag = {};
   /** Rendering modes for EEVEE. */
   eMaterial_SurfaceRenderMethod surface_render_method = MA_SURFACE_METHOD_DEFERRED;
-  char _pad1[1] = {};
+  char eevee_domain = MA_EEVEE_DOMAIN_SURFACE;
 
   /* Colors from Blender Internal that we are still using. */
   float r = 0.8, g = 0.8, b = 0.8, a = 1.0f;
@@ -452,7 +527,10 @@ struct Material {
   /* Displacement. */
   float inflate_bounds = 0;
 
-  char _pad3[4] = {};
+  char surface_cull_method = MA_SURFACE_CULL_NONE;
+  char depth_offset_affect_lighting = false;
+  char ztest_mode = MA_ZTEST_LESS_EQUAL;
+  char _pad3[1] = {};
 
   /**
    * Cached slots for texture painting, must be refreshed via
@@ -466,6 +544,102 @@ struct Material {
   /** Grease pencil color. */
   struct MaterialGPencilStyle *gp_style = nullptr;
   struct MaterialLineArt lineart;
+
+  char stencil_enabled = false;
+  char stencil_reference = 0;
+  char stencil_read_mask = 15;
+  char stencil_write_mask = 15;
+  char stencil_test = MA_STENCIL_ALWAYS;
+  char stencil_pass_op = MA_STENCIL_OP_KEEP;
+  char stencil_fail_op = MA_STENCIL_OP_KEEP;
+  char stencil_zfail_op = MA_STENCIL_OP_KEEP;
+  short stencil_order = 0;
+  char color_write = true;
+  char depth_write = true;
+
+  /* Outline shell surface. */
+  eMaterial_OutlineShellRenderMethod outline_shell_render_method =
+      MA_OUTLINE_SHELL_DEFERRED;
+  char outline_shell_cull_method = MA_SURFACE_CULL_FRONT;
+  char outline_shell_ztest_mode = MA_ZTEST_LESS_EQUAL;
+  char outline_shell_depth_write = true;
+  char outline_shell_flag = 0;
+  eMaterial_OutlineShellTransparencyMethod outline_shell_transparency_method =
+      MA_OUTLINE_SHELL_DITHERED;
+  char stencil_mode = MA_STENCIL_STANDARD;
+  char _pad4[1] = {};
+  float outline_shell_alpha_threshold = 0.5f;
 };
+
+#ifdef __cplusplus
+inline eMaterialCullMethod material_surface_cull_method_get(const Material &material)
+{
+  switch (eMaterialCullMethod(material.surface_cull_method)) {
+    case MA_SURFACE_CULL_BACK:
+    case MA_SURFACE_CULL_FRONT:
+      return eMaterialCullMethod(material.surface_cull_method);
+    case MA_SURFACE_CULL_NONE:
+    default:
+      return (material.blend_flag & MA_BL_CULL_BACKFACE) != 0 ? MA_SURFACE_CULL_BACK :
+                                                              MA_SURFACE_CULL_NONE;
+  }
+}
+
+inline eMaterialZTestMode material_ztest_mode_get(const Material &material)
+{
+  switch (eMaterialZTestMode(material.ztest_mode)) {
+    case MA_ZTEST_LESS:
+    case MA_ZTEST_GREATER:
+    case MA_ZTEST_LESS_EQUAL:
+    case MA_ZTEST_GREATER_EQUAL:
+    case MA_ZTEST_EQUAL:
+    case MA_ZTEST_NOT_EQUAL:
+    case MA_ZTEST_ALWAYS:
+    case MA_ZTEST_NEVER:
+      return eMaterialZTestMode(material.ztest_mode);
+    default:
+      return MA_ZTEST_LESS_EQUAL;
+  }
+}
+
+inline bool material_color_write_get(const Material &material)
+{
+  return material.color_write != 0;
+}
+
+inline bool material_depth_write_get(const Material &material)
+{
+  return material.depth_write != 0;
+}
+
+inline eMaterialCullMethod material_outline_shell_cull_method_get(const Material &material)
+{
+  switch (eMaterialCullMethod(material.outline_shell_cull_method)) {
+    case MA_SURFACE_CULL_NONE:
+    case MA_SURFACE_CULL_BACK:
+    case MA_SURFACE_CULL_FRONT:
+      return eMaterialCullMethod(material.outline_shell_cull_method);
+    default:
+      return MA_SURFACE_CULL_FRONT;
+  }
+}
+
+inline eMaterialZTestMode material_outline_shell_ztest_mode_get(const Material &material)
+{
+  switch (eMaterialZTestMode(material.outline_shell_ztest_mode)) {
+    case MA_ZTEST_LESS:
+    case MA_ZTEST_GREATER:
+    case MA_ZTEST_LESS_EQUAL:
+    case MA_ZTEST_GREATER_EQUAL:
+    case MA_ZTEST_EQUAL:
+    case MA_ZTEST_NOT_EQUAL:
+    case MA_ZTEST_ALWAYS:
+    case MA_ZTEST_NEVER:
+      return eMaterialZTestMode(material.outline_shell_ztest_mode);
+    default:
+      return MA_ZTEST_LESS_EQUAL;
+  }
+}
+#endif
 
 }  // namespace blender

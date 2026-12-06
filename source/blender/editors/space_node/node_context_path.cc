@@ -14,6 +14,7 @@
 #include "BLI_vector.hh"
 
 #include "DNA_node_types.h"
+#include "DNA_world_types.h"
 
 #include "BKE_compositor.hh"
 #include "BKE_context.hh"
@@ -37,6 +38,8 @@
 
 #include "UI_interface.hh"
 #include "UI_resources.hh"
+
+#include "NOD_shader.h"
 
 #include "node_intern.hh"
 
@@ -227,7 +230,33 @@ static void get_context_path_node_shader(const bContext &C,
   }
   else {
     Object *object = CTX_data_active_object(&C);
-    if (snode.shaderfrom == SNODE_SHADER_OBJECT && object != nullptr) {
+    if (snode.shaderfrom == SNODE_SHADER_NPR) {
+      Scene *scene = CTX_data_scene(&C);
+      bNodeTree *world_nprtree = (scene != nullptr && scene->world != nullptr) ?
+                                      npr_tree_get(scene->world->nodetree) :
+                                      nullptr;
+      if (world_nprtree != nullptr && scene->world != nullptr &&
+          (snode.from == &scene->world->id ||
+           ELEM(snode.id, &scene->world->id, &world_nprtree->id)))
+      {
+        ui::context_path_add_generic(path, *RNA_Scene, scene);
+        context_path_add_top_level_shader_node_tree(
+            snode, path, *RNA_World, scene->world, snode.nodetree);
+        ui::context_path_add_generic(path, *RNA_NodeTree, world_nprtree);
+      }
+      else if (object != nullptr) {
+        ui::context_path_add_generic(path, *RNA_Object, object);
+        if (!(object->matbits && object->matbits[object->actcol - 1])) {
+          context_path_add_object_data(path, *object);
+        }
+        Material *material = BKE_object_material_get(object, object->actcol);
+        context_path_add_top_level_shader_node_tree(
+            snode, path, *RNA_Material, material, snode.nodetree);
+        bNodeTree *nprtree = npr_tree_get_from_mat(material);
+        ui::context_path_add_generic(path, *RNA_NodeTree, nprtree);
+      }
+    }
+    else if (snode.shaderfrom == SNODE_SHADER_OBJECT && object != nullptr) {
       ui::context_path_add_generic(path, *RNA_Object, object);
       if (!(object->matbits && object->matbits[object->actcol - 1])) {
         context_path_add_object_data(path, *object);
@@ -253,7 +282,20 @@ static void get_context_path_node_shader(const bContext &C,
       ui::context_path_add_generic(path, *RNA_Material, mat);
     }
 #endif
-    context_path_add_node_tree_and_node_groups(snode, path, true);
+    else if (snode.shaderfrom == SNODE_SHADER_FILTER) {
+      Scene *scene = CTX_data_scene(&C);
+      if (scene != nullptr && scene->eevee.filter_graph != nullptr) {
+        ui::context_path_add_generic(path,
+                                     *RNA_NodeTree,
+                                     scene->eevee.filter_graph,
+                                     ICON_NODETREE,
+                                     tree_path_handle_func(0));
+      }
+      context_path_add_node_tree_and_node_groups(snode, path, true);
+    }
+    else {
+      context_path_add_node_tree_and_node_groups(snode, path, true);
+    }
   }
 }
 

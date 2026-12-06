@@ -40,13 +40,18 @@ blender::World *World::default_world_get()
 
 blender::World *World::scene_world_get()
 {
+  if (inst_.scene == nullptr) {
+    return default_world_get();
+  }
   return (inst_.scene->world != nullptr) ? inst_.scene->world : default_world_get();
 }
 
 float World::sun_threshold()
 {
-  /* No sun extraction during baking. */
-  if (inst_.is_baking()) {
+  /* No sun extraction during baking. Color bake reads light data from the CPU-side culling
+   * buffers, while world sunlight extraction is written on the GPU. Treating the extracted world
+   * sun as a regular bake light would make repeated bakes depend on stale GPU buffer contents. */
+  if (inst_.is_baking() || inst_.is_color_bake) {
     return 0.0;
   }
 
@@ -58,9 +63,24 @@ float World::sun_threshold()
   return sun_threshold;
 }
 
+void World::sunlight_clear()
+{
+  for (LightData &sun : sunlight) {
+    sun = {};
+    sun.object_to_world = float4x4::identity();
+    sun.power_factor = float4(0.0f);
+    sun.color = float3(0.0f);
+    sun.type = LIGHT_SUN;
+    sun.tilemap_index = LIGHT_NO_SHADOW;
+    sun.sun.direction = float3(0.0f, 0.0f, 1.0f);
+  }
+  sunlight.push_update();
+}
+
 void World::sync()
 {
   bool has_update = false;
+  uses_scene_time_ = false;
 
   WorldHandle wo_handle = {inst_.scene->world ? inst_.get_recalc_flags(*inst_.scene->world) : 0};
   /* Detect world update before overriding it. */
@@ -107,6 +127,10 @@ void World::sync()
     has_update = true;
   }
 
+  if (has_update || sun_threshold() <= 0.0f) {
+    sunlight_clear();
+  }
+
   inst_.light_probes.sync_world(bl_world, has_update);
 
   if (inst_.is_viewport() && has_update) {
@@ -116,6 +140,8 @@ void World::sync()
 
   GPUMaterial *gpumat = inst_.shaders.world_shader_get(
       bl_world, ntree, MAT_PIPE_DEFERRED, !wait_ready);
+  inst_.render_textures.material_sync(gpumat);
+  inst_.materials.expression_diagnostics_publish(gpumat);
 
   if (GPU_material_status(gpumat) == GPU_MAT_FAILED) {
     bl_world = default_world_get();
@@ -127,8 +153,9 @@ void World::sync()
     return;
   }
   is_ready_ = true;
+  uses_scene_time_ |= GPU_material_is_time_dependent(gpumat);
 
-  inst_.manager->register_layer_attributes(gpumat);
+  inst_.manager->register_material_resources(gpumat);
 
   float opacity = inst_.use_studio_light() ? lookdev_world_.background_opacity_get() :
                                              inst_.film.background_opacity_get();
@@ -149,14 +176,18 @@ void World::sync_volume(const WorldHandle &world_handle, bool wait_ready)
   if (world && world->nodetree) {
     gpumat = inst_.shaders.world_shader_get(
         world, world->nodetree, MAT_PIPE_VOLUME_MATERIAL, !wait_ready);
+    inst_.render_textures.material_sync(gpumat);
+    inst_.materials.expression_diagnostics_publish(gpumat);
   }
 
   bool had_volume = has_volume_;
 
   if (gpumat && (GPU_material_status(gpumat) == GPU_MAT_SUCCESS)) {
+    inst_.manager->register_material_resources(gpumat);
     has_volume_ = GPU_material_has_volume_output(gpumat);
     has_volume_scatter_ = GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_SCATTER);
     has_volume_absorption_ = GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_ABSORPTION);
+    uses_scene_time_ |= GPU_material_is_time_dependent(gpumat);
   }
   else {
     has_volume_ = has_volume_absorption_ = has_volume_scatter_ = false;

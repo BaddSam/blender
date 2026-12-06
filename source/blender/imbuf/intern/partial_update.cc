@@ -431,6 +431,15 @@ void IMB_partial_update_flush(ImBuf *ibuf)
   tracker.ensure_empty_changeset();
 }
 
+imbuf::ChangesetID IMB_partial_update_revision(ImBuf *ibuf)
+{
+  std::scoped_lock lock(ibuf->partial_update_mutex);
+  Tracker &tracker = tracker_ensure(ibuf);
+  tracker.update_resolution(ibuf);
+  tracker.ensure_empty_changeset();
+  return tracker.last_changeset_id;
+}
+
 Changes IMB_partial_update_collect(ImBuf *ibuf, const imbuf::ChangesetID last_changeset_id)
 {
   std::scoped_lock lock(ibuf->partial_update_mutex);

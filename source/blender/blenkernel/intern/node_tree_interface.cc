@@ -59,6 +59,10 @@ static bool is_supported_socket_type(const StringRef socket_type)
   if (!node_is_static_socket_type(*typeinfo)) {
     return true;
   }
+  /* Native opaque descriptors can define interface RNA without an arithmetic base type. */
+  if (typeinfo->type == SOCK_CUSTOM && typeinfo->ext_interface.srna) {
+    return true;
+  }
   /* Static socket types must have a valid base type.
    * Built-in sockets can have multiple registered RNA types for the base type, e.g.
    * `NodeSocketFloatUnsigned`, `NodeSocketFloatFactor`. */
@@ -800,6 +804,7 @@ bool bNodeTreeInterfaceSocket::set_socket_type(const StringRef new_socket_type)
 
   if (this->socket_data != nullptr) {
     socket_types::socket_data_free(*this, true);
+    this->socket_data = nullptr;
   }
   MEM_SAFE_DELETE(this->socket_type);
 
@@ -888,6 +893,7 @@ void bNodeTreeInterfaceSocket::init_from_socket_instance(const bNodeSocket *sock
 
   if (this->socket_data != nullptr) {
     socket_types::socket_data_free(*this, true);
+    this->socket_data = nullptr;
   }
   MEM_SAFE_DELETE(this->socket_type);
   if (socket->flag & SOCK_HIDE_VALUE) {

@@ -2306,6 +2306,49 @@ void DepsgraphRelationBuilder::build_world(World *world)
   ComponentKey parameters_key(&world->id, NodeType::PARAMETERS);
   add_relation(parameters_key, world_key, "World's parameters");
 
+  if (world->environment_exclusion_collection != nullptr) {
+    Collection *collection = world->environment_exclusion_collection;
+    build_collection(nullptr, collection);
+
+    const OperationKey collection_parameters_entry_key(
+        &collection->id, NodeType::PARAMETERS, OperationCode::PARAMETERS_ENTRY);
+    const OperationKey collection_parameters_exit_key(
+        &collection->id, NodeType::PARAMETERS, OperationCode::PARAMETERS_EXIT);
+    const OperationKey collection_hierarchy_key(
+        &collection->id, NodeType::HIERARCHY, OperationCode::HIERARCHY);
+    const OperationKey collection_light_linking_key(
+        &collection->id, NodeType::PARAMETERS, OperationCode::LIGHT_LINKING_UPDATE);
+
+    add_relation(collection_parameters_entry_key,
+                 collection_light_linking_key,
+                 "Entry -> Collection Light Linking",
+                 RELATION_CHECK_BEFORE_ADD);
+    add_relation(collection_light_linking_key,
+                 collection_parameters_exit_key,
+                 "Collection Light Linking -> Exit",
+                 RELATION_CHECK_BEFORE_ADD);
+    add_relation(collection_hierarchy_key,
+                 collection_light_linking_key,
+                 "Collection Hierarchy -> Light Linking",
+                 RELATION_CHECK_BEFORE_ADD);
+    add_relation(collection_light_linking_key,
+                 world_key,
+                 "Environment Exclusion Collection -> World",
+                 RELATION_CHECK_BEFORE_ADD);
+  }
+
+  FOREACH_SCENE_OBJECT_BEGIN (scene_, object) {
+    const OperationKey light_linking_key(
+        &object->id, NodeType::SHADING, OperationCode::LIGHT_LINKING_UPDATE);
+    if (has_node(light_linking_key)) {
+      add_relation(world_key,
+                   light_linking_key,
+                   "World -> Object Light Linking",
+                   RELATION_CHECK_BEFORE_ADD);
+    }
+  }
+  FOREACH_SCENE_OBJECT_END;
+
   /* world's nodetree */
   if (world->nodetree != nullptr) {
     build_nodetree(world->nodetree);
@@ -3165,12 +3208,17 @@ void DepsgraphRelationBuilder::build_nodetree(bNodeTree *ntree)
       add_relation(image_key, ntree_output_key, "Image -> Node");
     }
     else if (id_type == ID_OB) {
-      build_object(id_cast<Object *>(id));
-      ComponentKey object_transform_key(id, NodeType::TRANSFORM);
-      add_relation(object_transform_key, ntree_output_key, "Object Transform -> Node");
-      if (object_have_geometry_component(reinterpret_cast<Object *>(id))) {
-        ComponentKey object_geometry_key(id, NodeType::GEOMETRY);
-        add_relation(object_geometry_key, ntree_output_key, "Object Geometry -> Node");
+      Object *object = id_cast<Object *>(id);
+      build_object(object);
+      const bool uses_referenced_object_data =
+          bnode->typeinfo != nullptr && bnode->typeinfo->gpu_uses_referenced_object_data;
+      if (!uses_referenced_object_data) {
+        ComponentKey object_transform_key(id, NodeType::TRANSFORM);
+        add_relation(object_transform_key, ntree_output_key, "Object Transform -> Node");
+        if (object_have_geometry_component(object)) {
+          ComponentKey object_geometry_key(id, NodeType::GEOMETRY);
+          add_relation(object_geometry_key, ntree_output_key, "Object Geometry -> Node");
+        }
       }
     }
     else if (id_type == ID_SCE) {
@@ -3211,19 +3259,22 @@ void DepsgraphRelationBuilder::build_nodetree(bNodeTree *ntree)
        * code needs to be reconsidered. */
       build_collection(nullptr, reinterpret_cast<Collection *>(id));
     }
-    else if (bnode->is_group()) {
+    else if (id_type == ID_NT) {
       bNodeTree *group_ntree = id_cast<bNodeTree *>(id);
       build_nodetree(group_ntree);
       ComponentKey group_output_key(&group_ntree->id, NodeType::NTREE_OUTPUT);
       /* This relation is not necessary in all cases (e.g. when the group node is not connected to
        * the output). Currently, we lack the infrastructure to check for these cases efficiently.
-       * That can be added later. */
-      add_relation(group_output_key, ntree_output_key, "Group Node");
+       * That can be added later. Treat any node-tree ID reference the same way so secondary trees
+       * such as NPR attachments participate in animation evaluation as well. */
+      add_relation(group_output_key, ntree_output_key, bnode->is_group() ? "Group Node" :
+                                                                      "Node Tree ID");
       if (group_ntree->type == NTREE_GEOMETRY) {
         OperationKey group_preprocess_key(&group_ntree->id,
                                           NodeType::NTREE_GEOMETRY_PREPROCESS,
                                           OperationCode::NTREE_GEOMETRY_PREPROCESS);
-        add_relation(group_preprocess_key, ntree_geo_preprocess_key, "Group Node Preprocess");
+        add_relation(
+            group_preprocess_key, ntree_geo_preprocess_key, "Node Tree ID Preprocess");
       }
     }
     else {
@@ -3814,6 +3865,12 @@ void DepsgraphRelationBuilder::build_copy_on_write_relations(IDNode *id_node)
      *   we allow flush to layer collections component which will ensure
      *   that cached array of bases exists and is up-to-date. */
     if (ELEM(comp_node->type, NodeType::LAYER_COLLECTIONS)) {
+      rel_flag &= ~RELATION_FLAG_NO_FLUSH;
+    }
+    /* Copying a node tree also replaces its evaluated ImageUser frame numbers with the
+     * original values. Recalculate them even for copy-only edits, such as renaming a group,
+     * which do not tag the node tree output or advance the time source. */
+    if (id_type == ID_NT && comp_node->type == NodeType::IMAGE_ANIMATION) {
       rel_flag &= ~RELATION_FLAG_NO_FLUSH;
     }
     /* Mask evaluation operation is part of parameters, and it needs to be re-evaluated when the

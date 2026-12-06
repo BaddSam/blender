@@ -97,10 +97,13 @@ class MotionBlurModule {
   /** Velocity tiles used to guide and speedup the gather pass. */
   TextureFromPool tiles_tx_;
 
+  gpu::Texture *depth_tx_ = nullptr;
+  gpu::Texture *velocity_tx_ = nullptr;
   gpu::Texture *input_color_tx_ = nullptr;
   gpu::Texture *output_color_tx_ = nullptr;
 
   PassSimple motion_blur_ps_ = {"MotionBlur"};
+  gpu::TextureFormat flatten_format_ = gpu::TextureFormat::SFLOAT_16_16_16_16;
 
   MotionBlurTileIndirectionBuf tile_indirection_buf_;
   MotionBlurDataBuf data_;
@@ -115,6 +118,9 @@ class MotionBlurModule {
 
   void init();
 
+  /** Restore the render request time before a retry, or after its last sample. */
+  void restore_time();
+
   /* Runs after rendering a sample. */
   void step();
 
@@ -125,9 +131,14 @@ class MotionBlurModule {
     return motion_blur_fx_enabled_;
   }
 
-  void render(View &view, gpu::Texture **input_tx, gpu::Texture **output_tx);
+  void render(View &view,
+              gpu::Texture **input_tx,
+              gpu::Texture **output_tx,
+              gpu::Texture *depth_tx = nullptr,
+              gpu::Texture *velocity_tx = nullptr);
 
  private:
+  void sync_passes(gpu::TextureFormat velocity_format);
   float shutter_time_to_scene_time(float time);
 };
 

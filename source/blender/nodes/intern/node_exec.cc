@@ -33,6 +33,7 @@ static int node_exec_socket_use_stack(bNodeSocket *sock)
               SOCK_VECTOR,
               SOCK_RGBA,
               SOCK_SHADER,
+              SOCK_IMAGE,
               SOCK_ROTATION);
 }
 
@@ -124,6 +125,7 @@ static bNodeStack *setup_stack(bNodeStack *stack, bNodeTree *ntree, bNode *node,
     return ns;
   }
 
+  ns->data = nullptr;
   ns->sockettype = sock->type;
 
   switch (sock->type) {

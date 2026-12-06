@@ -97,9 +97,11 @@
 #include "NOD_eval_log.hh"
 #include "NOD_geometry_nodes_gizmos.hh"
 #include "NOD_node_declaration.hh"
+#include "NOD_shader_glsl_bundle.hh"
 #include "NOD_node_extra_info.hh"
 #include "NOD_sync_sockets.hh"
 #include "NOD_trace_values.hh"
+#include "shader/include/NOD_sh_script_expression.hh"
 
 #include "GEO_fillet_curves.hh"
 
@@ -630,22 +632,33 @@ static void determine_potentially_visible_panels_recursive(
     const bNode &node, const nodes::PanelDeclaration &panel_decl, MutableSpan<bool> r_result)
 {
   bool potentially_visible = false;
+  bool has_socket_or_subpanel = false;
+  bool has_layout = false;
   for (const nodes::ItemDeclaration *item_decl : panel_decl.items) {
     if (const auto *socket_decl = dynamic_cast<const nodes::SocketDeclaration *>(item_decl)) {
+      has_socket_or_subpanel = true;
       const bNodeSocket &socket = node.socket_by_decl(*socket_decl);
       potentially_visible |= socket.is_visible();
     }
     else if (const auto *sub_panel_decl = dynamic_cast<const nodes::PanelDeclaration *>(item_decl))
     {
+      has_socket_or_subpanel = true;
       determine_potentially_visible_panels_recursive(node, *sub_panel_decl, r_result);
       potentially_visible |= r_result[sub_panel_decl->index];
     }
+    else if (dynamic_cast<const nodes::LayoutDeclaration *>(item_decl)) {
+      has_layout = true;
+    }
+  }
+  if (!has_socket_or_subpanel && has_layout && (node.flag & NODE_OPTIONS)) {
+    potentially_visible = true;
   }
   r_result[panel_decl.index] = potentially_visible;
 }
 
 /**
- * A panel is potentially visible if it contains any socket that is available and not hidden.
+ * A panel is potentially visible if it contains any socket that is available and not hidden, or
+ * if it is a layout-only panel and custom node options are visible.
  */
 static void determine_potentially_visible_panels(const bNode &node, MutableSpan<bool> r_result)
 {
@@ -1976,8 +1989,11 @@ static void node_draw_panels_background(const bNode &node)
 static bool panel_has_only_inactive_inputs(const bNode &node,
                                            const nodes::PanelDeclaration &panel_decl)
 {
+  bool has_socket_or_subpanel = false;
+  bool has_layout = false;
   for (const nodes::ItemDeclaration *item_decl : panel_decl.items) {
     if (const auto *socket_decl = dynamic_cast<const nodes::SocketDeclaration *>(item_decl)) {
+      has_socket_or_subpanel = true;
       if (socket_decl->in_out == SOCK_OUT) {
         return false;
       }
@@ -1988,10 +2004,17 @@ static bool panel_has_only_inactive_inputs(const bNode &node,
     }
     else if (const auto *sub_panel_decl = dynamic_cast<const nodes::PanelDeclaration *>(item_decl))
     {
+      has_socket_or_subpanel = true;
       if (!panel_has_only_inactive_inputs(node, *sub_panel_decl)) {
         return false;
       }
     }
+    else if (dynamic_cast<const nodes::LayoutDeclaration *>(item_decl)) {
+      has_layout = true;
+    }
+  }
+  if (!has_socket_or_subpanel && has_layout && (node.flag & NODE_OPTIONS)) {
+    return false;
   }
   return true;
 }
@@ -2811,11 +2834,22 @@ static ColorTheme4f node_header_color_get(const bNodeTree &ntree,
         TH_REDALERT, color_id, 1.0f - color_alert.a, -60, color_header);
     color_header.a = alpha;
   }
-  else if ((node.flag & NODE_COLLAPSED) && (node.flag & NODE_CUSTOM_COLOR)) {
-    rgba_float_args_set(color_header, node.color[0], node.color[1], node.color[2], alpha);
+  else if (ELEM(node.type_legacy, SH_NODE_PORTAL_IN, SH_NODE_PORTAL_OUT)) {
+    const float3 color = bke::node_tree_runtime::shader_portal_color(ntree, node);
+    rgba_float_args_set(color_header, color.x, color.y, color.z, alpha);
   }
   else {
-    ui::theme::get_color_4fv(color_id, color_header);
+    /* The optional override is stored in the node's RNA system properties. */
+    PointerRNA node_ptr{const_cast<ID *>(&ntree.id), RNA_Node, const_cast<bNode *>(&node)};
+    if (node.system_properties && RNA_boolean_get(&node_ptr, "use_custom_header_color")) {
+      RNA_float_get_array(&node_ptr, "header_color", color_header);
+    }
+    else if ((node.flag & NODE_COLLAPSED) && (node.flag & NODE_CUSTOM_COLOR)) {
+      copy_v3_v3(color_header, node.color);
+    }
+    else {
+      ui::theme::get_color_4fv(color_id, color_header);
+    }
     color_header.a = alpha;
   }
 
@@ -3164,6 +3198,10 @@ static void node_draw_basis(const bContext &C,
     if (node_undefined_or_unsupported(ntree, node)) {
       ui::theme::get_color_blend_shade_3fv(
           TH_REDALERT, color_id, 1.0f - color_alert[3], -80, color);
+    }
+    else if (ELEM(node.type_legacy, SH_NODE_PORTAL_IN, SH_NODE_PORTAL_OUT)) {
+      const float3 portal_color = bke::node_tree_runtime::shader_portal_color(ntree, node);
+      rgba_float_args_set(color, portal_color.x, portal_color.y, portal_color.z, 1.0f);
     }
     else if (node.flag & NODE_CUSTOM_COLOR) {
       rgba_float_args_set(color, node.color[0], node.color[1], node.color[2], 1.0f);
@@ -4901,6 +4939,24 @@ static void draw_nodetree(const bContext &C, ARegion &region, bNodeTree &ntree)
       /* Make a local copy to avoid mutex access for each node. Typically, there are only very few
        * error message. */
       tree_draw_ctx.shader_node_errors = ntree.runtime->shader_node_errors;
+    }
+    for (const bNode *node : nodes) {
+      if (node->is_type("ShaderNodeGLSLFunction"_ustr) || node->is_type("NodeSeparateBundle"_ustr))
+      {
+        const std::string error = nodes::shader_glsl_bundle_error_get(*node);
+        if (!error.empty()) {
+          tree_draw_ctx.shader_node_errors.lookup_or_add_default(node->identifier).add(
+              {nodes::NodeWarningType::Error, error});
+        }
+      }
+      if (node->is_type("ShaderNodeScriptExpression"_ustr)) {
+        const std::string error = nodes::script_expression_error_get(*node);
+        tree_draw_ctx.shader_node_errors.remove(node->identifier);
+        if (!error.empty()) {
+          tree_draw_ctx.shader_node_errors.lookup_or_add_default(node->identifier).add(
+              {nodes::NodeWarningType::Error, error});
+        }
+      }
     }
   }
 

@@ -1050,6 +1050,24 @@ bool IMB_exr_write_end(ExrWriteHandle *handle,
     return false;
   }
 
+  if (handle->write_multipart) {
+    /* The first part supplies the file-wide color space. Keep data out of that
+     * position if a color part exists, preserving the relative order of other parts. */
+    auto first_color = std::find_if(handle->channels.begin(), handle->channels.end(),
+                                    [](const ExrChannel &channel) {
+                                      return channel.colorspace &&
+                                             !IMB_colormanagement_space_is_data(channel.colorspace);
+                                    });
+    if (first_color != handle->channels.end() && first_color != handle->channels.begin()) {
+      const std::string part_name = first_color->part_name;
+      auto part_end = std::find_if(first_color, handle->channels.end(),
+                                   [&](const ExrChannel &channel) {
+                                     return channel.part_name != part_name;
+                                   });
+      std::rotate(handle->channels.begin(), first_color, part_end);
+    }
+  }
+
   bool ok = true;
 
   try {
@@ -1424,7 +1442,8 @@ Vector<StringRefNull> IMB_exr_get_views(ExrReadHandle *handle)
 void IMB_exr_read_passes(ExrReadHandle *handle,
                          MutableSpan<ExrPassInfo> entries,
                          const char *src_colorspace,
-                         const bool predivide)
+                         const bool predivide,
+                         const bool use_part_colorspaces)
 {
   if (handle == nullptr || entries.is_empty()) {
     return;
@@ -1464,6 +1483,8 @@ void IMB_exr_read_passes(ExrReadHandle *handle,
         else {
           BLI_assert(entry.ibuf->x == width && entry.ibuf->y == height);
         }
+
+        entry.ibuf->float_buffer.colorspace = pass.chan[0] ? pass.chan[0]->colorspace : nullptr;
 
         /* Populate per channel pixel pointers.
          *
@@ -1510,16 +1531,23 @@ void IMB_exr_read_passes(ExrReadHandle *handle,
 
     /* Convert and assign colorspace. */
     if (src_colorspace) {
-      if (IMB_chan_id_is_color(entry.chan_id)) {
+      const ColorSpace *part_colorspace = use_part_colorspaces ?
+                                              entry.ibuf->float_buffer.colorspace : nullptr;
+      const char *from_colorspace = part_colorspace ?
+                                        IMB_colormanagement_colorspace_get_name(part_colorspace) :
+                                        src_colorspace;
+      if (IMB_chan_id_is_color(entry.chan_id) &&
+          !IMB_colormanagement_space_name_is_data(from_colorspace)) {
         const char *to_colorspace = IMB_colormanagement_role_colorspace_name_get(
             COLOR_ROLE_SCENE_LINEAR);
         IMB_colormanagement_transform_float(entry.ibuf->float_data_for_write(),
                                             entry.ibuf->x,
                                             entry.ibuf->y,
                                             entry.ibuf->channels,
-                                            src_colorspace,
+                                            from_colorspace,
                                             to_colorspace,
                                             predivide);
+        IMB_colormanagement_assign_float_colorspace(entry.ibuf, to_colorspace);
       }
       else {
         const char *data_colorspace = IMB_colormanagement_role_colorspace_name_get(
@@ -1790,8 +1818,7 @@ static Vector<ExrChannel> exr_channels_in_multi_part_file(const MultiPartInputFi
   for (int p = 0; p < file.parts(); p++) {
     const ChannelList &c = file.header(p).channels();
 
-    /* Parse color-space. Per part color-spaces are not currently used, but
-     * might as well populate them for consistency with writing. */
+    /* Preserve per-part color spaces for multi-layer consumers. */
     const ColorSpace *colorspace = imb_exr_part_colorspace(file.header(p));
     if (colorspace == nullptr) {
       colorspace = global_colorspace;
@@ -2218,6 +2245,10 @@ static void imb_exr_set_known_colorspace(const Header &header, ImFileColorSpace 
       STRNCPY_UTF8(r_colorspace.metadata_colorspace,
                    IMB_colormanagement_colorspace_get_name(colorspace));
       return;
+    }
+    if (header_interop_id->value() != "unknown") {
+      CLOG_WARN(&LOG, "Unrecognized EXR colorInteropID '%s'; using fallback color space",
+                header_interop_id->value().c_str());
     }
   }
 

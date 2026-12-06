@@ -24,6 +24,8 @@ from bl_ui.space_toolsystem_common import (
 )
 from bl_ui.properties_material import (
     EEVEE_MATERIAL_PT_settings,
+    EEVEE_MATERIAL_PT_settings_outline_shell,
+    EEVEE_MATERIAL_PT_settings_shader_compilation,
     EEVEE_MATERIAL_PT_settings_surface,
     EEVEE_MATERIAL_PT_settings_volume,
     MATERIAL_PT_viewport,
@@ -36,7 +38,6 @@ from bl_ui.properties_data_light import (
     DATA_PT_EEVEE_light,
 )
 from bl_operators.geometry_nodes import geometry_modifier_poll
-
 
 class NODE_HT_header(Header):
     bl_space_type = 'NODE_EDITOR'
@@ -107,6 +108,20 @@ class NODE_HT_header(Header):
                 row.enabled = not snode.pin
                 row.template_ID(scene, "world", new="world.new")
 
+            if snode.shader_type == 'FILTER':
+                NODE_MT_editor_menus.draw_collapsible(context, layout)
+
+                layout.separator_spacer()
+
+                row = layout.row()
+                row.enabled = not snode.pin
+                if hasattr(snode, "filter_material"):
+                    row.template_ID(snode, "filter_material", new="node.filter_material_new")
+                elif snode_id and getattr(snode_id, "eevee_domain", None) == 'FILTER':
+                    row.label(text=snode_id.name, icon='MATERIAL')
+                else:
+                    row.label(text="No Filter Material", icon='MATERIAL')
+
             if snode.shader_type == 'LINESTYLE':
                 view_layer = context.view_layer
                 lineset = view_layer.freestyle_settings.linesets.active
@@ -123,6 +138,9 @@ class NODE_HT_header(Header):
                     row = layout.row()
                     row.enabled = not snode.pin
                     row.template_ID(lineset, "linestyle", new="scene.freestyle_linestyle_new")
+
+            if snode.shader_type == 'NPR':
+                NODE_MT_editor_menus.draw_collapsible(context, layout)
 
         elif snode.tree_type == 'TextureNodeTree':
             layout.prop(snode, "texture_type", text="")
@@ -222,12 +240,34 @@ class NODE_HT_header(Header):
                     layout.popover(panel="NODE_PT_geometry_node_tool_options", text="Options")
                 display_pin = False
         else:
-            # Custom node tree is edited as independent ID block
+            # Most custom node trees are edited as independent ID blocks.
+            # Eevee Filter Graph is scene-owned and selected through Scene.eevee.
             NODE_MT_editor_menus.draw_collapsible(context, layout)
 
             layout.separator_spacer()
 
-            layout.template_ID(snode, "node_tree", new="node.new_node_tree")
+            if snode.tree_type == 'NPRLineNodeTree':
+                layout.label(text=scene.name, icon='SCENE_DATA')
+                layout.template_ID(scene.eevee, "geometry_line_tree",
+                                   new="scene.npr_line_tree_copy" if scene.eevee.geometry_line_tree else
+                                       "scene.npr_line_tree_new")
+                layout.prop(scene.eevee, "use_geometry_lines", text="Enabled")
+                layout.operator("node.npr_line_add_group", text="Add Line Group", icon='ADD')
+                tree = scene.eevee.geometry_line_tree
+                if tree:
+                    layout.prop(tree, "show_performance", text="Line Timings", icon='TIME')
+                if tree and tree.preview_solo_node:
+                    layout.operator("node.npr_line_solo", text="Exit Solo Preview", icon='SOLO_ON').clear = True
+                elif tree:
+                    row = layout.row()
+                    active = snode.edit_tree.nodes.active if snode.edit_tree else None
+                    row.enabled = bool(snode.edit_tree == tree and active and active.bl_idname in {
+                        'NPRLineNodeSettings', 'NPRLineNodeCombine'})
+                    row.operator("node.npr_line_solo", text="Solo Preview", icon='SOLO_OFF')
+            elif snode.tree_type == 'EeveeFilterGraphNodeTree':
+                layout.template_ID(scene.eevee, "filter_graph", new="scene.eevee_filter_graph_new")
+            else:
+                layout.template_ID(snode, "node_tree", new="node.new_node_tree")
 
         # Put pin next to ID block
         if display_pin:
@@ -333,9 +373,118 @@ class NODE_MT_add(node_add_menu.AddNodeMenu):
             layout.menu_contents("NODE_MT_shader_node_add_all")
         elif snode.tree_type == 'TextureNodeTree':
             layout.menu_contents("NODE_MT_texture_node_add_all")
+        elif snode.tree_type == 'NPRLineNodeTree':
+            layout.menu('NODE_MT_npr_line_node_brush')
+            layout.menu('NODE_MT_npr_line_node_input')
+            layout.menu('NODE_MT_npr_line_node_math')
+            layout.menu('NODE_MT_npr_line_node_color_vector')
+            layout.menu('NODE_MT_npr_line_node_setup')
+            layout.separator()
+            layout.menu('NODE_MT_group_add', text='Node Groups', text_ctxt=i18n_contexts.default)
+            layout.menu('NODE_MT_category_layout')
+            layout.menu('NODE_MT_node_add_root_catalogs', text='Assets', text_ctxt=i18n_contexts.default)
+        elif snode.tree_type == 'EeveeFilterGraphNodeTree':
+            layout.menu_contents("NODE_MT_filter_graph_node_add_all")
         elif nodeitems_utils.has_node_categories(context):
             # Actual node sub-menus are defined by draw functions from node categories.
             nodeitems_utils.draw_node_categories_menu(self, context)
+
+
+class _NPRLineAddMenu(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_translation_context = i18n_contexts.default
+    node_types = ()
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return space and space.type == 'NODE_EDITOR' and space.tree_type == 'NPRLineNodeTree'
+
+    def draw(self, _context):
+        for node_type in self.node_types:
+            self.node_operator(self.layout, node_type)
+
+
+class NODE_MT_npr_line_node_brush(_NPRLineAddMenu):
+    bl_label = 'Brush'
+
+    def draw(self, _context):
+        layout = self.layout
+        props = layout.operator('node.add_zone', text='Brush Closure', text_ctxt=i18n_contexts.default)
+        props.input_node_type = 'NPRLineNodeBrushClosureInput'
+        props.output_node_type = 'NPRLineNodeBrushClosureOutput'
+        props.add_default_geometry_link = False
+        props.offset = (300, 0)
+        props.use_transform = True
+        self.node_operator(layout, 'NPRLineNodeBrush')
+        layout.separator()
+        layout.operator_menu_enum('node.npr_line_brush_effect', 'effect', text='Brush Effects',
+                                  text_ctxt=i18n_contexts.default)
+
+
+class NODE_MT_npr_line_node_input(_NPRLineAddMenu):
+    bl_label = 'Input'
+    node_types = ('ShaderNodeValue', 'NPRLineNodeUVMap', 'NPRLineNodeColorAttribute',
+                  'NPRLineNodeMaterialAOV', 'ShaderNodeTexImage', 'ShaderNodeTexWhiteNoise')
+
+
+class NODE_MT_npr_line_node_math(_NPRLineAddMenu):
+    bl_label = 'Math'
+    node_types = ('ShaderNodeMath', 'ShaderNodeVectorMath', 'ShaderNodeMapRange', 'ShaderNodeFloatCurve')
+
+
+class NODE_MT_npr_line_node_color_vector(_NPRLineAddMenu):
+    bl_label = 'Color and Vector'
+    node_types = ('ShaderNodeValToRGB', 'ShaderNodeMix', 'ShaderNodeCombineXYZ', 'ShaderNodeSeparateXYZ')
+
+
+class NODE_MT_npr_line_node_setup(_NPRLineAddMenu):
+    bl_label = 'Line Setup'
+    node_types = ('NPRLineNodeObjects', 'NPRLineNodeSettings', 'NPRLineNodeCombine',
+                  'NPRLineNodeOcclusion', 'NPRLineNodeReduction', 'NPRLineNodeMap', 'NPRLineNodeOutput')
+
+
+class NODE_MT_filter_graph_node_input(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = "Input"
+    bl_translation_context = i18n_contexts.operator_default
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "EeveeFilterGraphNodeSceneColor")
+        self.node_operator(layout, "EeveeFilterGraphNodeAOVInput")
+
+
+class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = "Pass"
+    bl_translation_context = i18n_contexts.operator_default
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
+
+
+class NODE_MT_filter_graph_node_output(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = "Output"
+    bl_translation_context = i18n_contexts.operator_default
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "EeveeFilterGraphNodeStageOutput")
+        self.node_operator(layout, "EeveeFilterGraphNodeAOVOutput", label="AOV Output")
+
+
+class NODE_MT_filter_graph_node_add_all(Menu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = ""
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.menu("NODE_MT_filter_graph_node_input")
+        layout.menu("NODE_MT_filter_graph_node_pass")
+        layout.menu("NODE_MT_filter_graph_node_output")
 
 
 class NODE_MT_swap(node_add_menu.SwapNodeMenu):
@@ -711,6 +860,7 @@ class NODE_MT_context_menu(Menu):
         parent_tree_index = len(snode.path) - 2
         is_geometrynodes = snode.tree_type == 'GeometryNodeTree'
         group = snode.edit_tree
+        is_shader = group and group.bl_idname == 'ShaderNodeTree'
 
         selected_nodes_len = len(context.selected_nodes)
         active_node = context.active_node
@@ -735,6 +885,8 @@ class NODE_MT_context_menu(Menu):
 
             layout.operator("node.links_cut")
             layout.operator("node.links_mute")
+            if is_shader:
+                layout.operator("node.shader_portal_from_link")
 
             if is_nested:
                 layout.separator()
@@ -772,6 +924,12 @@ class NODE_MT_context_menu(Menu):
             layout.operator("node.link_make").replace = False
             layout.operator("node.link_make", text="Make and Replace Links").replace = True
             layout.operator("node.links_detach")
+
+        if is_shader:
+            layout.separator()
+            layout.operator("node.shader_portal_from_link")
+            if any(node.bl_idname == 'ShaderNodePortalOut' for node in context.selected_nodes):
+                layout.operator("node.shader_portal_to_links")
 
         layout.separator()
 
@@ -1171,6 +1329,33 @@ class NODE_PT_node_tree_animation(Panel):
 
 
 # Grease Pencil properties
+class NODE_PT_npr_line_brush_preview(Panel):
+    bl_space_type = 'NODE_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = 'Node'
+    bl_label = 'Brush Preview'
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return (space.tree_type == 'NPRLineNodeTree' and space.edit_tree and
+                space.edit_tree.nodes.active and
+                space.edit_tree.nodes.active.bl_idname in {
+                    'NPRLineNodeBrush', 'NPRLineNodeBrushOutput', 'NPRLineNodeBrushClosureOutput'})
+
+    def draw(self, context):
+        from bl_operators.npr_lines import brush_preview, output_brush_preview
+        layout = self.layout
+        node = context.space_data.edit_tree.nodes.active
+        if node.bl_idname in {'NPRLineNodeBrushOutput', 'NPRLineNodeBrushClosureOutput'}:
+            layout.template_icon(icon_value=output_brush_preview(node, 384, 128).icon_id, scale=12.0)
+            layout.prop(node, 'preview_length')
+            layout.label(text='Scene UV, color attributes and AOV use fallback values', icon='INFO')
+        else:
+            layout.template_icon(icon_value=brush_preview(node).icon_id, scale=12.0)
+            layout.label(text='Local sample; no visibility calculation', icon='INFO')
+
+
 class NODE_PT_annotation(AnnotationDataPanel, Panel):
     bl_space_type = 'NODE_EDITOR'
     bl_region_type = 'UI'
@@ -1254,6 +1439,15 @@ classes = (
     NODE_HT_header,
     NODE_MT_editor_menus,
     NODE_MT_add,
+    NODE_MT_npr_line_node_brush,
+    NODE_MT_npr_line_node_input,
+    NODE_MT_npr_line_node_math,
+    NODE_MT_npr_line_node_color_vector,
+    NODE_MT_npr_line_node_setup,
+    NODE_MT_filter_graph_node_input,
+    NODE_MT_filter_graph_node_pass,
+    NODE_MT_filter_graph_node_output,
+    NODE_MT_filter_graph_node_add_all,
     NODE_MT_swap,
     NODE_MT_select,
     NODE_MT_node,
@@ -1278,6 +1472,7 @@ classes = (
     NODE_PT_backdrop,
     NODE_PT_quality,
     NODE_PT_annotation,
+    NODE_PT_npr_line_brush_preview,
     NODE_PT_overlay,
     NODE_PT_active_node_properties,
     NODE_PT_active_node_custom_properties,
@@ -1286,7 +1481,9 @@ classes = (
 
     node_panel(EEVEE_MATERIAL_PT_settings),
     node_panel(EEVEE_MATERIAL_PT_settings_surface),
+    node_panel(EEVEE_MATERIAL_PT_settings_outline_shell),
     node_panel(EEVEE_MATERIAL_PT_settings_volume),
+    node_panel(EEVEE_MATERIAL_PT_settings_shader_compilation),
     node_panel(MATERIAL_PT_viewport),
     node_panel(WORLD_PT_viewport_display),
     node_panel(DATA_PT_light),

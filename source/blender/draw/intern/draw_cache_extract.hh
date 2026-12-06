@@ -131,6 +131,7 @@ enum class IBOType : int8_t {
   FaceDots,
   LinesPaintMask,
   LinesAdjacency,
+  FreestyleLines,
   UVTris,
   AllUVLines,
   UVLines,
@@ -191,6 +192,7 @@ struct MeshBatchList {
   Batch *sculpt_overlays;
   Batch *surface_viewer_attribute;
   Batch *paint_overlay_verts;
+  Batch *freestyle_edges;
   Batch *paint_overlay_surface;
 };
 
@@ -232,6 +234,7 @@ enum DRWBatchFlag : uint64_t {
   MBC_SCULPT_OVERLAYS = (1u << MBC_BATCH_INDEX(sculpt_overlays)),
   MBC_VIEWER_ATTRIBUTE_OVERLAY = (1u << MBC_BATCH_INDEX(surface_viewer_attribute)),
   MBC_PAINT_OVERLAY_VERTS = (uint64_t(1u) << MBC_BATCH_INDEX(paint_overlay_verts)),
+  MBC_FREESTYLE_EDGES = (uint64_t(1u) << MBC_BATCH_INDEX(freestyle_edges)),
   MBC_PAINT_OVERLAY_SURFACE = (uint64_t(1u) << MBC_BATCH_INDEX(paint_overlay_surface)),
   MBC_SURFACE_PER_MAT = (uint64_t(1u) << MBC_BATCH_LEN),
 };
@@ -298,6 +301,10 @@ struct MeshBatchCache {
   Array<Batch *> surface_per_mat;
   gpu::BottomLevelAS *surface_blas;
 
+  /* Marked edges grouped by their incident face material, sharing the surface attributes. */
+  Array<gpu::IndexBufPtr> freestyle_lines_per_mat;
+  Array<Batch *> freestyle_edges_per_mat;
+
   DRWSubdivCache *subdiv_cache;
 
   DRWBatchFlag batch_requested;
@@ -323,7 +330,9 @@ struct MeshBatchCache {
 
   VectorSet<std::string> attr_used, attr_needed, attr_used_over_time;
 
-  int lastmatch;
+  /* Independent last-use times for shaded layers and generic attributes. */
+  int cd_lastmatch = 0;
+  int attr_lastmatch = 0;
 
   /* Valid only if edge_detection is up to date. */
   bool is_manifold;

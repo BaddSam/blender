@@ -30,22 +30,30 @@ class RenderBuffers {
   static constexpr gpu::TextureFormat object_id_format = gpu::TextureFormat::UINT_16;
   static constexpr gpu::TextureFormat prepass_normal_format = gpu::TextureFormat::UNORM_10_10_10_2;
 
-  TextureFromPool depth_tx;
+  Texture depth_tx;
+  TextureFromPool stencil_value_tx;
+  TextureFromPool stencil_surface_value_tx;
+  TextureFromPool stencil_surface_depth_tx;
   TextureFromPool combined_tx;
 
   // TextureFromPool mist_tx; /* Derived from depth_tx during accumulation. */
   TextureFromPool vector_tx;
   TextureFromPool raycast_depth_tx;
   TextureFromPool object_id_tx;
+  TextureFromPool hwrt_receiver_id_tx;
   TextureFromPool prepass_normal_tx;
   TextureFromPool cryptomatte_tx;
-  TextureFromPool rp_color_tx;
-  TextureFromPool rp_value_tx;
+  TextureFromPool outline_color_tx;
+  TextureFromPool outline_info_tx;
+  /* Auxiliary views exchange these with persistent capture-owned buffers. */
+  Texture rp_color_tx;
+  Texture rp_value_tx;
 
  private:
   Instance &inst_;
 
   int2 extent_;
+  int emission_pass_id_ = -1;
 
  public:
   RenderBuffers(Instance &inst, RenderBuffersInfoData &data) : data(data), inst_(inst) {};
@@ -72,8 +80,8 @@ class RenderBuffers {
 
   void init();
 
-  /* Acquires (also ensures) the render buffer before rendering to them. */
-  void acquire(int2 extent, gpu::TextureFormat raycast_depth_format = depth_format);
+  /* Acquire render buffers and return the number of persistent textures recreated. */
+  int acquire(int2 extent);
   void release();
 
   /* Return the size of the allocated render buffers. Undefined if called before `acquire()`. */

@@ -174,13 +174,28 @@ void SphereProbeModule::end_sync()
 void SphereProbeModule::ensure_cubemap_render_target(int resolution)
 {
   eGPUTextureUsage usage = GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ;
-  /* 32 bit float because sun light extraction reads this before anything clamps it, and a world
-   * can be far brighter than the 65504 a 16 bit float holds. The atlas stays 16 bit. */
-  cubemap_tx_.ensure_cube(gpu::TextureFormat::SFLOAT_32_32_32_32, resolution, usage);
+  if (cubemap_tx_.ensure_cube(gpu::TextureFormat::SFLOAT_32_32_32_32, resolution, usage)) {
+    for (int i : IndexRange(6)) {
+      GPU_TEXTURE_FREE_SAFE(cubemap_face_views_[i]);
+      /* Each cubemap face view addresses exactly one array layer. */
+      cubemap_face_views_[i] = GPU_texture_create_view("Probe.Cubemap.View",
+                                                       cubemap_tx_,
+                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                       0,
+                                                       1,
+                                                       i,
+                                                       1,
+                                                       true,
+                                                       false);
+    }
+  }
 }
 
 void SphereProbeModule::release_render_target()
 {
+  for (int i : IndexRange(6)) {
+    GPU_TEXTURE_FREE_SAFE(cubemap_face_views_[i]);
+  }
   cubemap_tx_.free();
 }
 
@@ -222,6 +237,11 @@ std::optional<SphereProbeModule::UpdateInfo> SphereProbeModule::probe_update_inf
   for (SphereProbe &probe : instance_.light_probes.sphere_map_.values()) {
     if (!probe.do_render) {
       continue;
+    }
+    if (instance_.raytracing.hardware_shadows_requested()) {
+      instance_.raytracing.report_hardware_shadow_error(
+          fmt::format("sphere reflection probe capture ({})", probe.profile_name).c_str());
+      return std::nullopt;
     }
     return update_info_from_probe(probe);
   }

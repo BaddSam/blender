@@ -64,8 +64,16 @@ static std::ostream &operator<<(std::ostream &stream, const GPUInput *input)
     case GPU_SOURCE_KERNEL_GLOBALS:
       return stream << "kg";
     case GPU_SOURCE_TEX:
+      if (input->texture == nullptr || input->texture->sampler_name[0] == '\0') {
+        BLI_assert_msg(0, "Invalid material texture input");
+        return stream << "gpu_invalid_sampler";
+      }
       return stream << input->texture->sampler_name;
     case GPU_SOURCE_TEX_TILED_MAPPING:
+      if (input->texture == nullptr || input->texture->tiled_mapping_name[0] == '\0') {
+        BLI_assert_msg(0, "Invalid material tiled texture input");
+        return stream << "gpu_invalid_tiled_sampler";
+      }
       return stream << input->texture->tiled_mapping_name;
     default:
       BLI_assert(0);
@@ -152,6 +160,22 @@ using blender::operator<<;
 /** \name GLSL code generation
  * \{ */
 
+static std::string gpu_function_call_expand(const char *function_call, const std::string &output)
+{
+  std::string call = function_call;
+  size_t placeholder_pos = call.find("$OUT");
+  if (placeholder_pos == std::string::npos) {
+    call += output;
+    call += ")";
+    return call;
+  }
+  while (placeholder_pos != std::string::npos) {
+    call.replace(placeholder_pos, 4, output);
+    placeholder_pos = call.find("$OUT", placeholder_pos + output.size());
+  }
+  return call;
+}
+
 const char *GPUCodegenCreateInfo::NameBuffer::append_sampler_name(const char name[32])
 {
   auto index = sampler_names.size();
@@ -164,8 +188,12 @@ const char *GPUCodegenCreateInfo::NameBuffer::append_sampler_name(const char nam
 GPUCodegen::GPUCodegen(GPUMaterial *mat_, GPUNodeGraph *graph_, const char *debug_name)
     : mat(*mat_), graph(*graph_)
 {
-  BLI_hash_mm2a_init(&hm2a_, GPU_material_uuid_get(&mat));
-  BLI_hash_mm2a_add_int(&hm2a_, GPU_material_flag(&mat));
+  const uint64_t uuid = GPU_material_uuid_get(&mat);
+  const eGPUMaterialFlag flags = GPU_material_flag(&mat);
+  BLI_hash_mm2a_init(&hm2a_, 0);
+  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&uuid), sizeof(uuid));
+  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&flags), sizeof(flags));
+  BLI_hash_mm2a_add_int(&hm2a_, GPU_material_recompile_serial_get(&mat));
   create_info = MEM_new<GPUCodegenCreateInfo>(__func__, debug_name);
   output.create_info = reinterpret_cast<GPUShaderCreateInfo *>(
       static_cast<ShaderCreateInfo *>(create_info));
@@ -266,6 +294,17 @@ void GPUCodegen::generate_resources()
   /* Textures. */
   int slot = 0;
   for (GPUMaterialTexture &tex : graph.textures) {
+    const int data_source_count = (tex.ima != nullptr) + (tex.colorband != nullptr) +
+                                  (tex.sky != nullptr);
+    const bool valid_3d_lut_state = !tex.use_3d_lut_strip ||
+                                    (tex.ima != nullptr && tex.colorband == nullptr &&
+                                     tex.sky == nullptr && tex.tiled_mapping_name[0] == '\0' &&
+                                     tex.lut_3d_width > 0 && tex.lut_3d_height > 0 &&
+                                     tex.lut_3d_depth > 0);
+    if (data_source_count != 1 || tex.sampler_name[0] == '\0' || !valid_3d_lut_state) {
+      BLI_assert_msg(0, "Invalid material texture resource");
+      continue;
+    }
     if (tex.colorband) {
       const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
       info.sampler(slot++, ImageType::Float1DArray, name, Frequency::BATCH);
@@ -283,7 +322,13 @@ void GPUCodegen::generate_resources()
     }
     else {
       const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
-      info.sampler(slot++, ImageType::Float2D, name, Frequency::BATCH);
+      BLI_assert(tex.ima != nullptr);
+      info.sampler(slot++,
+                   tex.use_cube_strip   ? ImageType::FloatCube :
+                   tex.use_3d_lut_strip ? ImageType::Float3D :
+                                          ImageType::Float2D,
+                   name,
+                   Frequency::BATCH);
     }
   }
 
@@ -327,6 +372,8 @@ void GPUCodegen::generate_resources()
       ss << "vec4 attr" << attr.id << ";\n";
     }
     ss << "};\n\n";
+    ss << "#define UniformAttrs_host_shared_ UniformAttrs\n";
+    ss << "#define UniformAttrs_host_shared_uniform_ UniformAttrs\n\n";
 
     /* TODO(fclem): Use the macro for length. Currently not working for EEVEE. */
     /* DRW_RESOURCE_CHUNK_LEN = 512 */
@@ -340,7 +387,21 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
                                 std::stringstream &eval_ss,
                                 const GPUNode *node)
 {
-  gpu_material_library_use_function(used_libraries, node->name);
+  if (node->use_static_function) {
+    gpu_material_library_use_function(used_libraries, node->name);
+  }
+  else if (node->dependency_name[0] != '\0') {
+    used_libraries.add(node->dependency_name);
+  }
+  if (node->dependency_flags & GPU_CUSTOM_NODE_DEPENDENCY_GLSL_GEOMETRY_HELPERS) {
+    used_libraries.add(GPU_GLSL_FUNCTION_GEOMETRY_HELPER_FILENAME);
+  }
+  if (node->dependency_flags & GPU_CUSTOM_NODE_DEPENDENCY_GLSL_LIGHTPROBE_HELPERS) {
+    used_libraries.add(GPU_GLSL_FUNCTION_LIGHTPROBE_HELPER_FILENAME);
+  }
+  if (node->dependency_flags & GPU_CUSTOM_NODE_DEPENDENCY_GLSL_MATRIX_HELPERS) {
+    used_libraries.add(GPU_GLSL_FUNCTION_MATRIX_HELPER_FILENAME);
+  }
 
   auto source_reference = [&](GPUInput *input) {
     BLI_assert(ELEM(input->source, GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR));
@@ -351,6 +412,9 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
     if (from != to) {
       /* Use defines declared inside codegen_lib (e.g. vec4_from_float). */
       eval_ss << to << "_from_" << from << "(";
+      if (from == GPU_TEX_HANDLE) {
+        eval_ss << "kg, sd, ";
+      }
     }
 
     if (input->source == GPU_SOURCE_ATTR) {
@@ -362,7 +426,7 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
 
     if (from != to) {
       /* Special case that needs luminance coefficients as argument. */
-      if (from == GPU_VEC4 && ELEM(to, GPU_FLOAT, GPU_INT, GPU_BOOL)) {
+      if ((from == GPU_VEC4 || from == GPU_TEX_HANDLE) && ELEM(to, GPU_FLOAT, GPU_INT, GPU_BOOL)) {
         float coefficients[3];
         IMB_colormanagement_get_luminance_coefficients(coefficients);
         eval_ss << ", " << Span<float>(coefficients, 3);
@@ -383,14 +447,21 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
     };
     switch (input.source) {
       case GPU_SOURCE_FUNCTION_CALL:
-        eval_ss << type() << " " << &input << "; " << input.function_call << &input << ");\n";
+      {
+        std::stringstream output_name_ss;
+        output_name_ss << &input;
+        eval_ss << type() << " " << &input << "; "
+                << gpu_function_call_expand(input.function_call, output_name_ss.str()) << ";\n";
         break;
+      }
       case GPU_SOURCE_SHADING_DATA:
       case GPU_SOURCE_KERNEL_GLOBALS:
         /* Defined as inputs to the node-tree eval function. */
         break;
       case GPU_SOURCE_STRUCT:
-        eval_ss << input.type << " " << &input << " = CLOSURE_DEFAULT;\n";
+        eval_ss << type() << " " << &input << " = "
+                << (input.type == GPU_CLOSURE ? "CLOSURE_DEFAULT" : "TEXTURE_HANDLE_DEFAULT")
+                << ";\n";
         break;
       case GPU_SOURCE_CONSTANT:
         if (!input.is_duplicate) {
@@ -427,6 +498,10 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
         eval_ss << output.type << " " << &output << ";\n";
         break;
     }
+  }
+
+  if (node->skip_call) {
+    return;
   }
 
   /* Function call. */
@@ -637,6 +712,16 @@ void GPUCodegen::set_unique_ids()
     GPUInput *end_input = find_zone_io(end->inputs.first());
     GPUOutput *end_output = find_zone_io(end->outputs.first());
 
+    if (!zone_starts.contains(end->zone_index)) {
+      /* The zone input is disconnected, skip the call. */
+      end->skip_call = true;
+      for (; end_input; end_input = end_input->next, end_output = end_output->next) {
+        end_output->id = end_input->id;
+        end_output->is_duplicate = true;
+      }
+      continue;
+    }
+
     GPUNode *start = zone_starts.lookup(end->zone_index);
 
     GPUInput *start_input = find_zone_io(start->inputs.first());
@@ -648,22 +733,157 @@ void GPUCodegen::set_unique_ids()
                         end_output = end_output->next)
     {
       start_output->id = start_input->id;
+      start_output->is_duplicate = true;
       end_input->id = start_input->id;
+      end_input->is_duplicate = true;
       end_output->id = start_input->id;
+      end_output->is_duplicate = true;
     }
   }
+
+  for (GPUNode *start : zone_starts.values()) {
+    if (!zone_ends.contains(start->zone_index)) {
+      /* The zone output is disconnected, skip the call. */
+      GPUInput *start_input = find_zone_io(start->inputs.first());
+      GPUOutput *start_output = find_zone_io(start->outputs.first());
+      start->skip_call = true;
+      for (; start_input; start_input = start_input->next, start_output = start_output->next) {
+        start_output->id = start_input->id;
+        start_output->is_duplicate = true;
+      }
+    }
+  }
+}
+
+static bool surface_coverage_uses_lighting(const GPUNodeGraph &graph, const GPUMaterial &material)
+{
+  Vector<const GPUInput *> pending;
+  Set<const GPUNode *> visited;
+  for (const GPUNode &node : graph.nodes) {
+    const bool principled = STREQ(node.name, "node_bsdf_principled");
+    if (!principled && !STR_ELEM(node.name, "node_bsdf_transparent", "node_holdout")) {
+      continue;
+    }
+    int index = 0;
+    for (const GPUInput &input : node.inputs) {
+      if (!principled || ELEM(index, 4, 7)) {
+        pending.append(&input);
+      }
+      index++;
+    }
+  }
+  auto visit = [&](const GPUNodeLink *link) {
+    if (!link || link->link_type != GPU_NODE_LINK_OUTPUT || !link->output) {
+      return false;
+    }
+    const GPUNode &node = *link->output->node;
+    if (!visited.add(&node)) {
+      return false;
+    }
+    if (STR_ELEM(node.name, "node_shader_info", "node_shadow_raycast", "FOREACH_LIGHT_BEGIN")) {
+      return true;
+    }
+    if (node.dependency_name[0] != '\0') {
+      for (int index = 0; index < GPU_material_generated_source_count(&material); index++) {
+        const auto *source = GPU_material_generated_source_get(&material, index);
+        if (source && source->filename == node.dependency_name &&
+            (source->content.find("glsl_light_shadow") != std::string::npos ||
+             source->content.find("glsl_light_cast_shadow") != std::string::npos ||
+             source->content.find("glsl_light_get") != std::string::npos))
+        {
+          return true;
+        }
+      }
+    }
+    for (const GPUInput &input : node.inputs) {
+      pending.append(&input);
+    }
+    return false;
+  };
+  while (!pending.is_empty()) {
+    const GPUInput &input = *pending.pop_last();
+    if (input.source == GPU_SOURCE_OUTPUT && visit(input.link)) {
+      return true;
+    }
+    if (input.source == GPU_SOURCE_FUNCTION_CALL) {
+      for (const GPUNodeGraphFunctionLink &function : graph.material_functions) {
+        if (!strstr(input.function_call, function.name)) {
+          continue;
+        }
+        if (visit(function.outlink)) {
+          return true;
+        }
+        for (int index = 0; index < function.outputs_len; index++) {
+          if (visit(function.outputs[index].outlink)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 void GPUCodegen::generate_graphs()
 {
   set_unique_ids();
+  if (GPU_material_flag_get(&mat, GPU_MATFLAG_TRANSPARENT) &&
+      GPU_material_flag_get(&mat, GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_LIGHTING |
+                                     GPU_MATFLAG_NPR_FOREACH_LIGHT | GPU_MATFLAG_GLSL_LIGHT_ACCESS)) {
+    output.surface_coverage_uses_lighting = surface_coverage_uses_lighting(graph, mat);
+  }
 
   output.surface = graph_serialize(
-      GPU_NODE_TAG_SURFACE | GPU_NODE_TAG_AOV, graph.outlink_surface, "CLOSURE_DEFAULT");
+      GPU_NODE_TAG_SURFACE | GPU_NODE_TAG_AOV | GPU_NODE_TAG_OUTLINE,
+      graph.outlink_surface,
+      "CLOSURE_DEFAULT");
+  if (GPU_material_is_outline_shell(&mat) && !graph.outlink_aovs.is_empty()) {
+    output.outline_shell_surface = graph_serialize(
+        GPU_NODE_TAG_SURFACE, graph.outlink_surface, "CLOSURE_DEFAULT");
+    output.outline_shell_aov = graph_serialize(GPU_NODE_TAG_AOV);
+  }
   output.volume = graph_serialize(GPU_NODE_TAG_VOLUME, graph.outlink_volume, "CLOSURE_DEFAULT");
   output.displacement = graph_serialize(
       GPU_NODE_TAG_DISPLACEMENT, graph.outlink_displacement, nullptr);
   output.thickness = graph_serialize(GPU_NODE_TAG_THICKNESS, graph.outlink_thickness, nullptr);
+  if (graph.outlink_depth_offset != nullptr) {
+    output.depth_offset = graph_serialize(
+        GPU_NODE_TAG_DEPTH_OFFSET, graph.outlink_depth_offset, nullptr);
+  }
+  if (graph.outlink_tessellation != nullptr) {
+    output.tessellation = graph_serialize(
+        GPU_NODE_TAG_TESSELLATION, graph.outlink_tessellation, nullptr);
+  }
+  output.npr = graph_serialize(
+      GPU_NODE_TAG_NPR | GPU_NODE_TAG_OUTLINE, graph.outlink_npr, "float4(0.0f)");
+  if (!BLI_listbase_is_empty(&graph.outlink_filters)) {
+    for (GPUNodeGraphOutputLink &filter_link : graph.outlink_filters) {
+      for (GPUNode &node : graph.nodes) {
+        node.tag &= ~GPU_NODE_TAG_FILTER;
+      }
+      gpu_nodes_tag(&graph, filter_link.outlink, GPU_NODE_TAG_FILTER);
+      GPUGraphOutput filter_graph = graph_serialize(GPU_NODE_TAG_FILTER,
+                                                    filter_link.outlink,
+                                                    nullptr);
+      output.filter_output_identifiers.append(filter_link.hash);
+      output.filter_outputs.append(filter_graph);
+    }
+    for (GPUNodeGraphOutputLink &filter_link : graph.outlink_filters) {
+      gpu_nodes_tag(&graph, filter_link.outlink, GPU_NODE_TAG_FILTER);
+    }
+    if (!output.filter_outputs.is_empty()) {
+      output.filter = output.filter_outputs.first();
+    }
+  }
+  else {
+    output.filter = graph_serialize(GPU_NODE_TAG_FILTER | GPU_NODE_TAG_AOV,
+                                    graph.outlink_filter,
+                                    nullptr);
+  }
+  if (graph.outlink_light_shader != nullptr) {
+    output.light_shader = graph_serialize(
+        GPU_NODE_TAG_LIGHT_SHADER, graph.outlink_light_shader, "float4(1.0f)");
+  }
   if (!graph.outlink_compositor.is_empty()) {
     output.composite = graph_serialize(GPU_NODE_TAG_COMPOSITOR);
   }
@@ -675,17 +895,92 @@ void GPUCodegen::generate_graphs()
       for (GPUNode &node : graph.nodes) {
         node.tag &= ~GPU_NODE_TAG_FUNCTION;
       }
-      /* Tag only the nodes needed for the current function */
-      gpu_nodes_tag(&graph, func_link.outlink, GPU_NODE_TAG_FUNCTION);
-      GPUGraphOutput graph = graph_serialize(GPU_NODE_TAG_FUNCTION, func_link.outlink);
-      eval_ss << "float " << func_link.name << "(KernelGlobals kg, ShadingData sd) {\n"
-              << graph.serialized << "}\n\n";
-      output.material_functions.append({eval_ss.str(), graph.dependencies});
+      if (func_link.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
+        /* Tag only the nodes needed for the current function */
+        gpu_nodes_tag(&graph, func_link.outlink, GPU_NODE_TAG_FUNCTION);
+        GPUGraphOutput graph = graph_serialize(GPU_NODE_TAG_FUNCTION, func_link.outlink);
+        if (func_link.dependency_name[0] != '\0') {
+          graph.dependencies.append_non_duplicates(func_link.dependency_name);
+        }
+        eval_ss << func_link.return_type << " " << func_link.name << "(KernelGlobals kg, "
+                << (func_link.preserve_shading_state ? "_ref(ShadingData, sd)" : "ShadingData sd")
+                << ") {\n"
+                << graph.serialized << "}\n\n";
+        output.material_functions.append({eval_ss.str(), graph.dependencies});
+      }
+      else {
+        BLI_assert(func_link.mode == GPU_NODE_GRAPH_FUNCTION_MULTI_IO);
+        for (int output_index = 0; output_index < func_link.outputs_len; output_index++) {
+          gpu_nodes_tag(&graph, func_link.outputs[output_index].outlink, GPU_NODE_TAG_FUNCTION);
+        }
+        GPUGraphOutput function_graph = graph_serialize(GPU_NODE_TAG_FUNCTION);
+        if (func_link.dependency_name[0] != '\0') {
+          function_graph.dependencies.append_non_duplicates(func_link.dependency_name);
+        }
+
+        eval_ss << "void " << func_link.name << "(KernelGlobals kg, ShadingData sd";
+        bool is_first_parameter = false;
+        for (int input_index = 0; input_index < func_link.input_types_len; input_index++) {
+          if (!is_first_parameter) {
+            eval_ss << ", ";
+          }
+          eval_ss << func_link.input_types[input_index] << " in" << input_index;
+          is_first_parameter = false;
+        }
+        for (int output_index = 0; output_index < func_link.outputs_len; output_index++) {
+          if (!is_first_parameter) {
+            eval_ss << ", ";
+          }
+          eval_ss << "out " << func_link.outputs[output_index].type << " out" << output_index;
+          is_first_parameter = false;
+        }
+        eval_ss << ") {\n" << function_graph.serialized;
+        for (int output_index = 0; output_index < func_link.outputs_len; output_index++) {
+          BLI_assert(func_link.outputs[output_index].outlink != nullptr &&
+                     func_link.outputs[output_index].outlink->output != nullptr);
+          eval_ss << "out" << output_index << " = "
+                  << func_link.outputs[output_index].outlink->output << ";\n";
+        }
+        eval_ss << "}\n\n";
+
+        const std::string serialized = eval_ss.str();
+        BLI_hash_mm2a_add(
+            &hm2a_, reinterpret_cast<const uchar *>(serialized.c_str()), serialized.size());
+        output.material_functions.append({serialized, function_graph.dependencies});
+      }
     }
     /* Leave the function tags as they were before serialization */
     for (GPUNodeGraphFunctionLink &funclink : graph.material_functions) {
-      gpu_nodes_tag(&graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
+      if (funclink.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
+        gpu_nodes_tag(&graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
+      }
+      else {
+        BLI_assert(funclink.mode == GPU_NODE_GRAPH_FUNCTION_MULTI_IO);
+        for (int output_index = 0; output_index < funclink.outputs_len; output_index++) {
+          gpu_nodes_tag(&graph, funclink.outputs[output_index].outlink, GPU_NODE_TAG_FUNCTION);
+        }
+      }
     }
+  }
+
+  for (int i = 0; i < GPU_material_generated_source_count(&mat); i++) {
+    const GPUMaterialGeneratedSource *generated_source = GPU_material_generated_source_get(&mat, i);
+    if (generated_source == nullptr) {
+      continue;
+    }
+    BLI_hash_mm2a_add(
+        &hm2a_,
+        reinterpret_cast<const uchar *>(generated_source->filename.c_str()),
+        generated_source->filename.size());
+    BLI_hash_mm2a_add_int(&hm2a_, generated_source->shadow_independent);
+    for (const std::string &dependency : generated_source->dependencies) {
+      BLI_hash_mm2a_add(
+          &hm2a_, reinterpret_cast<const uchar *>(dependency.c_str()), dependency.size());
+    }
+    BLI_hash_mm2a_add(
+        &hm2a_,
+        reinterpret_cast<const uchar *>(generated_source->content.c_str()),
+        generated_source->content.size());
   }
 
   for (GPUMaterialAttribute &attr : graph.attributes) {

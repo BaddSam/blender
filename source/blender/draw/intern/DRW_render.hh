@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 
 #include "BKE_mesh_wrapper.hh"
@@ -71,6 +72,54 @@ struct BoundSphere {
   float center[3], radius;
 };
 
+struct InstanceCacheStats {
+  uint64_t hits = 0;
+  uint64_t cold_builds = 0;
+  uint64_t instancer_rebuilds = 0;
+  uint64_t equivalent_outputs = 0;
+  uint64_t prototype_rebuilds = 0;
+  uint64_t unsupported = 0;
+  uint64_t visibility_fallbacks = 0;
+  uint64_t material_fallbacks = 0;
+  uint64_t device_fallbacks = 0;
+  uint64_t compact_instances = 0;
+  uint64_t gpu_reused_instances = 0;
+  uint64_t gpu_upload_bytes = 0;
+  uint64_t instances = 0;
+  double build_ms = 0.0;
+};
+
+struct DrawPerformanceMetrics {
+  bool valid = false;
+
+  bool has_last_evaluation = false;
+  double last_evaluation_ms = 0.0;
+  /* Monotonic depsgraph evaluation serial, not a count of updated IDs. */
+  uint64_t depsgraph_eval_serial = 0;
+
+  double sync_total_ms = 0.0;
+  double sync_engine_setup_ms = 0.0;
+  double sync_engine_init_ms = 0.0;
+  double sync_manager_begin_ms = 0.0;
+  double sync_engine_begin_ms = 0.0;
+  double sync_modules_begin_ms = 0.0;
+  double sync_object_iteration_ms = 0.0;
+  double sync_dupli_extraction_ms = 0.0;
+  double sync_delayed_extraction_ms = 0.0;
+  double sync_extraction_wait_ms = 0.0;
+  double sync_curves_update_ms = 0.0;
+  double sync_engine_end_ms = 0.0;
+  double sync_manager_end_ms = 0.0;
+  InstanceCacheStats instance_cache;
+
+  double submission_total_ms = 0.0;
+  double submission_framebuffer_ms = 0.0;
+  double submission_callbacks_pre_ms = 0.0;
+  double submission_engine_draw_ms = 0.0;
+  double submission_callbacks_post_ms = 0.0;
+  double submission_framebuffer_restore_ms = 0.0;
+};
+
 struct DrawEngine {
   static constexpr int GPU_INFO_SIZE = 512; /* IMA_MAX_RENDER_TEXT_SIZE */
 
@@ -81,6 +130,11 @@ struct DrawEngine {
   virtual ~DrawEngine() = default;
 
   virtual StringRefNull name_get() = 0;
+
+  virtual bool performance_capture_requested(const DRWContext & /*draw_ctx*/) const
+  {
+    return false;
+  }
 
   /** True if the render engine takes the render border into account. */
   virtual bool uses_render_border() const
@@ -98,6 +152,11 @@ struct DrawEngine {
   virtual void end_sync() = 0;
   /** Command Submission. */
   virtual void draw(draw::Manager &manager) = 0;
+  /**
+   * Optional callback after the complete shared viewport draw cycle.
+   * The metrics reference is transient and must be copied if the engine keeps it.
+   */
+  virtual void performance_frame_end(const DrawPerformanceMetrics & /*metrics*/) {}
 
   /* Called when closing blender.
    * Cleanup all lazily initialized static members that have GPU resources.
@@ -243,6 +302,10 @@ struct DRWContext {
   /** Timings recorded for performance overlay. */
   float last_sync_time_;
   float last_submission_time_;
+  DrawPerformanceMetrics performance_metrics_;
+  double performance_sync_start_time_ = 0.0;
+  size_t tangent_result_budget_remaining_ = 0;
+  size_t tangent_result_fallback_bytes_ = 0;
 
   /* TODO(fclem): Private? */
  public:
@@ -395,10 +458,30 @@ struct DRWContext {
 
   /** Run the sync phase with data extraction. iter_callback defines which object to sync. */
   void sync(iter_callback_t iter_callback);
+  /** Reserve space for float tangent results retained until the extraction graph is destroyed. */
+  bool reserve_deferred_tangent_result(size_t bytes);
   /** Run enabled engine init and sync callbacks. iter_callback defines which object to sync. */
   void engines_init_and_sync(iter_callback_t iter_callback);
   /** Run enabled engine init and draw scene callbacks. */
   void engines_draw_scene();
+  /** Start the shared performance root timer for a regular 3D viewport draw. */
+  void performance_sync_begin(double sync_start_time);
+  /** Enable detailed capture after the draw engines have been selected and validated. */
+  void performance_capture_enable();
+  InstanceCacheStats instance_cache_statistics_get() const;
+  void performance_sync_end();
+  void performance_submission_end(double total_ms,
+                                  double framebuffer_ms,
+                                  double callbacks_pre_ms,
+                                  double engine_draw_ms,
+                                  double callbacks_post_ms,
+                                  double framebuffer_restore_ms);
+
+  /** True when the detailed shared timing phases are being collected for this draw. */
+  bool performance_capture_valid() const
+  {
+    return performance_metrics_.valid;
+  }
 
   static DRWContext &get_active()
   {

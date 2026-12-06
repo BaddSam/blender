@@ -23,7 +23,7 @@ namespace blender::eevee {
 #endif
 
 /* This should be inside "eevee_light_shared.hh" but it would pull a huge header that is not
- * essential for most shaders. This could be moved back if including "eevee_bxdf_lib.glsl" is used
+ * essential for most shaders. This could be moved back if including "eevee_bxdf.bsl.hh" is used
  * only for shading shaders. */
 enum LightingType : uint32_t {
   LIGHT_DIFFUSE = 0u,
@@ -44,18 +44,12 @@ struct ShadowSceneData {
   float film_pixel_radius;
   /* Global switch for jittered shadows. */
   bool32_t use_jitter;
+  /* True when the auxiliary caster-id atlas is valid for Shader Info shadow classification. */
+  bool32_t use_caster_atlas;
   /* Output atomic counter instead of depth. */
   bool32_t use_debug_cost;
   int _pad0;
   int _pad1;
-  int _pad2;
-};
-
-struct SceneData {
-  float time;
-  float frame;
-  uint _pad0;
-  uint _pad1;
 };
 
 /* Light Clamping. */
@@ -78,6 +72,17 @@ enum RayPipelineType : uint32_t {
   RAY_TYPE_GLOSSY,
 };
 
+enum DrawContextFlag : uint32_t {
+  DRAW_CONTEXT_VIEWPORT = 1u << 0,
+  DRAW_CONTEXT_IMAGE_RENDER = 1u << 1,
+  DRAW_CONTEXT_PRE_FX_RENDER = 1u << 2,
+  DRAW_CONTEXT_PLAYBACK = 1u << 3,
+  DRAW_CONTEXT_NAVIGATING = 1u << 4,
+  DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE = 1u << 5,
+  DRAW_CONTEXT_SPHERE_PROBE_CAPTURE = 1u << 6,
+  DRAW_CONTEXT_PLANAR_PROBE_CAPTURE = 1u << 7,
+};
+
 struct PipelineInfoData {
   float alpha_hash_scale;
   enum RayPipelineType ray_type;
@@ -94,8 +99,16 @@ struct PipelineInfoData {
   /* True if the pipeline can use the raycast node.
    * The value is valid only if `MAT_RAYCAST` is defined. */
   bool32_t can_raycast;
-  bool32_t _pad1;
-  bool32_t _pad2;
+  uint draw_context;
+  /* The current view has completed all of its planar captures. */
+  bool32_t planar_probe_ready;
+};
+
+struct SceneData {
+  float time;
+  float frame;
+  float timeline;
+  float _pad0;
 };
 
 /* Combines data from several modules to avoid wasting binding slots. */

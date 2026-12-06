@@ -47,13 +47,162 @@ static VkImageAspectFlags to_vk_image_aspect_single_bit(const VkImageAspectFlags
 
 VKTexture::~VKTexture()
 {
-  if (resource_.vk_handle != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
-    /* Release the owner reference; at zero ref count the image becomes discardable. */
+  if (external_memory_ != VK_NULL_HANDLE) {
     VKDevice &device = VKBackend::get().device;
-    device.resources.deref_resource(resource_.resource_handle);
+    if (VKContext::get() != nullptr) {
+      VKContext::get()->finish();
+    }
+    else {
+      device.functions.vkDeviceWaitIdle(device.vk_handle());
+    }
+    image_views_.clear();
+    /* External images are not VMA-owned. GPU work is complete before destroying views. */
+    for (const auto &view : device.resources.take_views(resource_.resource_handle)) {
+      device.functions.vkDestroyImageView(
+          device.vk_handle(), std::get<VkImageView>(view), nullptr);
+    }
+    device.resources.remove_swapchain_image(resource_.resource_handle);
+    resource_.resource_handle = 0;
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    device.functions.vkFreeMemory(device.vk_handle(), external_memory_, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
+    external_memory_ = VK_NULL_HANDLE;
+    return;
+  }
+  if (resource_.vk_handle != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
+    VKBackend::get().device.resources.deref_resource(resource_.resource_handle);
+    resource_.vk_handle = VK_NULL_HANDLE;
+    allocation_ = VK_NULL_HANDLE;
   }
   resource_.resource_handle = 0;
   allocation_ = VK_NULL_HANDLE;
+}
+
+bool VKTexture::init_internal_external_2D(const GPUExternalTextureHandle &external)
+{
+#ifdef _WIN32
+  if (external.type != GPUExternalTextureType::D3D12_RESOURCE || external.handle == 0) {
+    return false;
+  }
+
+  VKDevice &device = VKBackend::get().device;
+  if (!device.extensions_get().external_memory) {
+    return false;
+  }
+
+  device_format_ = format_;
+  if (device_format_ == TextureFormat::SFLOAT_16_16_16) {
+    device_format_ = TextureFormat::SFLOAT_16_16_16_16;
+  }
+  if (device_format_ == TextureFormat::SFLOAT_32_32_32) {
+    device_format_ = TextureFormat::SFLOAT_32_32_32_32;
+  }
+
+  VkExternalMemoryImageCreateInfo external_memory_info = {
+      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+  external_memory_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+
+  VkImageCreateInfo image_info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  image_info.pNext = &external_memory_info;
+  image_info.imageType = VK_IMAGE_TYPE_2D;
+  image_info.extent = {uint32_t(w_), uint32_t(h_), 1};
+  image_info.mipLevels = 1;
+  image_info.arrayLayers = 1;
+  image_info.format = to_vk_format(device_format_);
+  image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  image_info.usage = to_vk_image_usage(gpu_image_usage_flags_, format_flag_, false);
+  image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPhysicalDeviceExternalImageFormatInfo external_format = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+  external_format.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+  VkPhysicalDeviceImageFormatInfo2 format_info = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+  format_info.pNext = &external_format;
+  format_info.format = image_info.format;
+  format_info.type = image_info.imageType;
+  format_info.tiling = image_info.tiling;
+  format_info.usage = image_info.usage;
+  format_info.flags = image_info.flags;
+  VkExternalImageFormatProperties external_properties = {
+      VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+  VkImageFormatProperties2 format_properties = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+  format_properties.pNext = &external_properties;
+  if (vkGetPhysicalDeviceImageFormatProperties2(
+          device.physical_device_get(), &format_info, &format_properties) != VK_SUCCESS ||
+      !(external_properties.externalMemoryProperties.externalMemoryFeatures &
+        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
+  {
+    return false;
+  }
+
+  VkResult result = device.functions.vkCreateImage(
+      device.vk_handle(), &image_info, nullptr, &resource_.vk_handle);
+  if (result != VK_SUCCESS) {
+    return false;
+  }
+
+  VkMemoryRequirements memory_requirements = {};
+  device.functions.vkGetImageMemoryRequirements(
+      device.vk_handle(), resource_.vk_handle, &memory_requirements);
+  const VkPhysicalDeviceMemoryProperties &memory_properties =
+      device.physical_device_memory_properties_get();
+  uint32_t memory_type_index = UINT32_MAX;
+  for (uint32_t index = 0; index < memory_properties.memoryTypeCount; ++index) {
+    if ((memory_requirements.memoryTypeBits & (1u << index)) != 0 &&
+        (memory_properties.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+    {
+      memory_type_index = index;
+      break;
+    }
+  }
+  if (memory_type_index == UINT32_MAX) {
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
+    return false;
+  }
+
+  VkImportMemoryWin32HandleInfoKHR import_info = {
+      VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
+  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+  import_info.handle = reinterpret_cast<HANDLE>(external.handle);
+  VkMemoryDedicatedAllocateInfo dedicated_info = {
+      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+  dedicated_info.image = resource_.vk_handle;
+  import_info.pNext = &dedicated_info;
+
+  VkMemoryAllocateInfo allocate_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  allocate_info.pNext = &import_info;
+  allocate_info.allocationSize = memory_requirements.size;
+  allocate_info.memoryTypeIndex = memory_type_index;
+  result = device.functions.vkAllocateMemory(
+      device.vk_handle(), &allocate_info, nullptr, &external_memory_);
+  if (result != VK_SUCCESS) {
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
+    return false;
+  }
+  result = device.functions.vkBindImageMemory(
+      device.vk_handle(), resource_.vk_handle, external_memory_, 0);
+  if (result != VK_SUCCESS) {
+    device.functions.vkFreeMemory(device.vk_handle(), external_memory_, nullptr);
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    external_memory_ = VK_NULL_HANDLE;
+    resource_.vk_handle = VK_NULL_HANDLE;
+    return false;
+  }
+
+  resource_.resource_handle = device.resources.add_image(
+      resource_.vk_handle, false, VK_NULL_HANDLE, name_.c_str());
+  mip_min_ = 0;
+  mip_max_ = 0;
+  has_data_ = true;
+  return true;
+#else
+  UNUSED_VARS(external);
+  return false;
+#endif
 }
 
 void VKTexture::generate_mipmap()
@@ -213,6 +362,10 @@ void VKTexture::read_sub(
   const int3 offset = int3(region[0], region[1], region[2]);
   const int3 extent = int3(region[3] - region[0], region[4] - region[1], region[5] - region[2]);
   TransferRegion full_transfer_region({offset, extent, layers});
+  if (VKBackend::get().device.submission_failed()) {
+    memset(r_data, 0, full_transfer_region.sample_count() * to_bytesize(format_, format));
+    return;
+  }
   const VkDeviceSize sample_bytesize = to_bytesize(device_format_);
   const VkDeviceSize host_sample_bytesize = to_bytesize(format_, format);
   /* A texture view that reinterprets the source format stores its raw bytes in the base format,
@@ -330,9 +483,13 @@ void VKTexture::read_sub(
   }
 
   /* Submit and wait for the transfers to be completed. */
-  context.flush_render_graph(RenderGraphFlushFlags::SUBMIT |
-                             RenderGraphFlushFlags::RENEW_RENDER_GRAPH |
-                             RenderGraphFlushFlags::WAIT_FOR_COMPLETION);
+  const TimelineValue timeline = context.flush_render_graph(
+      RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH |
+      RenderGraphFlushFlags::WAIT_FOR_COMPLETION);
+  if (timeline == 0) {
+    memset(r_data, 0, full_transfer_region.sample_count() * to_bytesize(format_, format));
+    return;
+  }
 
   /* Convert the data to r_data. */
   for (int index : transfer_regions.index_range()) {

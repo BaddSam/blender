@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -17,6 +19,9 @@
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_set.hh"
+#include "BLI_span.hh"
+#include "BLI_ustring.hh"
+#include "BLI_string_ref.hh"
 
 #include "DNA_customdata_types.h" /* for eCustomDataType */
 #include "DNA_image_types.h"
@@ -33,6 +38,7 @@ struct GPUInput;
 struct GPUNodeLink;
 struct GPUNodeStack;
 struct GPUPass;
+struct Material;
 namespace gpu {
 class Texture;
 class UniformBuf;
@@ -41,8 +47,10 @@ struct Image;
 struct ImageUser;
 struct Main;
 struct Material;
+struct Object;
 struct Scene;
 struct bNode;
+struct bNodeSocket;
 struct bNodeTree;
 
 /**
@@ -61,6 +69,37 @@ enum GPUMaterialStatus {
   GPU_MAT_SUCCESS,
 };
 
+/** Data lanes requested from an evaluated object by a material node. */
+enum eGPUReferencedObjectDataFlag : uint32_t {
+  GPU_REFERENCED_OBJECT_DATA_NONE = 0,
+  GPU_REFERENCED_OBJECT_DATA_TRANSFORM = (1u << 0),
+  GPU_REFERENCED_OBJECT_DATA_COLOR = (1u << 1),
+  GPU_REFERENCED_OBJECT_DATA_VISIBILITY = (1u << 2),
+  GPU_REFERENCED_OBJECT_DATA_TYPE = (1u << 3),
+  GPU_REFERENCED_OBJECT_DATA_LIGHT = (1u << 4),
+};
+ENUM_OPERATORS(eGPUReferencedObjectDataFlag);
+
+/** Original object identity retained by a GPUMaterial until Draw Manager sync. */
+struct GPUReferencedObject {
+  Object *object = nullptr;
+  uint32_t session_uid = 0;
+  eGPUReferencedObjectDataFlag flags = GPU_REFERENCED_OBJECT_DATA_NONE;
+};
+
+struct GPULightShaderParameterRequest {
+  char name[64] = "";
+  uint64_t key = 0;
+  /* Zero requests the parameter for all lights (GLSL light iteration). */
+  uint32_t object_uid = 0;
+};
+
+uint64_t GPU_light_shader_parameter_key(const char *name);
+uint64_t GPU_material_light_shader_parameter_ensure(GPUMaterial *material,
+                                                  const char *name,
+                                                  Object *object = nullptr);
+Span<GPULightShaderParameterRequest> GPU_material_light_shader_parameters(const GPUMaterial *material);
+
 /* GPU_MAT_OPTIMIZATION_SKIP for cases where we do not
  * plan to perform optimization on a given material. */
 enum eGPUMaterialOptimizationStatus {
@@ -69,7 +108,7 @@ enum eGPUMaterialOptimizationStatus {
   GPU_MAT_OPTIMIZATION_SUCCESS,
 };
 
-enum eGPUMaterialFlag {
+enum eGPUMaterialFlag : uint64_t {
   GPU_MATFLAG_DIFFUSE = (1 << 0),
   GPU_MATFLAG_SUBSURFACE = (1 << 1),
   GPU_MATFLAG_GLOSSY = (1 << 2),
@@ -83,9 +122,22 @@ enum eGPUMaterialFlag {
   GPU_MATFLAG_COAT = (1 << 9),
   GPU_MATFLAG_TRANSLUCENT = (1 << 10),
   GPU_MATFLAG_RAYCAST = (1 << 11),
-  GPU_MATFLAG_LIGHTING = (1 << 12),
-  GPU_MATFLAG_LIGHT_ATTRIBUTE = (1 << 13),
-  GPU_MATFLAG_SHADOW_OFFSET = (1 << 14),
+  GPU_MATFLAG_NPR = (1 << 12),
+  GPU_MATFLAG_SHADER_INFO = (1 << 13),
+  GPU_MATFLAG_NPR_REFRACTION = (1 << 14),
+  GPU_MATFLAG_NPR_FOREACH_LIGHT = (1 << 15),
+  GPU_MATFLAG_LIGHTING = (1ull << 32),
+  GPU_MATFLAG_LIGHT_ATTRIBUTE = (1ull << 33),
+  GPU_MATFLAG_SHADOW_OFFSET = (1ull << 34),
+  GPU_MATFLAG_SHADOW_MOMENTS = (1ull << 35),
+  GPU_MATFLAG_SHADOW_FILTER_METHODS = (1ull << 36),
+  GPU_MATFLAG_NPR_EMISSION = (1ull << 37),
+  GPU_MATFLAG_GLSL_SHADOW_ACCESS = (1ull << 38),
+  GPU_MATFLAG_HARDWARE_RAYCAST = (1ull << 39),
+  GPU_MATFLAG_SHADER_INFO_SHADOW_OFFSET = (1ull << 40),
+  GPU_MATFLAG_RAW_SHADOW_MAP = (1ull << 41),
+  /** This Forward variant can render all its outputs without receiving direct-light shadows. */
+  GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT = (1ull << 42),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),
@@ -102,9 +154,10 @@ enum eGPUMaterialFlag {
 
   /* Set if the material uses the "Is Diffuse / Glossy Ray" output of the light path node. */
   GPU_MATFLAG_IS_DIFFUSE_OR_GLOSSY_RAY_FLAG = (1 << 24),
-
-  /* Signals scene time use. */
-  GPU_MATFLAG_SCENE_TIME = (1 << 25),
+  GPU_MATFLAG_RENDER_TEXTURE = (1 << 25),
+  GPU_MATFLAG_FILTER_MATERIAL = (1 << 26),
+  GPU_MATFLAG_SCENE_COLOR = (1 << 27),
+  GPU_MATFLAG_SCREENSPACE_INFO = (1 << 28),
 
   /* Signals that diffuse closures might have a non-zero roughness, which require extra space in
      GBuffer to store the roughness. */
@@ -112,8 +165,45 @@ enum eGPUMaterialFlag {
 
   /* Tells the render engine the material was just compiled or updated. */
   GPU_MATFLAG_UPDATED = (1 << 29),
+  /* Signals the material needs Eevee light-probe resources without enabling full lighting. */
+  GPU_MATFLAG_LIGHTPROBE_ACCESS = (1 << 30),
+  /* Signals the material needs Eevee direct-light resources for GLSL Function helper access. */
+  GPU_MATFLAG_GLSL_LIGHT_ACCESS = (1u << 31),
 };
 ENUM_OPERATORS(eGPUMaterialFlag);
+
+/** Principled NPR code needed by the consumed nodes in one material. */
+enum eGPUMaterialNPRFeature : uint32_t {
+  GPU_MAT_NPR_FEATURE_NONE = 0,
+  GPU_MAT_NPR_FINITE_HIGHLIGHT = (1 << 0),
+  GPU_MAT_NPR_REFERENCE_HIGHLIGHT = (1 << 1),
+  GPU_MAT_NPR_SHADOW_STABLE = (1 << 2),
+  GPU_MAT_NPR_SHADOW_TEMPORAL = (1 << 3),
+  GPU_MAT_NPR_SHADOW_SOFT = (1 << 4),
+  GPU_MAT_NPR_SHARED_ENERGY = (1 << 5),
+  GPU_MAT_NPR_RIM_DEPTH = (1 << 6),
+  GPU_MAT_NPR_MAP_PER_LIGHT = (1 << 8),
+  GPU_MAT_NPR_MAP_COMBINED = (1 << 9),
+  GPU_MAT_NPR_MAP_TOTAL = (1 << 10),
+  GPU_MAT_NPR_DRIVEN_RAMP = (1 << 11),
+};
+ENUM_OPERATORS(eGPUMaterialNPRFeature);
+
+enum eGPUCustomNodeDependencyFlag {
+  GPU_CUSTOM_NODE_DEPENDENCY_NONE = 0,
+  GPU_CUSTOM_NODE_DEPENDENCY_GLSL_GEOMETRY_HELPERS = (1 << 0),
+  GPU_CUSTOM_NODE_DEPENDENCY_GLSL_LIGHTPROBE_HELPERS = (1 << 1),
+  GPU_CUSTOM_NODE_DEPENDENCY_GLSL_MATRIX_HELPERS = (1 << 2),
+  GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT = (1 << 3),
+};
+ENUM_OPERATORS(eGPUCustomNodeDependencyFlag);
+
+inline constexpr const char *GPU_GLSL_FUNCTION_GEOMETRY_HELPER_FILENAME =
+    "__glsl_function_geometry_helpers.glsl";
+inline constexpr const char *GPU_GLSL_FUNCTION_LIGHTPROBE_HELPER_FILENAME =
+    "__glsl_function_lightprobe_helpers.glsl";
+inline constexpr const char *GPU_GLSL_FUNCTION_MATRIX_HELPER_FILENAME =
+    "__glsl_function_matrix_helpers.glsl";
 
 using GPUCodegenCallbackFn = void (*)(void *thunk,
                                       GPUMaterial *mat,
@@ -142,6 +232,18 @@ struct GPUMaterialFromNodeTreeResult {
   Vector<Error> errors;
 };
 
+std::string GPU_material_error_message(GPUMaterial *material);
+void GPU_material_expression_source_add(GPUMaterial *material,
+                                        const bNode &node,
+                                        gpu::ShaderDiagnosticSource source,
+                                        std::string signature);
+const std::vector<gpu::ShaderDiagnosticSource> &GPU_material_expression_diagnostic_sources(
+    const GPUMaterial *material);
+void GPU_material_expression_diagnostics_publish(GPUMaterial *material,
+                                                 StringRef context_key,
+                                                 const std::shared_ptr<const void> &context_owner,
+                                                 uint64_t sync_epoch);
+
 /** WARNING: gpumaterials thread safety must be ensured by the caller. */
 GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     Material *ma,
@@ -150,10 +252,15 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     const char *name,
     eGPUMaterialEngine engine,
     uint64_t shader_uuid,
+    bool compile_surface_graph,
+    bool compile_npr_graph,
+    bool compile_light_shader_graph,
+    bool force_npr_graph,
     bool deferred_compilation,
     GPUCodegenCallbackFn callback,
     void *thunk,
-    GPUMaterialPassReplacementCallbackFn pass_replacement_cb = nullptr);
+    GPUMaterialPassReplacementCallbackFn pass_replacement_cb = nullptr,
+    bool outline_shell_root = false);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -171,6 +278,16 @@ GPUMaterial *GPU_material_from_callbacks(eGPUMaterialEngine engine,
 
 void GPU_material_free_single(GPUMaterial *material);
 void GPU_material_free(ListBaseT<LinkData> *gpumaterial);
+bool GPU_material_animation_state_matches(ListBaseT<LinkData> *gpumaterial,
+                                          Span<double> state,
+                                          int *r_reject_reason = nullptr);
+/** Queue validated CPU-only uniform changes; actual upload occurs during material sync. */
+bool GPU_material_animation_uniform_update(Material *material, Span<double> state);
+int GPU_material_uniform_source_register(GPUMaterial *material, const bNodeSocket *socket);
+void GPU_material_uniform_capture_input(GPUMaterial *material,
+                                        const GPUInput &input,
+                                        size_t byte_offset);
+void GPU_material_uniform_capture_data(GPUMaterial *material, const void *data, size_t size);
 
 void GPU_materials_free(Main *bmain);
 
@@ -181,9 +298,14 @@ gpu::Shader *GPU_material_get_shader(GPUMaterial *material);
 const char *GPU_material_get_name(GPUMaterial *material);
 
 /**
- * Return can be null if it's a world material.
+ * Return can be null if the GPU material was not compiled from a Material ID.
  */
 Material *GPU_material_get_material(GPUMaterial *material);
+bool GPU_material_is_world(const GPUMaterial *material);
+bool GPU_material_is_outline_shell(const GPUMaterial *material);
+/* Root Alpha only, not transparency used inside a Shader to RGB color branch. */
+bool GPU_material_outline_shell_has_alpha(const GPUMaterial *material);
+void GPU_material_outline_shell_alpha_set(GPUMaterial *material, bool has_alpha);
 /**
  * Return true if the material compilation has not yet begin or begin.
  */
@@ -195,6 +317,10 @@ GPUMaterialStatus GPU_material_status(GPUMaterial *mat);
 eGPUMaterialOptimizationStatus GPU_material_optimization_status(GPUMaterial *mat);
 
 uint64_t GPU_material_compilation_timestamp(GPUMaterial *mat);
+double GPU_material_compilation_time(GPUMaterial *mat);
+int GPU_material_recompile_serial_get(const GPUMaterial *mat);
+void GPU_material_recompile_serial_increment(Material *material);
+void GPU_material_recompile_serial_clear(const Material *material);
 
 gpu::UniformBuf *GPU_material_uniform_buffer_get(GPUMaterial *material);
 /**
@@ -205,10 +331,69 @@ gpu::UniformBuf *GPU_material_uniform_buffer_get(GPUMaterial *material);
 void GPU_material_uniform_buffer_create(GPUMaterial *material, ListBaseT<LinkData> *inputs);
 
 bool GPU_material_has_surface_output(GPUMaterial *mat);
+/* Separate metadata: eGPUMaterialFlag already occupies all 32 bits. */
+void GPU_material_planar_probe_used_set(GPUMaterial *mat, bool used = true);
+bool GPU_material_planar_probe_used(const GPUMaterial *mat);
+void GPU_material_stencil_value_used_set(GPUMaterial *mat);
+bool GPU_material_stencil_value_used(const GPUMaterial *mat);
+void GPU_material_render_texture_register(GPUMaterial *mat, int uid);
+Span<int> GPU_material_render_texture_ids(const GPUMaterial *mat);
+void GPU_material_stencil_value_readable_set(GPUMaterial *mat);
+bool GPU_material_stencil_value_readable(const GPUMaterial *mat);
+void GPU_material_stencil_surface_used_set(GPUMaterial *mat);
+bool GPU_material_stencil_surface_used(const GPUMaterial *mat);
+void GPU_material_stencil_surface_readable_set(GPUMaterial *mat);
+bool GPU_material_stencil_surface_readable(const GPUMaterial *mat);
+StringRef GPU_material_stencil_marker_error(const GPUMaterial *mat);
 bool GPU_material_has_volume_output(GPUMaterial *mat);
 bool GPU_material_has_displacement_output(GPUMaterial *mat);
+bool GPU_material_has_depth_offset_output(GPUMaterial *mat);
+bool GPU_material_has_tessellation_output(GPUMaterial *mat);
+bool GPU_material_has_filter_output(GPUMaterial *mat);
+bool GPU_material_has_light_shader_output(GPUMaterial *mat);
+bool GPU_material_has_glsl_light_shader_eval(const GPUMaterial *mat);
+bool GPU_material_has_shader_info_shadow_classification(const GPUMaterial *mat);
+bool GPU_material_has_shader_info_cast_shadow(const GPUMaterial *mat);
+bool GPU_material_has_node_soft_shadow(const GPUMaterial *mat);
+bool GPU_material_has_node_shadow_cache(const GPUMaterial *mat);
+int GPU_material_node_shadow_cache_quality(const GPUMaterial *mat);
+bool GPU_material_principled_npr_v2_has(const GPUMaterial *mat);
+bool GPU_material_surface_diffusion_has(const GPUMaterial *mat);
+void GPU_material_surface_diffusion_set(GPUMaterial *mat);
+eGPUMaterialNPRFeature GPU_material_npr_features_get(const GPUMaterial *mat);
+bool GPU_material_uses_hiz_data(const GPUMaterial *mat);
+
+int GPU_material_filter_object_info_ensure(GPUMaterial *material, Object *object);
+int GPU_material_filter_object_info_count(const GPUMaterial *material);
+Object *GPU_material_filter_object_info_get(const GPUMaterial *material, int index);
+uint32_t GPU_material_referenced_object_ensure(
+    GPUMaterial *material, Object *object, eGPUReferencedObjectDataFlag flags);
+bool GPU_material_uses_referenced_object_data(const GPUMaterial *material);
+int GPU_material_referenced_object_count(const GPUMaterial *material);
+const GPUReferencedObject *GPU_material_referenced_object_get(const GPUMaterial *material,
+                                                              int index);
+int GPU_material_filter_mask_object_append(GPUMaterial *material, Object *object);
+int GPU_material_filter_mask_object_count(const GPUMaterial *material);
+Object *GPU_material_filter_mask_object_get(const GPUMaterial *material, int index);
+
+struct GPUMaterialGeneratedSource {
+  std::string filename;
+  Vector<std::string> dependencies;
+  std::string content;
+  bool shadow_independent = false;
+};
+
+void GPU_material_generated_source_add(GPUMaterial *material,
+                                       StringRefNull filename,
+                                       Span<StringRefNull> dependencies,
+                                       StringRefNull content,
+                                       bool shadow_independent = false);
+int GPU_material_generated_source_count(const GPUMaterial *material);
+const GPUMaterialGeneratedSource *GPU_material_generated_source_get(const GPUMaterial *material,
+                                                                    int index);
 
 bool GPU_material_flag_get(const GPUMaterial *mat, eGPUMaterialFlag flag);
+bool GPU_material_has_outline_output(const GPUMaterial *mat);
 
 uint64_t GPU_material_uuid_get(GPUMaterial *mat);
 
@@ -242,7 +427,6 @@ enum GPUType {
   GPU_INT3,
   GPU_INT4,
   GPU_BOOL,
-
   GPU_TEX1D_ARRAY,
   GPU_TEX2D,
   GPU_TEX2D_ARRAY,
@@ -257,6 +441,19 @@ enum GPUType {
 
   /* Vertex Attributes. */
   GPU_ATTR,
+};
+
+/** Non-owning callback input description copied by the frame push API. */
+struct GPUMaterialClosureCallbackInput {
+  int closure_output_node_id = 0;
+  StringRef item_key;
+  GPUType type = GPU_NONE;
+  int function_input_index = -1;
+};
+
+struct GPUMaterialFunctionOutput {
+  GPUType type = GPU_NONE;
+  GPUNodeLink **link = nullptr;
 };
 
 /* Element count of GPU_MAT4. */
@@ -369,16 +566,22 @@ struct GPUMaterialAttribute {
 };
 
 struct GPUMaterialTexture {
-  GPUMaterialTexture *next, *prev;
-  Image *ima;
-  ImageUser iuser;
-  bool iuser_available;
-  gpu::Texture **colorband;
-  gpu::Texture **sky;
-  char sampler_name[32];       /* Name of sampler in GLSL. */
-  char tiled_mapping_name[32]; /* Name of tile mapping sampler in GLSL. */
-  int users;
-  GPUSamplerState sampler_state;
+  GPUMaterialTexture *next = nullptr;
+  GPUMaterialTexture *prev = nullptr;
+  Image *ima = nullptr;
+  ImageUser iuser = {};
+  bool iuser_available = false;
+  bool use_3d_lut_strip = false;
+  bool use_cube_strip = false;
+  int lut_3d_width = 0;
+  int lut_3d_height = 0;
+  int lut_3d_depth = 0;
+  gpu::Texture **colorband = nullptr;
+  gpu::Texture **sky = nullptr;
+  char sampler_name[32] = {};       /* Name of sampler in GLSL. */
+  char tiled_mapping_name[32] = {}; /* Name of tile mapping sampler in GLSL. */
+  int users = 0;
+  GPUSamplerState sampler_state = GPUSamplerState::default_sampler();
 };
 
 ListBaseT<GPUMaterialAttribute> GPU_material_attributes(const GPUMaterial *material);
@@ -617,10 +820,22 @@ struct GPUCodegenOutput {
   /* Node-tree functions calls. */
   GPUGraphOutput displacement;
   GPUGraphOutput surface;
+  /* Shell variants defer AOV stores until coverage tests pass. Keep `surface` above complete
+   * for resource discovery; these graphs split its execution without changing other materials. */
+  std::optional<GPUGraphOutput> outline_shell_surface;
+  std::optional<GPUGraphOutput> outline_shell_aov;
   GPUGraphOutput volume;
   GPUGraphOutput thickness;
+  std::optional<GPUGraphOutput> depth_offset;
+  std::optional<GPUGraphOutput> tessellation;
+  GPUGraphOutput npr;
+  GPUGraphOutput filter;
+  Vector<int> filter_output_identifiers;
+  Vector<GPUGraphOutput> filter_outputs;
+  std::optional<GPUGraphOutput> light_shader;
   GPUGraphOutput composite;
   Vector<GPUGraphOutput> material_functions;
+  bool surface_coverage_uses_lighting = false;
 
   GPUShaderCreateInfo *create_info;
 };
@@ -629,6 +844,13 @@ GPUNodeLink *GPU_shading_data();
 GPUNodeLink *GPU_kernel_globals();
 GPUNodeLink *GPU_constant(const float *num);
 GPUNodeLink *GPU_uniform(const float *num);
+GPUNodeLink *GPU_uniform_from_socket(GPUMaterial *material,
+                                     const bNodeSocket *socket,
+                                     const float *num);
+GPUNodeLink *GPU_uniform_from_socket(GPUMaterial *material,
+                                     const bNodeSocket *socket,
+                                     const GPUNodeStack &stack);
+GPUNodeLink *GPU_function_call(StringRefNull function_call);
 GPUNodeLink *GPU_constant(const int *num);
 GPUNodeLink *GPU_uniform(const int *num);
 GPUNodeLink *GPU_constant(const bool *num);
@@ -659,6 +881,17 @@ GPUNodeLink *GPU_image(GPUMaterial *mat,
                        Image *ima,
                        ImageUser *iuser,
                        GPUSamplerState sampler_state);
+GPUNodeLink *GPU_image_cube_strip(GPUMaterial *mat,
+                                  Image *ima,
+                                  ImageUser *iuser,
+                                  GPUSamplerState sampler_state);
+GPUNodeLink *GPU_image_3d_lut_strip(GPUMaterial *mat,
+                                    Image *ima,
+                                    ImageUser *iuser,
+                                    int width,
+                                    int height,
+                                    int depth,
+                                    GPUSamplerState sampler_state);
 void GPU_image_tiled(GPUMaterial *mat,
                      Image *ima,
                      ImageUser *iuser,
@@ -680,13 +913,52 @@ GPUNodeLink *GPU_color_band(GPUMaterial *mat, int size, float *pixels, float *r_
  */
 GPUNodeLink *GPU_differentiate_float_function(const char *function_name, const float filter_width);
 
+void GPU_material_closure_uv_source_push(GPUMaterial *material, StringRefNull source);
+void GPU_material_closure_uv_source_push(GPUMaterial *material,
+                                         StringRefNull source,
+                                         GPUType source_type);
+void GPU_material_closure_uv_source_pop(GPUMaterial *material);
+StringRefNull GPU_material_closure_uv_source_get(const GPUMaterial *material);
+GPUType GPU_material_closure_uv_source_type_get(const GPUMaterial *material);
+void GPU_material_closure_uv_gradient_source_push(GPUMaterial *material,
+                                                  StringRefNull dx_source,
+                                                  StringRefNull dy_source);
+void GPU_material_closure_uv_gradient_source_pop(GPUMaterial *material);
+void GPU_material_closure_uv_gradient_source_get(const GPUMaterial *material,
+                                                 StringRefNull &r_dx_source,
+                                                 StringRefNull &r_dy_source);
+/** Pushes an owned copy. Lookup searches frames from the newest to the oldest. */
+void GPU_material_closure_callback_input_frame_push(GPUMaterial *material,
+                                                    Span<GPUMaterialClosureCallbackInput> inputs);
+void GPU_material_closure_callback_input_frame_pop(GPUMaterial *material);
+bool GPU_material_closure_callback_input_find(const GPUMaterial *material,
+                                              int closure_output_node_id,
+                                              StringRef item_key,
+                                              GPUType &r_type,
+                                              int &r_function_input_index,
+                                              bool &r_is_ancestor_capture);
+bool GPU_material_closure_callback_input_frame_error_set(GPUMaterial *material, StringRef error);
+bool GPU_material_closure_callback_input_frame_error_get(const GPUMaterial *material,
+                                                         std::string &r_error);
+
 bool GPU_link(GPUMaterial *mat, const char *name, ...);
+int GPU_raycast_attribute_id(UString name);
+void GPU_raycast_attribute_request(GPUNodeLink *link, UString name);
+void GPU_material_raycast_attributes_set(GPUMaterial *mat, Span<UString> names);
+Span<UString> GPU_material_raycast_attributes(const GPUMaterial *mat);
 bool GPU_stack_link(GPUMaterial *mat,
                     const bNode *node,
                     const char *name,
                     GPUNodeStack *in,
                     GPUNodeStack *out,
                     ...);
+bool GPU_stack_link_custom(GPUMaterial *material,
+                           const bNode *bnode,
+                           StringRefNull name,
+                           StringRefNull dependency_name,
+                           eGPUCustomNodeDependencyFlag dependency_flags,
+                           GPUNodeStack *in,
+                           GPUNodeStack *out);
 
 bool GPU_stack_link_zone(GPUMaterial *material,
                          const bNode *bnode,
@@ -702,8 +974,24 @@ void GPU_material_output_surface(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_volume(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_displacement(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_thickness(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_output_depth_offset(GPUMaterial *material, GPUNodeLink *link);
+/** \param link: Packed tessellation parameters (see `node_shader_tessellation_control.cc`). */
+void GPU_material_output_tessellation(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_output_npr(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_output_filter(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_output_filter_item(GPUMaterial *material, int identifier, GPUNodeLink *link);
+void GPU_material_output_light_shader(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_glsl_light_shader_eval_set(GPUMaterial *material);
+void GPU_material_shader_info_shadow_classification_set(GPUMaterial *material);
+void GPU_material_shader_info_cast_shadow_set(GPUMaterial *material);
+void GPU_material_node_soft_shadow_set(GPUMaterial *material);
+void GPU_material_node_shadow_cache_set(GPUMaterial *material, int quality);
+void GPU_material_principled_npr_v2_set(GPUMaterial *material);
+void GPU_material_npr_features_add(GPUMaterial *material, eGPUMaterialNPRFeature features);
+void GPU_material_hiz_data_set(GPUMaterial *material);
 
 void GPU_material_add_output_link_aov(GPUMaterial *material, GPUNodeLink *link, int hash);
+void GPU_material_add_output_link_outline(GPUMaterial *material, GPUNodeLink *link);
 
 void GPU_material_add_output_link_composite(GPUMaterial *material, GPUNodeLink *link);
 
@@ -717,10 +1005,23 @@ void GPU_material_add_output_link_composite(GPUMaterial *material, GPUNodeLink *
  */
 char *GPU_material_split_sub_function(GPUMaterial *material,
                                       GPUType return_type,
-                                      GPUNodeLink **link);
+                                      GPUNodeLink **link,
+                                      StringRefNull dependency_name,
+                                      bool preserve_shading_state = false);
+
+/**
+ * Wrap a part of the material graph into a void function with typed inputs and outputs.
+ * Each output is cast to its declared type and all output dependency graphs are serialized once.
+ */
+char *GPU_material_split_sub_function_multi(GPUMaterial *material,
+                                            Span<GPUType> input_types,
+                                            Span<GPUMaterialFunctionOutput> outputs,
+                                            StringRefNull dependency_name);
 
 void GPU_material_flag_set(GPUMaterial *mat, eGPUMaterialFlag flag);
 eGPUMaterialFlag GPU_material_flag(const GPUMaterial *mat);
+void GPU_material_set_time_dependent(GPUMaterial *mat);
+bool GPU_material_is_time_dependent(const GPUMaterial *mat);
 
 [[nodiscard]] GHash *GPU_uniform_attr_list_hash_new(const char *info) ATTR_MALLOC;
 void GPU_uniform_attr_list_copy(GPUUniformAttrList *dest, const GPUUniformAttrList *src);

@@ -23,6 +23,10 @@
 #include "eevee_subsurface.hh"
 #include "eevee_uniform_shared.hh"
 
+#include <chrono>
+#include <map>
+#include <memory>
+
 namespace blender {
 
 struct Camera;
@@ -31,6 +35,36 @@ namespace eevee {
 
 class Instance;
 struct RayTraceBuffer;
+
+inline constexpr DRWState deferred_light_state = DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL;
+inline constexpr DRWState deferred_probe_light_state = DRW_STATE_WRITE_COLOR |
+                                                        DRW_STATE_BLEND_ADD_FULL |
+                                                        DRW_STATE_DEPTH_LESS;
+
+static constexpr uint8_t EEVEE_STENCIL_USER_MASK = 0x0Fu;
+static constexpr uint8_t EEVEE_STENCIL_INTERNAL_MASK = 0xF0u;
+static constexpr int EEVEE_SURFACE_CULL_METHOD_COUNT = 3;
+
+static inline int material_surface_cull_subpass_index(const blender::Material *material)
+{
+  return int(material != nullptr ? blender::material_surface_cull_method_get(*material) :
+                                  MA_SURFACE_CULL_NONE);
+}
+
+struct MaterialStencilState {
+  bool enabled = false;
+  DRWState test_state = DRW_STATE_STENCIL_ALWAYS;
+  GPUStencilTest test = GPU_STENCIL_ALWAYS;
+  GPUStencilOpType pass = GPU_STENCIL_OP_KEEP;
+  GPUStencilOpType fail = GPU_STENCIL_OP_KEEP;
+  GPUStencilOpType zfail = GPU_STENCIL_OP_KEEP;
+  uint8_t reference = 0u;
+  uint8_t read_mask = 0u;
+  uint8_t write_mask = 0u;
+};
+
+MaterialStencilState material_stencil_state_get(const blender::Material *material);
+bool material_stencil_state_writes(const MaterialStencilState &state);
 
 /* -------------------------------------------------------------------- */
 /** \name World Background Pipeline
@@ -122,6 +156,8 @@ class ShadowPipeline {
 
   /* Shadow update pass. */
   PassMain render_ps_ = {"Shadow.Surface"};
+  /* Reuse the exact same draws and transparency samples to resolve full-depth caster IDs. */
+  int caster_id_pass_ = 0;
   /* Shadow surface render sub-passes. */
   PassMain::Sub *surface_double_sided_ps_ = nullptr;
   PassMain::Sub *surface_single_sided_ps_ = nullptr;
@@ -129,11 +165,54 @@ class ShadowPipeline {
  public:
   ShadowPipeline(Instance &inst) : inst_(inst) {};
 
-  PassMain::Sub *surface_material_add(blender::Material *material, GPUMaterial *gpumat);
+  PassMain::Sub *surface_material_add(blender::Material *material,
+                                      GPUMaterial *gpumat,
+                                      bool force_double_sided = false);
 
   void sync();
 
   void render(View &view);
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Screen Space Shadow Filter
+ *
+ * Builds a filtered visibility buffer from the raw shadow render pass so NPR can reuse a
+ * stable grayscale shadow mask.
+ * \{ */
+
+class ScreenSpaceShadowFilter {
+ private:
+  Instance &inst_;
+
+  PassSimple horizontal_ps_ = {"Shadow.Filter.Horizontal"};
+  PassSimple vertical_ps_ = {"Shadow.Filter.Vertical"};
+  Framebuffer framebuffer_ = {"Shadow.Filter.Framebuffer"};
+
+  Texture dummy_source_tx_ = {"Shadow.Filter.DummySource"};
+  Texture dummy_white_tx_ = {"Shadow.Filter.DummyWhite"};
+  Texture scratch_tx_ = {"Shadow.Filter.Scratch"};
+  Texture filtered_tx_ = {"Shadow.Filter.Filtered"};
+
+  gpu::Texture *source_tx_ = nullptr;
+  gpu::Texture *depth_tx_ = nullptr;
+  gpu::Texture *scene_shadow_tx_ = nullptr;
+  int source_layer_ = 0;
+
+ public:
+  ScreenSpaceShadowFilter(Instance &inst) : inst_(inst) {}
+
+  void sync();
+  void set_source(gpu::Texture *source_tx, int source_layer);
+  void render(View &view, int2 extent, gpu::Texture *depth_tx);
+  void release();
+
+  gpu::Texture *&texture_ref()
+  {
+    return scene_shadow_tx_;
+  }
 };
 
 /** \} */
@@ -148,12 +227,15 @@ class Prepass {
   Instance &inst_;
 
   PassMain pass_{"Prepass"};
-  PassMain pass_hide_from_raycast_{"Prepass.HideFromRaycast"};
-
-  PassMain::Sub *subs_[2 /*hide from raycast*/][2 /*double sided*/][2 /*moving*/][2 /*write id*/] =
-      {{{{nullptr}}}};
-  PassMain::Sub *setup_subs_[2 /*hide from raycast*/][2 /*double sided*/][2 /*moving*/]
-                            [2 /*write id*/] = {{{{nullptr}}}};
+  PassMain hidden_pass_{"Prepass.HiddenFromRaycast"};
+  PassSimple copy_depth_{"Prepass.CopyRaycastDepth"};
+  bool split_visibility_ = false;
+  PassMain::Sub
+      *subs_[2 /*hide from raycast*/][8 /*ztest*/][EEVEE_SURFACE_CULL_METHOD_COUNT]
+             [2 /*moving*/][2 /*write id*/] = {{{{{nullptr}}}}};
+  PassMain::Sub
+      *setup_subs_[2 /*hide from raycast*/][8 /*ztest*/][EEVEE_SURFACE_CULL_METHOD_COUNT]
+                  [2 /*moving*/][2 /*write id*/] = {{{{{nullptr}}}}};
 
   DRWState common_state_{};
   bool supports_motion_vectors_ = false;
@@ -165,25 +247,30 @@ class Prepass {
   Texture dummy_raycast_id_tx_{"prepass.dummy_raycast_id_tx_"};
   Texture dummy_raycast_normal_tx_{"prepass.dummy_raycast_normal_tx_"};
 
+  /* Copies of UniformDataModule::pipeline with can_raycast overridden.
+   * Needed so we can render the whole Prepass in a single PassMain. */
+  draw::UniformBuffer<PipelineInfoData> pipeline_buf_copy_{"prepass.pipeline_buf"};
+  draw::UniformBuffer<PipelineInfoData> pipeline_buf_copy_hide_from_raycast_{
+      "prepass.pipeline_buf_hide_from_raycast"};
+  gpu::Texture *fb_depth_tx_ = nullptr;
+
  public:
   Prepass(Instance &inst) : inst_(inst) {};
 
   void init(DRWState extra_state = DRW_STATE_NO_DRAW,
             bool supports_motion_vectors = true,
             bool supports_raycast_visibility = true,
-            FunctionRef<void(PassMain &pass)> pass_setup_cb = {});
+            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {});
 
-  PassMain::Sub *add(blender::Material *blender_mat,
+  PassMain::Sub *add(const SurfaceDrawState &state,
                      GPUMaterial *gpumat,
                      bool has_motion,
-                     bool hide_from_raycast);
+                     bool hide_from_raycast,
+                     bool force_write_id = false);
 
-  void end_sync();
+  void end_sync(bool needs_receiver_normals = false, bool write_hwrt_receiver_id = false);
 
-  void render(View &view,
-              Framebuffer &prepass_hide_from_raycast_fb,
-              gpu::Texture *fb_depth_tx,
-              bool can_raycast);
+  void render(View &view, gpu::Texture *fb_depth_tx, bool can_raycast);
 };
 
 /** \} */
@@ -194,33 +281,7 @@ class Prepass {
  * Handles alpha blended surfaces and NPR materials (using Closure to RGBA).
  * \{ */
 
-class ForwardPipeline {
- private:
-  Instance &inst_;
-
-  Prepass prepass_{inst_};
-
-  PassMain opaque_ps_ = {"Shading"};
-  PassMain::Sub *opaque_subpasses_[2 /*Raycast*/][2 /*Double-Sided*/] = {{nullptr}};
-
-  PassMain::Sub *get_opaque_subpass(blender::Material *blender_mat, GPUMaterial *gpumat)
-  {
-    const bool has_raycast = GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST);
-    const bool double_sided = !(blender_mat->blend_flag & MA_BL_CULL_BACKFACE);
-
-    return opaque_subpasses_[has_raycast][double_sided];
-  }
-
-  PassSortable transparent_ps_ = {"Forward.Transparent"};
-  float3 camera_forward_;
-
-  PassSimple resolve_ps_ = {"Forward.Resolve"};
-
-  bool has_opaque_ = false;
-  bool has_transparent_ = false;
-  bool has_colored_transparency_ = false;
-  bool has_holdout_ = false;
-
+struct ForwardShared {
   struct TransparencyBuffer {
     /* Channels are packed separately for technical reason (see eevee_surf_forward_frag.glsl for
      * explanation). In the case of monochromatic transparency, the #r_channel_tx actually
@@ -234,36 +295,237 @@ class ForwardPipeline {
 
     void acquire(int2 extent, bool use_colored_transparency);
     void release();
-  } transp_buffer_;
+  } transp_buffer;
+  PassSimple resolve_ps = {"Forward.Resolve"};
+  TextureFromPool resolve_input_tx = {"Forward.Resolve.Input"};
+  bool32_t accumulate_transparent = false;
+};
+
+class ForwardLayer {
+ private:
+  Instance &inst_;
+  ForwardShared &shared_;
+
+  PassSortable stencil_ps_ = {"Stencil"};
+  Prepass prepass_{inst_};
+
+  PassMain opaque_ps_ = {"Shading"};
+  PassMain::Sub *opaque_subpasses_[2 /*Raycast*/][EEVEE_SURFACE_CULL_METHOD_COUNT] = {
+      {nullptr}};
+
+  PassMain::Sub *get_opaque_subpass(const SurfaceDrawState &state, GPUMaterial *gpumat)
+  {
+    const bool has_raycast = GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST);
+
+    return opaque_subpasses_[has_raycast][int(state.cull_method)];
+  }
+  PassSortable no_depth_ps_ = {"Shading.NoDepth"};
+
+  PassSortable transparent_ps_ = {"Forward.Transparent"};
+  float3 camera_forward_;
+
+  PassMain outline_occlusion_ps_ = {"Forward.OutlineOcclusion"};
+
+  bool has_opaque_ = false;
+  bool has_transparent_ = false;
+  bool has_no_depth_ = false;
+  bool has_colored_transparency_ = false;
+  bool has_holdout_ = false;
+  bool has_outline_occluders_ = false;
+  bool has_stencil_ = false;
+
+
 
  public:
-  ForwardPipeline(Instance &inst) : inst_(inst) {}
+  ForwardLayer(Instance &inst, ForwardShared &shared) : inst_(inst), shared_(shared) {}
+  static void bind_surface_resources(Instance &inst, PassMain::Sub &pass);
+  bool rendered = false;
 
   void sync();
   void end_sync();
 
-  PassMain::Sub *prepass_opaque_add(blender::Material *blender_mat,
+  PassMain::Sub *prepass_opaque_add(const SurfaceDrawState &state,
                                     GPUMaterial *gpumat,
                                     bool has_motion);
+  PassMain::Sub *stencil_opaque_add(blender::Material *blender_mat,
+                                    GPUMaterial *gpumat,
+                                    bool has_motion,
+                                    bool force_write_id);
   PassMain::Sub *material_opaque_add(const Object *ob,
-                                     blender::Material *blender_mat,
+                                     const SurfaceDrawState &state,
                                      GPUMaterial *gpumat);
+  PassMain::Sub *material_no_depth_add(const Object *ob,
+                                       blender::Material *blender_mat,
+                                       const SurfaceDrawState &state,
+                                       GPUMaterial *gpumat);
 
   void transparent_add(const Object *ob,
                        const float3 &ob_location,
                        blender::Material *blender_mat,
                        GPUMaterial *gpumat,
                        PassMain::Sub *&r_prepass_subpass,
-                       PassMain::Sub *&r_material_subpass);
+                       PassMain::Sub *&r_material_subpass,
+                       const SurfaceDrawState *state_override = nullptr);
+  PassMain::Sub *outline_occlusion_add(blender::Material *blender_mat, GPUMaterial *gpumat);
 
   bool use_colored_transparency() const;
+  bool has_outline_occluders() const;
+  bool has_surface_draws() const
+  {
+    return has_opaque_ || has_transparent_ || has_no_depth_ || has_stencil_ ||
+           has_outline_occluders_;
+  }
+  void render_outline_occlusion(View &view, Framebuffer &outline_occlusion_fb);
+  void render_dlss_guides(View &view, Framebuffer &framebuffer);
+
+  void render_prepass_only(View &view, Framebuffer &prepass_fb);
 
   void render(View &view,
               gpu::Texture *depth_tx,
               Framebuffer &prepass_fb,
-              Framebuffer &prepass_hide_from_raycast_fb,
               Framebuffer &transparent_fb,
               Framebuffer &combined_fb,
+              int2 extent);
+};
+
+/** Per-layer draw lists; all layers share the same transient transparency targets. */
+class ForwardPipeline {
+ private:
+  Instance &inst_;
+  ForwardShared shared_;
+  ForwardLayer final_;
+  std::map<short, std::unique_ptr<ForwardLayer>> layers_;
+  int max_consumer_layer_ = -32769;
+  bool layered_active_ = false;
+  bool volume_resolved_ = false;
+  bool background_resolved_ = false;
+  TextureFromPool coverage_ = {"NPR Layer Coverage"};
+  TextureFromPool background_color_ = {"NPR Forward Background"};
+  /* Retained through the next Deferred layer's Hi-Z swap, then released after NPR consumption. */
+  gpu::Texture *background_depth_ = nullptr;
+  TextureFromPool volume_input_ = {"NPR Layer Volume Input"};
+  Framebuffer npr_fb_ = {"NPR Covered Layer"};
+  Framebuffer covered_gbuffer_fb_ = {"NPR Covered GBuffer"};
+  bool profile_enabled_ = false;
+  int profile_batches_ = 0;
+  int profile_snapshots_ = 0;
+  uint64_t profile_peak_texture_bytes_ = 0;
+  uint64_t profile_peak_feature_texture_bytes_ = 0;
+  std::chrono::steady_clock::time_point profile_start_;
+  void profile_memory();
+  gpu::Texture *coverage_ref_ = nullptr;
+  bool coverage_enabled_ = false;
+  void volume_transform(View &view, Framebuffer &fb, int operation);
+
+ public:
+  ForwardPipeline(Instance &inst) : inst_(inst), final_(inst, shared_) {}
+  ForwardLayer &layer_for(const Object *ob);
+  void sync();
+  void end_sync();
+  bool layered_active() const
+  {
+    return layered_active_;
+  }
+  bool coverage_enabled() const
+  {
+    return coverage_enabled_;
+  }
+  bool volume_resolved() const
+  {
+    return volume_resolved_;
+  }
+  bool background_resolved() const
+  {
+    return background_resolved_;
+  }
+  gpu::Texture *background_color() const
+  {
+    return background_color_;
+  }
+  gpu::Texture *background_depth() const
+  {
+    return background_depth_;
+  }
+  void begin_view();
+  void begin_deferred_layer(int2 extent);
+  void end_deferred_layer(View &view, Framebuffer &fb);
+  Framebuffer &npr_framebuffer(Framebuffer &fallback);
+  Framebuffer &gbuffer_framebuffer(Framebuffer &fallback);
+  void resolve_background_volume(View &view, int2 extent, bool &volume_compute_done);
+  void snapshot_background();
+  void render_before(short layer,
+                     View &view,
+                     gpu::Texture *depth,
+                     Framebuffer &prepass,
+                     Framebuffer &transparent,
+                     Framebuffer &combined,
+                     int2 extent);
+  void filter_volume_begin(View &view, Framebuffer &fb);
+  void filter_volume_end(View &view, Framebuffer &fb);
+
+  PassMain::Sub *prepass_opaque_add(const Object *ob,
+                                    const SurfaceDrawState &state,
+                                    GPUMaterial *mat,
+                                    bool motion)
+  {
+    return layer_for(ob).prepass_opaque_add(state, mat, motion);
+  }
+  PassMain::Sub *stencil_opaque_add(
+      const Object *ob, blender::Material *mat, GPUMaterial *gpu, bool motion, bool write_id)
+  {
+    return layer_for(ob).stencil_opaque_add(mat, gpu, motion, write_id);
+  }
+  PassMain::Sub *material_opaque_add(const Object *ob,
+                                     const SurfaceDrawState &state,
+                                     GPUMaterial *gpu)
+  {
+    return layer_for(ob).material_opaque_add(ob, state, gpu);
+  }
+  PassMain::Sub *material_no_depth_add(const Object *ob,
+                                       blender::Material *mat,
+                                       const SurfaceDrawState &state,
+                                       GPUMaterial *gpu)
+  {
+    return layer_for(ob).material_no_depth_add(ob, mat, state, gpu);
+  }
+  void transparent_add(const Object *ob,
+                       const float3 &location,
+                       blender::Material *mat,
+                       GPUMaterial *gpu,
+                       PassMain::Sub *&prepass,
+                       PassMain::Sub *&surface,
+                       const SurfaceDrawState *state = nullptr)
+  {
+    layer_for(ob).transparent_add(ob, location, mat, gpu, prepass, surface, state);
+  }
+  PassMain::Sub *outline_occlusion_add(blender::Material *mat, GPUMaterial *gpu)
+  {
+    return final_.outline_occlusion_add(mat, gpu);
+  }
+  bool use_colored_transparency() const
+  {
+    return true;
+  }
+  bool has_outline_occluders() const
+  {
+    return final_.has_outline_occluders();
+  }
+  bool has_surface_draws() const
+  {
+    /* Layered forward surfaces can alter the depth/radiance used by the specular resolve. */
+    return layered_active_ || final_.has_surface_draws();
+  }
+  void render_outline_occlusion(View &view, Framebuffer &fb)
+  {
+    final_.render_outline_occlusion(view, fb);
+  }
+  void render_dlss_guides(View &view, Framebuffer &fb);
+  void render_prepass_only(View &view, Framebuffer &fb);
+  void render(View &view,
+              gpu::Texture *depth,
+              Framebuffer &prepass,
+              Framebuffer &transparent,
+              Framebuffer &combined,
               int2 extent);
 };
 
@@ -274,25 +536,36 @@ class ForwardPipeline {
  * \{ */
 
 struct DeferredLayerBase {
+  int shader_info_hardware_shadow_layers_ = 0;
+  bool has_hardware_shadow_surface_ = false;
+  bool bind_shader_info_hardware_shadow(Instance &inst, PassMain::Sub &pass, gpu::Shader *shader);
+  PassSortable stencil_ps_ = {"Stencil"};
   Prepass prepass_;
 
   PassSimple clear_aovs_ps_{"Clear AOVs"};
 
   PassMain gbuffer_ps_ = {"Shading"};
-  PassMain::Sub *gbuffer_subpasses_[2 /*Hybrid*/][2 /*Raycast*/][2 /*Double-Sided*/] = {
-      {{nullptr}}};
+  PassMain::Sub
+      *gbuffer_subpasses_[2 /*Hybrid*/][2 /*Raycast*/][EEVEE_SURFACE_CULL_METHOD_COUNT] = {
+          {{nullptr}}};
 
   DeferredLayerBase(Instance &inst) : prepass_(inst) {};
 
-  PassMain::Sub *get_gbuffer_subpass(blender::Material *blender_mat, GPUMaterial *gpumat)
+  PassMain::Sub *get_gbuffer_subpass(const SurfaceDrawState &state,
+                                     GPUMaterial *gpumat,
+                                     const bool use_hybrid_resources)
   {
     const bool is_hybrid = GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_TO_RGBA) ||
                            GPU_material_flag_get(gpumat, GPU_MATFLAG_LIGHTING);
     const bool has_raycast = GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST);
-    const bool double_sided = !(blender_mat->blend_flag & MA_BL_CULL_BACKFACE);
 
-    return gbuffer_subpasses_[is_hybrid][has_raycast][double_sided];
+    return gbuffer_subpasses_[use_hybrid_resources || is_hybrid][has_raycast][int(state.cull_method)];
   }
+
+  PassMain npr_ps_ = {"NPR"};
+  PassMain::Sub *npr_single_sided_ps_ = nullptr;
+  PassMain::Sub *npr_front_cull_ps_ = nullptr;
+  PassMain::Sub *npr_double_sided_ps_ = nullptr;
 
   gpu::Texture *radiance_behind_tx_ = nullptr;
 
@@ -300,21 +573,26 @@ struct DeferredLayerBase {
   eClosureBits closure_bits_ = CLOSURE_NONE;
   /* Maximum closure count considering all material in this pass. */
   int closure_count_ = 0;
+  /* True if any material needs the original, un-offset surface depth for lighting. */
+  bool use_depth_offset_lighting_data_ = false;
+  /* Only NPR V2 surface shaders write the optional HDR direct-light payload. */
+  bool has_principled_npr_v2_ = false;
+  bool has_surface_diffusion_ = false;
   /* True if this is a planar probe deferred layer. To be set before sync. */
   bool is_probe_ = false;
 
   /* Stencil values used during the deferred pipeline. */
   enum class StencilBits : uint8_t {
-    /* Bits 0 to 1 are reserved for closure count [0..3]. */
-    CLOSURE_COUNT_0 = (1u << 0u),
-    CLOSURE_COUNT_1 = (1u << 1u),
+    /* Bits 4 to 5 are reserved for closure count [0..3]. */
+    CLOSURE_COUNT_0 = (1u << 4u),
+    CLOSURE_COUNT_1 = (1u << 5u),
     /* Set for pixels have a transmission closure. */
-    TRANSMISSION = (1u << 2u),
+    TRANSMISSION = (1u << 6u),
     /** Bits set by the StencilClassify pass. Set per pixel from gbuffer header data. */
     HEADER_BITS = CLOSURE_COUNT_0 | CLOSURE_COUNT_1 | TRANSMISSION,
 
     /* Set for materials that uses the shadow amend pass. */
-    THICKNESS_FROM_SHADOW = (1u << 3u),
+    THICKNESS_FROM_SHADOW = (1u << 7u),
     /** Bits set by the material gbuffer pass. Set per materials. */
     MATERIAL_BITS = THICKNESS_FROM_SHADOW,
   };
@@ -322,6 +600,12 @@ struct DeferredLayerBase {
   /* Return the amount of gbuffer layer needed. */
   int header_layer_count() const
   {
+    if (has_surface_diffusion_) {
+      return GBUF_DIFFUSION_HEADER_LAYER_COUNT;
+    }
+    if (has_principled_npr_v2_) {
+      return GBUF_NPR_HEADER_LAYER_COUNT;
+    }
     /* Default header. */
     int count = 1;
     /* SSS, light linking, shadow offset all require an additional layer to store the object ID.
@@ -346,7 +630,10 @@ struct DeferredLayerBase {
      * For now, allocate a custom normal layer for each Closure. */
     int count = to_gbuffer_bin_count(closure_bits_);
     /* Count the additional information layer needed by some closures. */
-    count += count_bits_i(closure_bits_ & CLOSURE_TRANSMISSION);
+    const int additional_data_layer_count = count_bits_i(
+        closure_bits_ & (CLOSURE_SSS | CLOSURE_TRANSLUCENT | CLOSURE_REFRACTION));
+    count += additional_data_layer_count;
+    count += (use_depth_offset_lighting_data_ && additional_data_layer_count == 0) ? 1 : 0;
     return count;
   }
 
@@ -355,7 +642,20 @@ struct DeferredLayerBase {
     return closure_bits_;
   }
 
+  bool has_principled_npr_v2() const
+  {
+    return has_principled_npr_v2_;
+  }
+
   void gbuffer_pass_sync(Instance &inst);
+  template<typename F> void npr_pass_sync(Instance &inst, F callback);
+
+  PassMain::Sub *stencil_add(blender::Material *blender_mat,
+                             GPUMaterial *gpumat,
+                             Instance &inst,
+                             DRWState depth_state,
+                             bool has_motion,
+                             bool force_write_id);
 };
 
 class DeferredPipeline;
@@ -372,6 +672,8 @@ class DeferredLayer : DeferredLayerBase {
   PassSimple eval_light_ps_ = {"EvalLights"};
   /* Combine direct and indirect light contributions and apply BSDF color. */
   PassSimple combine_ps_ = {"Combine"};
+  /* Clear render-pass outputs for pixels touched by secondary deferred layers. */
+  PassSimple aov_clear_ps_ = {"AOV.Clear"};
 
   /**
    * Accumulation textures for all stages of lighting evaluation (Light, SSR, SSSS, SSGI ...).
@@ -386,6 +688,10 @@ class DeferredLayer : DeferredLayerBase {
   Texture dummy_black = {"dummy_black"};
   /* Reference to ray-tracing results. */
   gpu::Texture *radiance_feedback_tx_ = nullptr;
+  gpu::Texture *radiance_back_tx_ = nullptr;
+  gpu::Texture *npr_background_depth_tx_ = nullptr;
+  bool32_t npr_background_resolved_ = false;
+  gpu::Texture *npr_radiance_input_tx_ = nullptr;
 
   /**
    * Tile texture containing several bool per tile indicating presence of feature.
@@ -394,6 +700,7 @@ class DeferredLayer : DeferredLayerBase {
   Texture tile_mask_tx_ = {"tile_mask_tx_"};
 
   RayTraceResult indirect_result_;
+  gpu::Texture *shared_indirect_tx_ = nullptr;
 
   bool use_split_radiance_ = true;
   /* Output radiance from the combine shader instead of copy. Allow passing unclamped result. */
@@ -401,6 +708,14 @@ class DeferredLayer : DeferredLayerBase {
   bool use_raytracing_ = false;
   bool use_screen_transmission_ = false;
   bool use_screen_reflection_ = false;
+  bool use_clamp_direct_ = false;
+  bool use_clamp_indirect_ = false;
+  bool has_outline_ = false;
+  bool has_prepass_ = false;
+  bool has_stencil_ = false;
+  bool has_npr_aov_access_ = false;
+  bool has_npr_refraction_ = false;
+  bool is_first_pass_ = true;
 
  public:
   DeferredLayer(Instance &inst) : DeferredLayerBase(inst), inst_(inst)
@@ -415,15 +730,23 @@ class DeferredLayer : DeferredLayerBase {
   void begin_sync();
   void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
 
-  PassMain::Sub *prepass_add(blender::Material *blender_mat,
+  PassMain::Sub *prepass_add(const SurfaceDrawState &state,
                              GPUMaterial *gpumat,
                              bool has_motion,
-                             bool hide_from_raycast);
-  PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+                             bool hide_from_raycast,
+                             bool force_write_id = false);
+  PassMain::Sub *stencil_add(blender::Material *blender_mat,
+                             GPUMaterial *gpumat,
+                             bool has_motion,
+                             bool force_write_id);
+  PassMain::Sub *material_add(blender::Material *blender_mat,
+                              const SurfaceDrawState &state,
+                              GPUMaterial *gpumat);
+  PassMain::Sub *npr_add(blender::Material *blender_mat, GPUMaterial *gpumat);
 
   bool is_empty() const
   {
-    return closure_count_ == 0;
+    return !has_prepass_ && !has_stencil_ && closure_count_ == 0;
   }
 
   bool has_transmission() const
@@ -440,84 +763,151 @@ class DeferredLayer : DeferredLayerBase {
   /* Is the radiance split for the lighting pass. */
   static bool do_split_direct_indirect_radiance(const Instance &inst);
 
+  void render_dlss_guides(View &view, Framebuffer &framebuffer);
+  void render_prepass_only(View &render_view, Framebuffer &prepass_fb);
+  void render_gbuffer_only(View &render_view, Framebuffer &prepass_fb, Framebuffer &gbuffer_fb);
+
   /* Returns the radiance buffer to feed the next layer. */
-  gpu::Texture *render(View &render_view,
+  gpu::Texture *render(View &main_view,
+                       View &render_view,
                        Framebuffer &prepass_fb,
-                       Framebuffer &prepass_hide_from_raycast_fb,
                        Framebuffer &combined_fb,
                        Framebuffer &gbuffer_fb,
                        int2 extent,
                        RayTraceBuffer &rt_buffer,
-                       gpu::Texture *radiance_behind_tx);
+                       gpu::Texture *radiance_behind_tx,
+                       bool &volume_compute_done,
+                       bool early_stencil_stage = false,
+                       bool scene_final_hardware_specular = false);
 };
 
 class DeferredPipeline {
   friend DeferredLayer;
 
  private:
+  Instance &inst_;
   /* Gbuffer filling passes. We could have an arbitrary number of them but for now we just have
    * a hardcoded number of them. */
   DeferredLayer opaque_layer_;
-  DeferredLayer refraction_layer_;
+  std::map<short, std::unique_ptr<DeferredLayer>> refraction_layers_;
   DeferredLayer volumetric_layer_;
 
   PassSimple debug_draw_ps_ = {"debug_gbuffer"};
 
+  PassSortable early_stencil_ps_ = {"Stencil.EarlyMarkers"};
+  PassSimple stencil_snapshot_ps_ = {"Stencil.Snapshot"};
+  PassMain stencil_surface_ps_ = {"Stencil.WriterSurface"};
+  Framebuffer early_stencil_fb_ = {"Stencil.EarlyMarkers"};
+  Framebuffer stencil_snapshot_fb_ = {"Stencil.Snapshot"};
+  Framebuffer stencil_surface_fb_ = {"Stencil.WriterSurface"};
+  int2 stencil_surface_extent_ = int2(1);
+  bool has_stencil_surface_writers_ = false;
+  bool has_stencil_surface_readers_ = false;
+  gpu::Texture *stencil_source_tx_ = nullptr;
+  bool has_early_stencil_ = false;
+  bool has_stencil_readers_ = false;
+
+  bool use_combined_lightprobe_eval = false;
+
  public:
   DeferredPipeline(Instance &inst)
-      : opaque_layer_(inst), refraction_layer_(inst), volumetric_layer_(inst) {};
+      : inst_(inst), opaque_layer_(inst), volumetric_layer_(inst) {};
 
   void begin_sync();
   void end_sync();
+  bool uses_hardware_shadow_prepass() const;
+
+  PassMain::Sub *early_stencil_add(blender::Material *material, GPUMaterial *gpumat);
+  PassMain::Sub *stencil_surface_add(blender::Material *material, GPUMaterial *gpumat);
+  void bind_stencil_read_resources(PassMain::Sub &pass, GPUMaterial *gpumat);
 
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
+                             const SurfaceDrawState &state,
                              GPUMaterial *gpumat,
                              bool has_motion,
-                             bool hide_from_raycast);
-  PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+                             short refraction_layer,
+                             bool hide_from_raycast,
+                             bool force_write_id = false);
+  PassMain::Sub *material_add(blender::Material *blender_mat,
+                              const SurfaceDrawState &state,
+                              GPUMaterial *gpumat,
+                              short refraction_layer);
+  PassMain::Sub *stencil_add(blender::Material *blender_mat,
+                             GPUMaterial *gpumat,
+                             short refraction_layer,
+                             bool has_motion,
+                             bool force_write_id);
+  PassMain::Sub *npr_add(blender::Material *blender_mat, GPUMaterial *gpumat, short refraction_layer);
 
   void render(View &main_view,
               View &render_view,
               Framebuffer &prepass_fb,
-              Framebuffer &prepass_hide_from_raycast_fb,
               Framebuffer &combined_fb,
               Framebuffer &gbuffer_fb,
               int2 extent,
               RayTraceBuffer &rt_buffer_opaque_layer,
-              RayTraceBuffer &rt_buffer_refract_layer);
+              RayTraceBuffer &rt_buffer_refract_layer,
+              bool &volume_compute_done,
+              bool scene_final_hardware_specular = false);
+
+  /** Whether the main view can retain this GBuffer for Nuru's whole-frame specular phase. */
+  bool use_scene_final_hardware_specular() const;
+
+  void render_prepass_only(View &render_view, Framebuffer &prepass_fb);
+  void render_gbuffer_only(View &render_view, Framebuffer &prepass_fb, Framebuffer &gbuffer_fb);
+
+  void render_dlss_guides(View &view, Framebuffer &framebuffer);
 
   /* Return the maximum amount of gbuffer layer needed. */
   int header_layer_count() const
   {
-    return max_ii(opaque_layer_.header_layer_count(), refraction_layer_.header_layer_count());
+    int max_count = opaque_layer_.header_layer_count();
+    for (const auto &[index, layer] : refraction_layers_) {
+      max_count = max_ii(max_count, layer->header_layer_count());
+    }
+    return max_count;
   }
 
   /* Return the maximum amount of gbuffer layer needed. */
   int closure_layer_count() const
   {
-    return max_ii(opaque_layer_.closure_layer_count(), refraction_layer_.closure_layer_count());
+    int max_count = opaque_layer_.closure_layer_count();
+    for (const auto &[index, layer] : refraction_layers_) {
+      max_count = max_ii(max_count, layer->closure_layer_count());
+    }
+    return max_count;
   }
 
   /* Return the maximum amount of gbuffer layer needed. */
   int normal_layer_count() const
   {
-    return max_ii(opaque_layer_.normal_layer_count(), refraction_layer_.normal_layer_count());
+    int max_count = opaque_layer_.normal_layer_count();
+    for (const auto &[index, layer] : refraction_layers_) {
+      max_count = max_ii(max_count, layer->normal_layer_count());
+    }
+    return max_count;
   }
 
   void debug_draw(draw::View &view, gpu::FrameBuffer *combined_fb);
 
   bool is_empty() const
   {
-    return opaque_layer_.is_empty() && refraction_layer_.is_empty();
+    return opaque_layer_.is_empty() && refraction_layers_.empty();
   }
 
   eClosureBits closure_bits_get() const
   {
-    return opaque_layer_.closure_bits_get() | refraction_layer_.closure_bits_get();
+    eClosureBits closure_bits = opaque_layer_.closure_bits_get();
+    for (const auto &[index, layer] : refraction_layers_) {
+      closure_bits |= layer->closure_bits_get();
+    }
+    return closure_bits;
   }
 
  private:
   void debug_pass_sync();
+  void render_early_stencil(View &view, Framebuffer &prepass_fb);
+  DeferredLayer &get_refraction_layer(short index);
 };
 
 /** \} */
@@ -640,8 +1030,15 @@ class DeferredProbePipeline {
 
   PassSimple eval_light_ps_ = {"EvalLights"};
 
+  TextureFromPool direct_radiance_txs_[3] = {
+      {"probe_direct_radiance_1"}, {"probe_direct_radiance_2"}, {"probe_direct_radiance_3"}};
+  TextureFromPool indirect_radiance_txs_[3] = {{"probe_indirect_radiance_1"},
+                                               {"probe_indirect_radiance_2"},
+                                               {"probe_indirect_radiance_3"}};
+
   /* Used when there is no feedback radiance buffer. */
   Texture dummy_black = {"dummy_black"};
+  gpu::Texture *npr_radiance_input_tx_ = nullptr;
 
  public:
   DeferredProbePipeline(Instance &inst) : inst_(inst), opaque_layer_(inst)
@@ -657,15 +1054,17 @@ class DeferredProbePipeline {
 
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
                              GPUMaterial *gpumat,
-                             bool hide_from_raycast);
+                             bool hide_from_raycast,
+                             bool force_write_id = false);
   PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+  PassMain::Sub *npr_add(blender::Material *blender_mat, GPUMaterial *gpumat);
 
   void render(View &view,
               Framebuffer &prepass_fb,
-              Framebuffer &prepass_hide_from_raycast_fb,
               Framebuffer &combined_fb,
               Framebuffer &gbuffer_fb,
-              int2 extent);
+              int2 extent,
+              gpu::Texture *combined_tx);
 
   /* Return the maximum amount of gbuffer layer needed. */
   int header_layer_count() const
@@ -693,13 +1092,21 @@ class DeferredProbePipeline {
  * \{ */
 
 class PlanarProbePipeline : DeferredLayerBase {
+  friend DeferredPipeline;
  private:
   Instance &inst_;
 
   PassSimple eval_light_ps_ = {"EvalLights"};
 
+  TextureFromPool direct_radiance_txs_[3] = {
+      {"planar_direct_radiance_1"}, {"planar_direct_radiance_2"}, {"planar_direct_radiance_3"}};
+  TextureFromPool indirect_radiance_txs_[3] = {{"planar_indirect_radiance_1"},
+                                               {"planar_indirect_radiance_2"},
+                                               {"planar_indirect_radiance_3"}};
+
   /* Used when there is no indirect radiance buffer. */
   Texture dummy_black_ = {"dummy_black"};
+  gpu::Texture *npr_radiance_input_tx_ = nullptr;
 
  public:
   PlanarProbePipeline(Instance &inst) : DeferredLayerBase(inst), inst_(inst)
@@ -715,16 +1122,18 @@ class PlanarProbePipeline : DeferredLayerBase {
 
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
                              GPUMaterial *gpumat,
-                             bool hide_from_raycast);
+                             bool hide_from_raycast,
+                             bool force_write_id = false);
   PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+  PassMain::Sub *npr_add(blender::Material *blender_mat, GPUMaterial *gpumat);
 
   void render(View &view,
               gpu::Texture *depth_layer_tx,
               Framebuffer &prepass_fb,
-              Framebuffer &prepass_hide_from_raycast_fb,
               Framebuffer &gbuffer_fb,
               Framebuffer &combined_fb,
-              int2 extent);
+              int2 extent,
+              gpu::Texture *combined_tx);
 };
 
 /** \} */
@@ -861,6 +1270,9 @@ class UtilityTexture : public Texture {
  * \{ */
 
 class PipelineModule {
+ private:
+  Instance &inst_;
+
  public:
   BackgroundPipeline background;
   WorldPipeline world;
@@ -870,6 +1282,7 @@ class PipelineModule {
   DeferredPipeline deferred;
   ForwardPipeline forward;
   ShadowPipeline shadow;
+  ScreenSpaceShadowFilter shadow_filter;
   VolumePipeline volume;
   CapturePipeline capture;
 
@@ -877,9 +1290,16 @@ class PipelineModule {
   PipelineInfoData &data;
 
   bool has_raycast = false;
+  bool needs_npr_emission = false;
+  bool has_hardware_shadow_classification = false;
+  bool has_hardware_receiver_depth = false;
+  bool has_hardware_cast_shadow_overlap = false;
+  const char *native_shadow_requirement = nullptr;
+  const char *native_shadow_subject = nullptr;
 
   PipelineModule(Instance &inst, PipelineInfoData &data)
-      : background(inst),
+      : inst_(inst),
+        background(inst),
         world(inst),
         world_volume(inst),
         probe(inst),
@@ -887,12 +1307,15 @@ class PipelineModule {
         deferred(inst),
         forward(inst),
         shadow(inst),
+        shadow_filter(inst),
         volume(inst),
         capture(inst),
         data(data) {};
 
   void begin_sync()
   {
+    native_shadow_requirement = nullptr;
+    native_shadow_subject = nullptr;
     data.ray_type = RAY_TYPE_CAMERA;
     data.can_raycast = true;
     probe.begin_sync();
@@ -900,10 +1323,26 @@ class PipelineModule {
     deferred.begin_sync();
     forward.sync();
     shadow.sync();
+    shadow_filter.sync();
     volume.sync();
     capture.sync();
 
     has_raycast = false;
+    needs_npr_emission = false;
+    has_hardware_shadow_classification = false;
+    has_hardware_receiver_depth = false;
+    has_hardware_cast_shadow_overlap = false;
+  }
+
+  bool hardware_shadow_classifies_receivers() const;
+  bool needs_hardware_receiver_data() const;
+
+  void require_native_shadows(const char *reason, const char *subject = nullptr)
+  {
+    if (native_shadow_requirement == nullptr) {
+      native_shadow_requirement = reason;
+      native_shadow_subject = subject;
+    }
   }
 
   void end_sync()
@@ -918,71 +1357,8 @@ class PipelineModule {
                               blender::Material *blender_mat,
                               GPUMaterial *gpumat,
                               eMaterialPipeline pipeline_type,
-                              eMaterialProbe probe_capture)
-  {
-    if (GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST)) {
-      has_raycast = true;
-    }
-    const bool hide_from_raycast = ob->visibility_flag & OB_HIDE_RAYCAST;
-
-    if (probe_capture == MAT_PROBE_REFLECTION) {
-      switch (pipeline_type) {
-        case MAT_PIPE_PREPASS_DEFERRED:
-          return probe.prepass_add(blender_mat, gpumat, hide_from_raycast);
-        case MAT_PIPE_DEFERRED:
-          return probe.material_add(blender_mat, gpumat);
-        default:
-          BLI_assert_unreachable();
-          break;
-      }
-    }
-    if (probe_capture == MAT_PROBE_PLANAR) {
-      switch (pipeline_type) {
-        case MAT_PIPE_PREPASS_PLANAR:
-          return planar.prepass_add(blender_mat, gpumat, hide_from_raycast);
-        case MAT_PIPE_DEFERRED:
-          return planar.material_add(blender_mat, gpumat);
-        default:
-          BLI_assert_unreachable();
-          break;
-      }
-    }
-
-    switch (pipeline_type) {
-      case MAT_PIPE_PREPASS_DEFERRED:
-        return deferred.prepass_add(blender_mat, gpumat, false, hide_from_raycast);
-      case MAT_PIPE_PREPASS_FORWARD:
-        return forward.prepass_opaque_add(blender_mat, gpumat, false);
-      case MAT_PIPE_PREPASS_OVERLAP:
-        BLI_assert_msg(0, "Overlap prepass should register to the forward pipeline directly.");
-        return nullptr;
-
-      case MAT_PIPE_PREPASS_DEFERRED_VELOCITY:
-        return deferred.prepass_add(blender_mat, gpumat, true, hide_from_raycast);
-      case MAT_PIPE_PREPASS_FORWARD_VELOCITY:
-        return forward.prepass_opaque_add(blender_mat, gpumat, true);
-
-      case MAT_PIPE_DEFERRED:
-        return deferred.material_add(blender_mat, gpumat);
-      case MAT_PIPE_FORWARD:
-        return forward.material_opaque_add(ob, blender_mat, gpumat);
-      case MAT_PIPE_SHADOW:
-        return shadow.surface_material_add(blender_mat, gpumat);
-      case MAT_PIPE_CAPTURE:
-        return capture.surface_material_add(ob, blender_mat, gpumat);
-
-      case MAT_PIPE_VOLUME_OCCUPANCY:
-      case MAT_PIPE_VOLUME_MATERIAL:
-        BLI_assert_msg(0, "Volume shaders must register to the volume pipeline directly.");
-        return nullptr;
-
-      case MAT_PIPE_PREPASS_PLANAR:
-        /* Should be handled by the `probe_capture == MAT_PROBE_PLANAR` case. */
-        BLI_assert_unreachable();
-        return nullptr;
-    }
-    return nullptr;
-  }
+                              eMaterialProbe probe_capture,
+                              const SurfaceDrawState &state);
 };
 
 /** \} */

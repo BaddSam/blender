@@ -901,6 +901,26 @@ float s = clamp(pow5f(1.0f - clamp(HV, 0.0f, 1.0f)), 0.0f, 1.0f);
   }
   {
     std::string input = R"(
+#define LIGHT_FOREACH_BEGIN_DIRECTIONAL(_culling, _index) \
+  { \
+    { \
+      for (uint _index = _culling.local_lights_len; _index < _culling.items_count; _index++) {
+#define LIGHT_FOREACH_END \
+  } \
+  } \
+  }
+LIGHT_FOREACH_BEGIN_DIRECTIONAL(light_cull_buf, l_idx)
+  light_accum += uint(l_idx);
+LIGHT_FOREACH_END
+)";
+    std::string result = blender::gpu::Shader::run_preprocessor(input);
+    EXPECT_NE(result.find("for (uint l_idx = light_cull_buf.local_lights_len;"),
+              std::string::npos);
+    EXPECT_NE(result.find("l_idx < light_cull_buf.items_count;"), std::string::npos);
+    EXPECT_NE(result.find("light_accum += uint(l_idx);"), std::string::npos);
+  }
+  {
+    std::string input = R"(
 #define POINTS
 H
 #if defined(POINTS)
@@ -933,6 +953,29 @@ Q
   }
 }
 GPU_TEST(shader_preprocessor)
+
+static void test_shader_preprocessor_conditional_call()
+{
+  const std::string input = R"(
+#define AOV_ACTIVE
+void write_aov() { float kept_helper_value = 1.0; }
+void unused_helper() { float discarded_value = 0.0; }
+void main()
+{
+  float before_call = 1.0;
+#ifdef AOV_ACTIVE
+  write_aov();
+#endif
+  float after_call = 2.0;
+}
+)";
+  const std::string result = blender::gpu::Shader::run_preprocessor(input);
+  EXPECT_NE(result.find("void write_aov()"), std::string::npos);
+  EXPECT_NE(result.find("write_aov();"), std::string::npos);
+  EXPECT_NE(result.find("float after_call = 2.0;"), std::string::npos);
+  EXPECT_EQ(result.find("void unused_helper()"), std::string::npos);
+}
+GPU_TEST(shader_preprocessor_conditional_call)
 
 }  // namespace gpu::tests
 }  // namespace blender

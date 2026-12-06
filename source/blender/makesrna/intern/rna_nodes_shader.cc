@@ -361,7 +361,7 @@ static void rna_ShaderNodeScript_update(Main *bmain, Scene *scene, PointerRNA *p
   BKE_main_ensure_invariants(*bmain, ntree->id);
 }
 
-static void rna_ShaderNode_is_active_output_set(PointerRNA *ptr, bool value)
+void rna_ShaderNode_is_active_output_set(PointerRNA *ptr, bool value)
 {
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
   bNode *node = ptr->data_as<bNode>();
@@ -785,7 +785,7 @@ static void def_float_curve(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_sh_output(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_sh_output(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -802,6 +802,20 @@ static void def_sh_output(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_ui_text(
       prop, "Target", "Which renderer and viewport shading types to use the shaders for");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "nprtree", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "NodeTree");
+  RNA_def_property_pointer_funcs(
+      prop,
+      nullptr,
+      "rna_ShaderNodeOutput_nprtree_set",
+      nullptr,
+      "rna_ShaderNodeOutput_nprtree_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "NPR Tree", "Secondary NPR node tree attached to this shader output");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 }
 
 static void def_sh_output_linestyle(BlenderRNA *brna, StructRNA *srna)
@@ -856,7 +870,7 @@ static void def_sh_attribute(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 }
 
-static void def_sh_tex(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_sh_tex(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -985,7 +999,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static const EnumPropertyItem sh_tex_prop_interpolation_items[] = {
+const EnumPropertyItem sh_tex_prop_interpolation_items[] = {
     {SHD_INTERP_LINEAR, "Linear", 0, "Linear", "Linear interpolation"},
     {SHD_INTERP_CLOSEST, "Closest", 0, "Closest", "No interpolation (sample closest texel)"},
     {SHD_INTERP_CUBIC, "Cubic", 0, "Cubic", "Cubic interpolation"},
@@ -1856,12 +1870,29 @@ static void rna_def_sh_raycast_sample_attribute_items(BlenderRNA *brna)
 
 static void def_sh_raycast(BlenderRNA *brna, StructRNA *srna)
 {
+  static const EnumPropertyItem tracing_modes[] = {
+      {SHD_RAYCAST_SCREEN, "SCREEN", 0, "Screen Space", "Trace against visible depth in EEVEE"},
+      {SHD_RAYCAST_HARDWARE,
+       "HARDWARE",
+       0,
+       "Scene Geometry (Hardware)",
+       "Trace against scene geometry in EEVEE, including surfaces outside the view"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
   rna_def_sh_raycast_sample_attribute_item(brna);
   rna_def_sh_raycast_sample_attribute_items(brna);
 
   PropertyRNA *prop = RNA_def_property(srna, "only_local", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 0);
   RNA_def_property_ui_text(prop, "Only Local", "Only raycast against the object itself");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "tracing_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, tracing_modes);
+  RNA_def_property_enum_default(prop, SHD_RAYCAST_SCREEN);
+  RNA_def_property_ui_text(prop, "Tracing Mode", "Geometry source used by EEVEE Raycast");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   RNA_def_struct_sdna_from(srna, "NodeShaderRaycast", "storage");

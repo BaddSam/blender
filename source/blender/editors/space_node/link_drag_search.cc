@@ -27,6 +27,7 @@
 
 #include "NOD_socket.hh"
 #include "NOD_socket_search_link.hh"
+#include "NOD_shader_light_nodes.hh"
 
 #include "BLT_translation.hh"
 
@@ -220,8 +221,8 @@ static void search_link_ops_for_asset_metadata(const bNodeTree &node_tree,
          [&asset, name, in_out](nodes::LinkSearchOpParams &params) {
            Main &bmain = *CTX_data_main(&params.C);
 
-           bNodeTree *group = reinterpret_cast<bNodeTree *>(
-               asset::asset_local_id_ensure_imported(bmain, asset));
+           bNodeTree *group = reinterpret_cast<bNodeTree *>(asset::asset_local_id_ensure_imported(
+               bmain, asset, 0, node_group_asset_import_method(asset)));
            if (!group) {
              return;
            }
@@ -282,9 +283,14 @@ static void gather_socket_link_operations(const bContext &C,
                                           Vector<SocketLinkOperation> &search_link_ops)
 {
   const SpaceNode &snode = *CTX_wm_space_node(&C);
+  const bool is_light_shader = nodes::light_eevee_shader_nodes_poll(&C);
   for (const bke::bNodeType *node_type : bke::node_types_get()) {
     const char *disabled_hint;
     if (node_type->poll && !node_type->poll(node_type, &node_tree, &disabled_hint)) {
+      continue;
+    }
+    if (is_light_shader && !nodes::light_eevee_shader_node_type_supported(node_type->idname.ref()))
+    {
       continue;
     }
     if (node_type->add_ui_poll && !node_type->add_ui_poll(&C)) {
@@ -301,6 +307,9 @@ static void gather_socket_link_operations(const bContext &C,
   }
 
   search_link_ops.append({IFACE_("Reroute"), add_reroute_node_fn});
+  if (is_light_shader) {
+    return;
+  }
 
   const bool is_node_group = !(node_tree.id.flag & ID_FLAG_EMBEDDED_DATA);
 

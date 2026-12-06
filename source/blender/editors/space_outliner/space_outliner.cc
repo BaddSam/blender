@@ -157,8 +157,12 @@ static void outliner_main_region_listener(const wmRegionListenerParams *params)
           }
           break;
         case ND_FRAME:
-          /* Rebuilding the outliner tree is expensive and shouldn't be done when scrubbing. */
-          ED_region_tag_redraw_no_rebuild(region);
+          if (space_outliner->outlinevis == SO_EEVEE_PERFORMANCE) {
+            ED_region_tag_redraw(region);
+          }
+          else {
+            ED_region_tag_redraw_no_rebuild(region);
+          }
           break;
         case ND_OB_VISIBLE:
         case ND_OB_RENDER:
@@ -170,6 +174,11 @@ static void outliner_main_region_listener(const wmRegionListenerParams *params)
         case ND_WORLD:
         case ND_SCENEBROWSE:
           ED_region_tag_redraw(region);
+          break;
+        case ND_RENDER_RESULT:
+          if (space_outliner->outlinevis == SO_EEVEE_PERFORMANCE) {
+            ED_region_tag_redraw(region);
+          }
           break;
         case ND_LAYER:
           /* Avoid rebuild if only the active collection changes */
@@ -230,7 +239,14 @@ static void outliner_main_region_listener(const wmRegionListenerParams *params)
       break;
     case NC_SPACE:
       if (wmn->data == ND_SPACE_OUTLINER) {
-        ED_region_tag_redraw(region);
+        /* EEVEE profiler publishes use NA_EDITED so only Performance Outliners rebuild at the
+         * capture cadence. Regular Outliner notifications keep their existing global behavior. */
+        const bool performance_update =
+            wmn->action == NA_EDITED && space_outliner->outlinevis == SO_EEVEE_PERFORMANCE &&
+            (wmn->reference == nullptr || wmn->reference == params->scene);
+        if (wmn->action != NA_EDITED || performance_update) {
+          ED_region_tag_redraw(region);
+        }
       }
       break;
     case NC_ID:

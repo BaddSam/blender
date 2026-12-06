@@ -272,6 +272,8 @@ struct NodeInsertLinkParams {
   bNodeLink &link;
   /** Optional context to allow for more advanced link insertion functionality. */
   bContext *C = nullptr;
+  /** Optional main data-base for non-context callers such as RNA link creation. */
+  Main *bmain = nullptr;
 };
 
 /** Common node widths for easy search-ability. */
@@ -404,6 +406,8 @@ struct bNodeType {
   NodeExecFunction exec_fn = nullptr;
   /* gpu */
   NodeGPUExecFunction gpu_fn = nullptr;
+  /** True when the node reads evaluated object data through Draw Manager at runtime. */
+  bool gpu_uses_referenced_object_data = false;
   /* MaterialX */
   NodeMaterialXFunction materialx_fn = nullptr;
 

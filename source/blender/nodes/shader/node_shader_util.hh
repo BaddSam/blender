@@ -32,14 +32,27 @@
 #  define NODE_SHADER_MATERIALX_END
 #endif
 
+struct PointerRNA;
+
 namespace blender {
 
 struct bContext;
 struct bNodeExecContext;
+struct bNodeStack;
 struct bNodeTreeExec;
 struct GPUNodeLink;
 struct GPUNodeStack;
 struct GPUMaterial;
+
+namespace ui {
+struct Layout;
+}
+
+/** Bind the original image resource, including 3D LUT and cube interpretation. */
+bool node_shader_image_to_closure_bind(GPUMaterial *mat,
+                                       const bNode &source,
+                                       GPUNodeStack &stack,
+                                       std::string &r_error);
 
 bool sh_node_poll_default(const bke::bNodeType *ntype,
                           const bNodeTree *ntree,
@@ -57,7 +70,15 @@ bool line_style_shader_nodes_poll(const bContext *C);
 bool world_shader_nodes_poll(const bContext *C);
 bool object_shader_nodes_poll(const bContext *C);
 bool object_cycles_shader_nodes_poll(const bContext *C);
+bool eevee_shader_nodes_poll(const bContext *C);
 bool object_eevee_shader_nodes_poll(const bContext *C);
+bool light_eevee_shader_nodes_poll(const bContext *C);
+bool object_or_npr_eevee_shader_nodes_poll(const bContext *C);
+bool object_filter_or_npr_eevee_shader_nodes_poll(const bContext *C);
+bool filter_eevee_shader_nodes_poll(const bContext *C);
+bool npr_shader_nodes_poll(const bContext *C);
+bool filter_or_npr_eevee_shader_nodes_poll(const bContext *C);
+void draw_aov_name_search(ui::Layout &layout, bContext *C, PointerRNA *ptr);
 
 /* ********* exec data struct, remains internal *********** */
 
@@ -70,10 +91,15 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
 void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs);
 void node_shader_gpu_bump_tex_coord(GPUMaterial *mat, bNode *node, GPUNodeLink **link);
 void node_shader_gpu_default_tex_coord(GPUMaterial *mat, bNode *node, GPUNodeLink **link);
+void *node_shader_gpu_image_user_storage(GPUMaterial *mat, const bNode &node);
 void node_shader_gpu_tex_mapping(GPUMaterial *mat,
                                  bNode *node,
                                  GPUNodeStack *in,
                                  GPUNodeStack *out);
+const bNodeSocket *node_shader_portal_out_source_socket(const bNode &portal_out);
+void node_shader_gpu_stack_from_portal_out(const bNode &portal_out,
+                                           bNodeStack *stack,
+                                           GPUNodeStack *out);
 
 bNodeTreeExec *ntreeShaderBeginExecTree_internal(bNodeExecContext *context,
                                                  bNodeTree *ntree,

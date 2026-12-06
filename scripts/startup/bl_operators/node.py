@@ -579,6 +579,140 @@ class NODE_OT_add_node(NodeAddOperator, SingleNodeOperator, Operator):
             return {'CANCELLED'}
 
 
+def _filter_pass_node_from_identifier(context, node_identifier):
+    space = getattr(context, "space_data", None)
+    tree = getattr(space, "edit_tree", None) if space is not None else None
+    if tree is None:
+        return None
+    for node in tree.nodes:
+        if (
+                getattr(node, "identifier", 0) == node_identifier and
+                node.bl_idname == "EeveeFilterGraphNodeFilterMaterial"):
+            return node
+    return None
+
+
+def _active_filter_pass_node(context, node_identifier=0):
+    node = (
+        _filter_pass_node_from_identifier(context, node_identifier)
+        if node_identifier
+        else None
+    )
+    if node is None:
+        node = getattr(context, "node", None) or getattr(context, "active_node", None)
+    if node is None or node.bl_idname != "EeveeFilterGraphNodeFilterMaterial":
+        return None
+    return node
+
+
+def _filter_graph_tree_poll(context):
+    space = getattr(context, "space_data", None)
+    tree = getattr(space, "edit_tree", None) if space is not None else None
+    return tree is not None and tree.bl_idname == "EeveeFilterGraphNodeTree"
+
+
+def _new_filter_pass_material():
+    mat = bpy.data.materials.new(name="Filter Material")
+    mat.use_fake_user = True
+    mat.use_nodes = True
+    mat.eevee_domain = 'FILTER'
+
+    tree = mat.node_tree
+    tree.nodes.clear()
+
+    pass_input = tree.nodes.new("ShaderNodeFilterGraphInput")
+    pass_input.location = (-320, 20)
+
+    image_sample = tree.nodes.new("ShaderNodeNPR_ImageSample")
+    image_sample.location = (-120, 20)
+
+    filter_output = tree.nodes.new("ShaderNodeOutputFilter")
+    filter_output.location = (120, 20)
+
+    tree.links.new(pass_input.outputs["Image"], image_sample.inputs["Image"])
+    tree.links.new(image_sample.outputs["Color"], filter_output.inputs["Color"])
+    tree.links.new(image_sample.outputs["Alpha"], filter_output.inputs["Alpha"])
+
+    return mat
+
+
+class NODE_OT_filter_material_new(Operator):
+    """Create a filter material for the current Filter Material editor"""
+    bl_idname = "node.filter_material_new"
+    bl_label = "New Filter Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        space = getattr(context, "space_data", None)
+        return (
+            space is not None and
+            space.type == 'NODE_EDITOR' and
+            space.tree_type == 'ShaderNodeTree' and
+            space.shader_type == 'FILTER' and
+            hasattr(space, "filter_material")
+        )
+
+    def execute(self, context):
+        mat = _new_filter_pass_material()
+        context.space_data.filter_material = mat
+        self.report({'INFO'}, rpt_("Created filter material '{:s}'").format(mat.name))
+        return {'FINISHED'}
+
+
+class NODE_OT_filter_pass_new_material(Operator):
+    """Create and assign a filter material to the active Filter Pass node"""
+    bl_idname = "node.filter_pass_new_material"
+    bl_label = "New Filter Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    node_identifier: IntProperty(
+        name="Node Identifier",
+        options={'SKIP_SAVE'},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return _filter_graph_tree_poll(context)
+
+    def execute(self, context):
+        node = _active_filter_pass_node(context, self.node_identifier)
+        if node is None:
+            return {'CANCELLED'}
+
+        mat = _new_filter_pass_material()
+        node.material = mat
+        try:
+            bpy.ops.node.eevee_filter_graph_material_sync_interface(node_identifier=node.identifier)
+        except Exception:
+            pass
+        self.report({'INFO'}, rpt_("Created filter material '{:s}'").format(mat.name))
+        return {'FINISHED'}
+
+
+class NODE_OT_filter_pass_clear_material(Operator):
+    """Clear the material assigned to the active Filter Pass node"""
+    bl_idname = "node.filter_pass_clear_material"
+    bl_label = "Clear Filter Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    node_identifier: IntProperty(
+        name="Node Identifier",
+        options={'SKIP_SAVE'},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return _filter_graph_tree_poll(context)
+
+    def execute(self, context):
+        node = _active_filter_pass_node(context, self.node_identifier)
+        if node is None or node.material is None:
+            return {'CANCELLED'}
+        node.material = None
+        return {'FINISHED'}
+
+
 class NODE_OT_swap_node(NodeSwapOperator, SingleNodeOperator, Operator):
     """Replace the selected nodes with the specified type"""
     bl_idname = "node.swap_node"
@@ -1587,6 +1721,87 @@ class NODE_OT_viewer_shortcut_get(Operator):
         return {'FINISHED'}
 
 
+class NODE_OT_add_display_lut(Operator):
+    """Add an AgX display conversion, editable LUT node, and output conversion"""
+    bl_idname = "node.add_display_lut"
+    bl_label = "Display LUT Setup (AgX)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    configure_output: BoolProperty(
+        name="Use Standard / sRGB Scene Output",
+        description="Configure scene output to avoid applying AgX a second time; affects the whole scene",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return (space is not None and space.type == 'NODE_EDITOR' and
+                space.tree_type == 'CompositorNodeTree' and space.edit_tree is not None and
+                space.edit_tree.is_editable)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        self.layout.label(text="Apply the LUT after an AgX view transform.")
+        self.layout.prop(self, "configure_output")
+
+    def execute(self, context):
+        tree = context.space_data.edit_tree
+
+        def conversion_group(name, display):
+            group = bpy.data.node_groups.new(name, 'CompositorNodeTree')
+            group.interface.new_socket(name="Image", in_out='INPUT', socket_type='NodeSocketColor')
+            group.interface.new_socket(name="Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+            source = group.nodes.new('NodeGroupInput')
+            straight = group.nodes.new('CompositorNodePremulKey')
+            straight.inputs['Type'].default_value = 'To Straight'
+            convert = group.nodes.new('CompositorNodeConvertToDisplay' if display else
+                                      'CompositorNodeConvertColorSpace')
+            if display:
+                convert.display_settings.display_device = 'sRGB'
+                convert.view_settings.view_transform = 'AgX'
+                convert.view_settings.look = 'None'
+            else:
+                convert.from_color_space = 'sRGB'
+                # The default target is the scene_linear role, including custom working spaces.
+            premul = group.nodes.new('CompositorNodePremulKey')
+            premul.inputs['Type'].default_value = 'To Premultiplied'
+            target = group.nodes.new('NodeGroupOutput')
+            chain = (source, straight, convert, premul, target)
+            for index, node in enumerate(chain):
+                node.location = (index * 210, 0)
+            for before, after in zip(chain, chain[1:]):
+                group.links.new(before.outputs['Image'], after.inputs['Image'])
+            node = tree.nodes.new('CompositorNodeGroup')
+            node.node_tree = group
+            return node
+
+        before = conversion_group("Scene to AgX Display", True)
+        lut = tree.nodes.new('CompositorNodeLUT')
+        lut.preset = 'RAW'
+        after = conversion_group("sRGB Display to Working Space", False)
+        frame = tree.nodes.new('NodeFrame')
+        frame.label = "Display LUT - use Standard / sRGB scene output"
+        frame.location = context.space_data.cursor_location
+        for node, x in ((before, 0), (lut, 250), (after, 550)):
+            node.parent = frame
+            node.location = (x, 0)
+        tree.links.new(before.outputs['Image'], lut.inputs['Image'])
+        tree.links.new(lut.outputs['Image'], after.inputs['Image'])
+        for node in tree.nodes:
+            node.select = node == lut
+        tree.nodes.active = lut
+        if self.configure_output:
+            context.scene.display_settings.display_device = 'sRGB'
+            context.scene.view_settings.view_transform = 'Standard'
+            context.scene.view_settings.look = 'None'
+        else:
+            self.report({'INFO'}, "Display LUT setup expects Standard / sRGB scene output")
+        return {'FINISHED'}
+
+
 class NODE_FH_image_node(FileHandler):
     bl_idname = "NODE_FH_image_node"
     bl_label = "Image node"
@@ -1607,8 +1822,12 @@ classes = (
     NodeSetting,
 
     NODE_FH_image_node,
+    NODE_OT_add_display_lut,
 
     NODE_OT_add_node,
+    NODE_OT_filter_material_new,
+    NODE_OT_filter_pass_new_material,
+    NODE_OT_filter_pass_clear_material,
     NODE_OT_swap_node,
     NODE_OT_add_empty_group,
     NODE_OT_swap_empty_group,

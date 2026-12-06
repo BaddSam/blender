@@ -23,6 +23,7 @@
 #include "DNA_image_types.h"
 
 #include "IMB_cache.hh"
+#include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
@@ -94,6 +95,11 @@ static void image_udim_gpu_ibuf_remove(Image *ima, const ImageUDIMTexture udim_t
 
 bool BKE_image_has_gpu_texture(Image *ima)
 {
+  for (const bke::ImageRuntimeGPUTexture3DLutStrip &lut : ima->runtime->gputextures_3d_lut_strip) {
+    if (lut.texture) {
+      return true;
+    }
+  }
   if (ima->runtime->cache == nullptr) {
     return false;
   }
@@ -136,6 +142,251 @@ bool BKE_image_has_gpu_texture_premultiplied_alpha(Image *image, ImBuf *ibuf)
 }
 
 /** \} */
+
+static bool image_gpu_3d_lut_strip_dimensions_valid(const ImBuf *ibuf,
+                                                    const int width,
+                                                    const int height,
+                                                    const int depth)
+{
+  if (ibuf == nullptr || width <= 0 || height <= 0 || depth <= 0) {
+    return false;
+  }
+  if (int64_t(ibuf->x) != int64_t(width) * int64_t(depth) || ibuf->y != height)
+  {
+    return false;
+  }
+  const int max_size = GPU_max_texture_3d_size();
+  if (max_size > 0 && (width > max_size || height > max_size || depth > max_size)) {
+    return false;
+  }
+  return true;
+}
+
+static gpu::Texture *image_gpu_texture_3d_lut_strip_create(Image *ima,
+                                                           ImBuf *ibuf,
+                                                           const int width,
+                                                           const int height,
+                                                           const int depth)
+{
+  if (!image_gpu_3d_lut_strip_dimensions_valid(ibuf, width, height, depth)) {
+    CLOG_ERROR(&LOG,
+               "Image '%s' is not a valid horizontal 3D LUT strip for dimensions %dx%dx%d. "
+               "Expected source width = width * depth and source height = height.",
+               ima->id.name + 2,
+               width,
+               height,
+               depth);
+    return nullptr;
+  }
+  const int64_t voxel_count = int64_t(width) * int64_t(height) * int64_t(depth);
+  if (voxel_count <= 0 || voxel_count > int64_t(SIZE_MAX / sizeof(float[4]))) {
+    CLOG_ERROR(&LOG,
+               "Image '%s' 3D LUT Strip dimensions %dx%dx%d are too large.",
+               ima->id.name + 2,
+               width,
+               height,
+               depth);
+    return nullptr;
+  }
+
+  float *strip_buffer = MEM_new_array_uninitialized<float>(
+      4 * size_t(ibuf->x) * size_t(ibuf->y), __func__);
+  if (strip_buffer == nullptr) {
+    return nullptr;
+  }
+
+  const bool store_premultiplied = BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf);
+  IMB_colormanagement_imbuf_to_float_texture(
+      strip_buffer, 0, 0, ibuf->x, ibuf->y, ibuf, store_premultiplied);
+
+  float *lut_buffer = MEM_new_array_uninitialized<float>(4 * size_t(voxel_count), __func__);
+  if (lut_buffer == nullptr) {
+    MEM_delete(strip_buffer);
+    return nullptr;
+  }
+
+  for (int z = 0; z < depth; z++) {
+    for (int y = 0; y < height; y++) {
+      const size_t src_offset = 4 * size_t(y * ibuf->x + z * width);
+      const size_t dst_offset = 4 * size_t((z * height + y) * width);
+      memcpy(lut_buffer + dst_offset, strip_buffer + src_offset, sizeof(float[4]) * width);
+    }
+  }
+
+  gpu::Texture *tex = GPU_texture_create_3d(ima->id.name + 2,
+                                            width,
+                                            height,
+                                            depth,
+                                            1,
+                                            gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                            GPU_TEXTURE_USAGE_SHADER_READ,
+                                            lut_buffer);
+  if (tex != nullptr) {
+    GPU_texture_original_size_set(tex, ibuf->x, ibuf->y);
+    GPU_texture_mipmap_mode(tex, false, true);
+  }
+
+  MEM_delete(lut_buffer);
+  MEM_delete(strip_buffer);
+  return tex;
+}
+
+void BKE_image_free_gpu_3d_lut_textures(Image *ima)
+{
+  while (bke::ImageRuntimeGPUTexture3DLutStrip *lut =
+             ima->runtime->gputextures_3d_lut_strip.first())
+  {
+    BLI_remlink(&ima->runtime->gputextures_3d_lut_strip, lut);
+    GPU_TEXTURE_FREE_SAFE(lut->texture);
+    IMB_freeImBuf(lut->source);
+    MEM_delete(lut);
+  }
+}
+
+static gpu::Texture *image_gpu_texture_cube_error_create()
+{
+  const float pixels[24] = {1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1,
+                            1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1};
+  return GPU_texture_create_cube("Invalid Cube Strip", 1, 1,
+                                  gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                  GPU_TEXTURE_USAGE_SHADER_READ, pixels);
+}
+
+static gpu::Texture *image_gpu_texture_cube_strip_create(Image *image, ImBuf *ibuf)
+{
+  const int size = ibuf->y;
+  if (size <= 0 || int64_t(ibuf->x) != int64_t(size) * 6 || size > GPU_max_texture_size()) {
+    CLOG_ERROR(&LOG, "Cube Strip '%s' requires six square faces in a horizontal strip",
+               image->id.name + 2);
+    return nullptr;
+  }
+  gpu::Texture *texture = GPU_texture_create_cube(image->id.name + 2, size, 9999,
+      gpu::TextureFormat::SFLOAT_32_32_32_32, GPU_TEXTURE_USAGE_SHADER_READ, nullptr);
+  if (texture == nullptr) {
+    return nullptr;
+  }
+  const bool premultiplied = BKE_image_has_gpu_texture_premultiplied_alpha(image, ibuf);
+  float *pixels = MEM_new_array_uninitialized<float>(size_t(size) * size * 4, __func__);
+  for (int face = 0; face < 6; face++) {
+    IMB_colormanagement_imbuf_to_float_texture(
+        pixels, face * size, 0, size, size, ibuf, premultiplied);
+    GPU_texture_update_sub(texture, GPU_DATA_FLOAT, pixels, 0, 0, face, size, size, 1);
+  }
+  MEM_SAFE_DELETE(pixels);
+  GPU_texture_update_mipmap_chain(texture);
+  GPU_texture_mipmap_mode(texture, true, true);
+  return texture;
+}
+
+ImageGPUTextures BKE_image_acquire_gpu_material_3d_lut_texture(
+    Image *ima, ImageUser *iuser, int width, int height, int depth, bool try_only)
+{
+  if (ima == nullptr) {
+    return {};
+  }
+  bool load_failed = false;
+  ImBuf *ibuf = BKE_image_acquire_ibuf_gpu(ima, iuser, nullptr, &load_failed, try_only);
+  if (ibuf == nullptr) {
+    return (!try_only || load_failed) ?
+               ImageGPUTextures{GPU_texture_create_error(3, false)} : ImageGPUTextures{};
+  }
+  bke::ImageRuntimeGPUTexture3DLutStrip *cached = nullptr;
+  for (bke::ImageRuntimeGPUTexture3DLutStrip &lut : ima->runtime->gputextures_3d_lut_strip) {
+    if (!lut.is_cube && lut.width == width && lut.height == height && lut.depth == depth) {
+      cached = &lut;
+      break;
+    }
+  }
+  IMB_partial_update_flush(ibuf);
+  if (cached && (cached->source != ibuf ||
+                 IMB_partial_update_collect(ibuf, cached->changeset_id).kind != Changes::Kind::None))
+  {
+    GPU_TEXTURE_FREE_SAFE(cached->texture);
+    IMB_freeImBuf(cached->source);
+    cached->source = nullptr;
+  }
+  if ((!cached || !cached->texture) && !try_only) {
+    if (!cached) {
+      cached = MEM_new<bke::ImageRuntimeGPUTexture3DLutStrip>(__func__);
+      cached->width = width;
+      cached->height = height;
+      cached->depth = depth;
+      BLI_addtail(&ima->runtime->gputextures_3d_lut_strip, cached);
+    }
+    cached->texture = image_gpu_texture_3d_lut_strip_create(ima, ibuf, width, height, depth);
+    if (cached->texture == nullptr) {
+      cached->texture = GPU_texture_create_error(3, false);
+    }
+    if (cached->texture) {
+      cached->source = ibuf;
+      IMB_refImBuf(ibuf);
+      cached->changeset_id = IMB_partial_update_changeset_id_current();
+    }
+  }
+  ImageGPUTextures result;
+  if (cached && cached->texture) {
+    result.texture = cached->texture;
+    GPU_texture_ref(result.texture);
+  }
+  BKE_image_release_ibuf(ima, ibuf, nullptr);
+  return result;
+}
+
+ImageGPUTextures BKE_image_acquire_gpu_material_cube_texture(
+    Image *ima, ImageUser *iuser, bool try_only)
+{
+  if (ima == nullptr) {
+    return {};
+  }
+  bool load_failed = false;
+  ImBuf *ibuf = BKE_image_acquire_ibuf_gpu(ima, iuser, nullptr, &load_failed, try_only);
+  if (ibuf == nullptr) {
+    return (!try_only || load_failed) ?
+               ImageGPUTextures{image_gpu_texture_cube_error_create()} : ImageGPUTextures{};
+  }
+  const int width = ibuf->y, height = ibuf->y, depth = 6;
+  bke::ImageRuntimeGPUTexture3DLutStrip *cached = nullptr;
+  for (bke::ImageRuntimeGPUTexture3DLutStrip &lut : ima->runtime->gputextures_3d_lut_strip) {
+    if (lut.is_cube && lut.width == width && lut.height == height && lut.depth == depth) {
+      cached = &lut;
+      break;
+    }
+  }
+  IMB_partial_update_flush(ibuf);
+  if (cached && (cached->source != ibuf ||
+                 IMB_partial_update_collect(ibuf, cached->changeset_id).kind != Changes::Kind::None))
+  {
+    GPU_TEXTURE_FREE_SAFE(cached->texture);
+    IMB_freeImBuf(cached->source);
+    cached->source = nullptr;
+  }
+  if ((!cached || !cached->texture) && !try_only) {
+    if (!cached) {
+      cached = MEM_new<bke::ImageRuntimeGPUTexture3DLutStrip>(__func__);
+      cached->is_cube = true;
+      cached->width = width;
+      cached->height = height;
+      cached->depth = depth;
+      BLI_addtail(&ima->runtime->gputextures_3d_lut_strip, cached);
+    }
+    cached->texture = image_gpu_texture_cube_strip_create(ima, ibuf);
+    if (cached->texture == nullptr) {
+      cached->texture = image_gpu_texture_cube_error_create();
+    }
+    if (cached->texture) {
+      cached->source = ibuf;
+      IMB_refImBuf(ibuf);
+      cached->changeset_id = IMB_partial_update_changeset_id_current();
+    }
+  }
+  ImageGPUTextures result;
+  if (cached && cached->texture) {
+    result.texture = cached->texture;
+    GPU_texture_ref(result.texture);
+  }
+  BKE_image_release_ibuf(ima, ibuf, nullptr);
+  return result;
+}
 
 /* -------------------------------------------------------------------- */
 /** \name UDIM GPU Texture
@@ -817,6 +1068,7 @@ void BKE_image_free_gpu_udim_textures(Image *ima)
 
 void BKE_image_free_gpu_texture_caches(Image *ima)
 {
+  BKE_image_free_gpu_3d_lut_textures(ima);
   /* For Viewer images, the GPU texture can be generated directly by the compositor
    * without a CPU buffer, so it's not a cache and must be preserved. This is a
    * crude check, for future more general GPU image buffer support ImBuf will need

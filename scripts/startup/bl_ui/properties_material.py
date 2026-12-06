@@ -162,6 +162,24 @@ def panel_node_draw(layout, ntree, _output_type, input_name):
         layout.label(text="No output node")
 
 
+def material_npr_tree(material):
+    ntree = material.node_tree
+    if ntree is None:
+        return None
+
+    output = ntree.get_output_node('EEVEE')
+    if output is None:
+        return None
+
+    return getattr(output, "nprtree", None)
+
+
+def draw_stencil_mask_bits(layout, mat, label, mask_property):
+    row = layout.row(heading=label, align=True)
+    for bit in reversed(range(4)):
+        row.prop(mat, mask_property, index=bit, text=str(bit), toggle=True)
+
+
 class EEVEE_MATERIAL_PT_surface(MaterialButtonsPanel, Panel):
     bl_label = "Surface"
     bl_context = "material"
@@ -245,10 +263,27 @@ class EEVEE_MATERIAL_PT_thickness(MaterialButtonsPanel, Panel):
 
 
 def draw_material_surface_settings(layout, mat, is_eevee=True):
-    col = layout.column(heading="Backface Culling")
-    col.prop(mat, "use_backface_culling", text="Camera")
+    col = layout.column(heading="Culling")
+    col.prop(mat, "surface_cull_method", text="Camera")
     col.prop(mat, "use_backface_culling_shadow", text="Shadow")
     col.prop(mat, "use_backface_culling_lightprobe_volume", text="Light Probe Volume")
+    col.prop(mat, "depth_offset_affect_lighting", text="Depth Offset Affects Lighting")
+
+    if is_eevee:
+        col = layout.column()
+        col.prop(mat, "ztest_mode", text="ZTest")
+
+        header, panel = layout.panel("material_surface_stencil_settings", default_closed=True)
+        header.label(text="Stencil", text_ctxt="NPR")
+        if panel:
+            panel.use_property_split = True
+            panel.use_property_decorate = False
+            draw_material_stencil_settings(panel, mat)
+
+        col = layout.column()
+        col.enabled = mat.stencil_mode != 'MARKER_ONLY'
+        col.prop(mat, "use_color_write", text="Color Write")
+        col.prop(mat, "use_depth_write", text="Depth Write")
 
     col = layout.column(align=True)
 
@@ -282,8 +317,110 @@ def draw_material_surface_settings(layout, mat, is_eevee=True):
         col.prop(mat, "use_thickness_from_shadow", text="From Shadow")
 
 
+def draw_material_stencil_settings(layout, mat):
+    layout.prop(mat, "stencil_mode", text="Mode")
+    layout.prop(mat, "use_stencil", text="Enabled")
+    if mat.stencil_mode != 'STANDARD':
+        layout.label(text="Marker writes no color or depth")
+        if any(op in {'INCREMENT_CLAMP', 'DECREMENT_CLAMP'} for op in (
+                mat.stencil_pass_op, mat.stencil_fail_op, mat.stencil_zfail_op)):
+            row = layout.row()
+            row.alert = True
+            row.label(text="Clamp operations are unsupported for early markers", icon='ERROR')
+    if mat.stencil_mode == 'MARKER_ONLY' and not mat.use_stencil:
+        layout.label(text="Marker disabled; surface stays hidden", icon='INFO')
+    sub = layout.column(align=True)
+    sub.active = mat.use_stencil
+    sub.prop(mat, "stencil_order", text="Order")
+    sub.prop(mat, "stencil_reference", text="Reference")
+    draw_stencil_mask_bits(sub, mat, "Read Mask", "stencil_read_mask_bits")
+    draw_stencil_mask_bits(sub, mat, "Write Mask", "stencil_write_mask_bits")
+    sub.prop(mat, "stencil_test", text="Test")
+    # Avoid generic "Pass" (official zh maps it to 通道 / render pass).
+    sub.prop(mat, "stencil_pass_op", text="On Pass")
+    sub.prop(mat, "stencil_fail_op", text="On Fail")
+    sub.prop(mat, "stencil_zfail_op", text="On ZFail")
+
+
 def draw_material_volume_settings(layout, mat, is_eevee=True):
     layout.prop(mat, "volume_intersection_method", text="Intersection" if is_eevee else "Volume Intersection")
+
+
+def material_shader_compile_display_material(context):
+    ob = context.object
+    mat = getattr(context, "material", None)
+    if mat is None and ob is not None:
+        mat = ob.active_material
+    if mat is None or ob is None:
+        return mat
+
+    depsgraph = context.evaluated_depsgraph_get()
+    ob_eval = ob.evaluated_get(depsgraph)
+    candidates = []
+
+    def add_candidate(candidate):
+        if candidate is not None and candidate not in candidates:
+            candidates.append(candidate)
+
+    add_candidate(ob_eval.active_material)
+    for slot in getattr(ob_eval, "material_slots", ()):
+        add_candidate(slot.material)
+    data = getattr(ob_eval, "data", None)
+    for data_mat in getattr(data, "materials", ()):
+        add_candidate(data_mat)
+
+    if not candidates:
+        return mat
+
+    mat_eval = None
+    for candidate in candidates:
+        candidate_orig = getattr(candidate, "original", None)
+        if candidate_orig is not None and candidate_orig == mat:
+            mat_eval = candidate
+            break
+        if candidate_orig is None and candidate.name == mat.name:
+            mat_eval = candidate
+            break
+
+    if mat_eval is None:
+        return mat
+
+    if mat_eval.shader_compile_status != 'NOT_COMPILED':
+        return mat_eval
+
+    return mat
+
+
+def material_shader_compile_time_text(compile_time):
+    if compile_time > 10.0:
+        return f"{compile_time:.3f} s"
+    return f"{compile_time * 1000.0:.3f} ms"
+
+
+def draw_material_shader_compilation_status(layout, mat):
+    # Keep label and value as separate UI strings so gettext can translate each
+    # piece. Runtime concatenation (e.g. "Status: " + name) produces dynamic
+    # msgids that never match the catalog.
+    status_names = {
+        'NOT_COMPILED': "Not Compiled",
+        'QUEUED': "Queued",
+        'COMPILED': "Compiled",
+        'FAILED': "Failed",
+    }
+    status = getattr(mat, "shader_compile_status", 'NOT_COMPILED')
+    compile_time = getattr(mat, "shader_compile_time", 0.0)
+    status_text = status_names.get(status, status)
+
+    col = layout.column(align=True)
+
+    row = col.row(align=True)
+    row.label(text="Status")
+    row.label(text=status_text)
+
+    row = col.row(align=True)
+    row.label(text="Compile Time")
+    # Numeric timing string; do not run through translations.
+    row.label(text=material_shader_compile_time_text(compile_time), translate=False)
 
 
 def draw_material_settings(self, context):
@@ -319,6 +456,7 @@ class EEVEE_MATERIAL_PT_settings(MaterialButtonsPanel, Panel):
 
         mat = context.material
 
+        layout.prop(mat, "eevee_domain", text="Domain")
         layout.prop(mat, "pass_index")
 
 
@@ -338,6 +476,55 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
         draw_material_surface_settings(layout, mat)
 
 
+class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):
+    bl_label = "Outline Shell"
+    bl_context = "material"
+    bl_parent_id = "EEVEE_MATERIAL_PT_settings"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        mat = context.material
+
+        has_node = mat.node_tree and any(
+            node.type == 'OUTPUT_OUTLINE_SHELL' and not node.mute
+            for node in mat.node_tree.nodes)
+        if not has_node:
+            layout.label(
+                text="Add an Outline Shell Output node to enable",
+                icon='INFO')
+        layout.active = has_node
+
+        blended = mat.outline_shell_transparency_method == 'BLENDED'
+        col = layout.column()
+        col.prop(mat, "outline_shell_transparency_method", text="Transparency")
+        if mat.outline_shell_transparency_method == 'CLIP':
+            col.prop(mat, "outline_shell_alpha_threshold", text="Alpha Threshold")
+
+        col = layout.column()
+        col.enabled = not blended
+        col.prop(mat, "outline_shell_render_method", text="Render Method")
+
+        col = layout.column(heading="Culling")
+        col.prop(mat, "outline_shell_cull_method", text="Faces")
+
+        col = layout.column()
+        col.prop(mat, "outline_shell_ztest_mode", text="ZTest")
+        row = col.row()
+        row.enabled = not blended
+        row.prop(mat, "use_outline_shell_depth_write", text="Depth Write")
+        col.prop(mat, "use_outline_shell_shadow", text="Cast Shadow")
+        col.prop(mat, "use_outline_shell_self_occlusion", text="Self Occlusion")
+        if blended:
+            layout.label(text="Blended uses Forward without depth or velocity", icon='INFO')
+
+        col = layout.column()
+        col.prop(mat, "max_vertex_displacement", text="Max Distance")
+
+
 class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
     bl_label = "Volume"
     bl_context = "material"
@@ -352,6 +539,26 @@ class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
         mat = context.material
 
         draw_material_volume_settings(layout, mat)
+
+
+class EEVEE_MATERIAL_PT_settings_shader_compilation(MaterialButtonsPanel, Panel):
+    bl_label = "Shader Compilation"
+    bl_context = "material"
+    bl_parent_id = "EEVEE_MATERIAL_PT_settings"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        mat = material_shader_compile_display_material(context)
+
+        draw_material_shader_compilation_status(layout, mat)
+
+        row = layout.row()
+        row.use_property_split = False
+        row.operator("material.recompile_shader", icon='FILE_REFRESH')
 
 
 class MATERIAL_PT_viewport(MaterialButtonsPanel, Panel):
@@ -438,6 +645,11 @@ class MATERIAL_PT_animation(MaterialButtonsPanel, Panel, PropertiesAnimationMixi
             col.label(text="Shader Node Tree")
             self.draw_action_and_slot_selector(context, col, node_tree)
 
+        if npr_tree := material_npr_tree(material):
+            col = layout.column(align=True)
+            col.label(text="NPR Tree Action")
+            self.draw_action_and_slot_selector(context, col, npr_tree)
+
 
 classes = (
     MATERIAL_MT_context_menu,
@@ -450,7 +662,9 @@ classes = (
     EEVEE_MATERIAL_PT_thickness,
     EEVEE_MATERIAL_PT_settings,
     EEVEE_MATERIAL_PT_settings_surface,
+    EEVEE_MATERIAL_PT_settings_outline_shell,
     EEVEE_MATERIAL_PT_settings_volume,
+    EEVEE_MATERIAL_PT_settings_shader_compilation,
     MATERIAL_PT_lineart,
     MATERIAL_PT_viewport,
     EEVEE_MATERIAL_PT_viewport_settings,

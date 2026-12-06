@@ -126,6 +126,41 @@ class ClosureZoneType : public bke::bNodeZoneType {
   }
 };
 
+class ShaderForeachLightZoneType : public bke::bNodeZoneType {
+ public:
+  ShaderForeachLightZoneType()
+  {
+    this->input_idname = "ShaderNodeForeachLightInput"_ustr;
+    this->output_idname = "ShaderNodeForeachLightOutput"_ustr;
+    this->input_type = SH_NODE_FOREACH_LIGHT_INPUT;
+    this->output_type = SH_NODE_FOREACH_LIGHT_OUTPUT;
+    this->theme_id = TH_NODE_ZONE_FOREACH_GEOMETRY_ELEMENT;
+  }
+
+  const int &get_corresponding_output_id(const bNode &input_bnode) const override
+  {
+    BLI_assert(input_bnode.type_legacy == this->input_type);
+    return static_cast<NodeShaderForeachLightInput *>(input_bnode.storage)->output_node_id;
+  }
+};
+
+class NPRBrushClosureZoneType : public bke::bNodeZoneType {
+ public:
+  NPRBrushClosureZoneType()
+  {
+    this->input_idname = "NPRLineNodeBrushClosureInput"_ustr;
+    this->output_idname = "NPRLineNodeBrushClosureOutput"_ustr;
+    this->input_type = NPR_LINE_NODE_BRUSH_CLOSURE_INPUT;
+    this->output_type = NPR_LINE_NODE_BRUSH_CLOSURE_OUTPUT;
+    this->theme_id = TH_NODE_ZONE_CLOSURE;
+  }
+
+  const int &get_corresponding_output_id(const bNode &node) const override
+  {
+    return static_cast<const NodeNPRLine *>(node.storage)->output_node_id;
+  }
+};
+
 class LightIterInternalZoneType : public bke::bNodeZoneType {
  public:
   LightIterInternalZoneType()
@@ -150,11 +185,15 @@ static void register_zone_types()
   static RepeatZoneType repeat_zone_type;
   static ForeachGeometryElementZoneType foreach_geometry_element_zone_type;
   static ClosureZoneType closure_zone_type;
+  static ShaderForeachLightZoneType shader_foreach_light_zone_type;
+  static NPRBrushClosureZoneType npr_brush_closure_zone_type;
   static LightIterInternalZoneType light_iter_internal_zone_type;
   bke::register_node_zone_type(simulation_zone_type);
   bke::register_node_zone_type(repeat_zone_type);
   bke::register_node_zone_type(foreach_geometry_element_zone_type);
   bke::register_node_zone_type(closure_zone_type);
+  bke::register_node_zone_type(shader_foreach_light_zone_type);
+  bke::register_node_zone_type(npr_brush_closure_zone_type);
   bke::register_node_zone_type(light_iter_internal_zone_type);
 }
 

@@ -6,6 +6,7 @@
  * \ingroup RNA
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -553,6 +554,7 @@ static const EnumPropertyItem rna_enum_view3dshading_render_pass_type_items[] = 
     {EEVEE_RENDER_PASS_AO, "AO", 0, "Ambient Occlusion", ""},
     {EEVEE_RENDER_PASS_SHADOW, "SHADOW", 0, "Shadow", ""},
     {EEVEE_RENDER_PASS_TRANSPARENT, "TRANSPARENT", 0, "Transparent", ""},
+    {EEVEE_RENDER_PASS_OUTLINE, "OUTLINE", 0, "Outline", ""},
 
     RNA_ENUM_ITEM_HEADING(CTX_N_(BLT_I18NCONTEXT_RENDER_LAYER, "Light"), nullptr),
     {EEVEE_RENDER_PASS_DIFFUSE_LIGHT, "DIFFUSE_LIGHT", 0, "Diffuse Light", ""},
@@ -562,9 +564,15 @@ static const EnumPropertyItem rna_enum_view3dshading_render_pass_type_items[] = 
     {EEVEE_RENDER_PASS_VOLUME_LIGHT, "VOLUME_LIGHT", 0, "Volume Light", ""},
 
     RNA_ENUM_ITEM_HEADING(CTX_N_(BLT_I18NCONTEXT_RENDER_LAYER, "Data"), nullptr),
+    {EEVEE_RENDER_PASS_DEPTH, "DEPTH", 0, "Depth", ""},
     {EEVEE_RENDER_PASS_POSITION, "POSITION", 0, "Position", ""},
     {EEVEE_RENDER_PASS_NORMAL, "NORMAL", 0, "Normal", ""},
     {EEVEE_RENDER_PASS_MIST, "MIST", 0, "Mist", ""},
+    {EEVEE_RENDER_PASS_STENCIL_VALUE,
+     "STENCIL_VALUE",
+     0,
+     "Stencil Value",
+     "Viewport-only display of EEVEE material stencil values"},
     {EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT, "CryptoObject", 0, "CryptoObject", ""},
     {EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET, "CryptoAsset", 0, "CryptoAsset", ""},
     {EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL, "CryptoMaterial", 0, "CryptoMaterial", ""},
@@ -717,6 +725,7 @@ static const EnumPropertyItem spreadsheet_table_id_type_items[] = {
 #  include "DNA_anim_types.h"
 #  include "DNA_asset_types.h"
 #  include "DNA_key_types.h"
+#  include "DNA_material_types.h"
 #  include "DNA_scene_types.h"
 #  include "DNA_screen_types.h"
 #  include "DNA_sequence_types.h"
@@ -1298,6 +1307,25 @@ static float rna_View3DOverlay_GridScaleUnit_get(PointerRNA *ptr)
   }
 }
 
+static float rna_View3DOverlay_shadow_lod_opacity_get(PointerRNA *ptr)
+{
+  const View3D *v3d = static_cast<View3D *>(ptr->data);
+  const int encoded = (v3d->overlay.flag & V3D_OVERLAY_SHADOW_LOD_OPACITY_MASK) >>
+                      V3D_OVERLAY_SHADOW_LOD_OPACITY_SHIFT;
+  const int percent = (encoded == 0) ? V3D_OVERLAY_SHADOW_LOD_OPACITY_DEFAULT : encoded - 1;
+  return float(percent) * 0.01f;
+}
+
+static void rna_View3DOverlay_shadow_lod_opacity_set(PointerRNA *ptr, const float value)
+{
+  View3D *v3d = static_cast<View3D *>(ptr->data);
+  const int percent = int(std::clamp(value, 0.0f, 1.0f) * 100.0f + 0.5f);
+  const int encoded = percent + 1;
+  v3d->overlay.flag = eView3DOverlay_Flag(
+      (v3d->overlay.flag & ~V3D_OVERLAY_SHADOW_LOD_OPACITY_MASK) |
+      (encoded << V3D_OVERLAY_SHADOW_LOD_OPACITY_SHIFT));
+}
+
 static PointerRNA rna_SpaceView3D_region_3d_get(PointerRNA *ptr)
 {
   View3D *v3d = static_cast<View3D *>(ptr->data);
@@ -1852,6 +1880,7 @@ static const EnumPropertyItem *rna_3DViewShading_render_pass_itemf(bContext *C,
       }
     }
     else if (ELEM(item->value,
+                  EEVEE_RENDER_PASS_STENCIL_VALUE,
                   EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT,
                   EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET,
                   EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL) &&
@@ -2926,6 +2955,47 @@ static void rna_SpaceNodeEditor_node_tree_set(PointerRNA *ptr,
                                                   reinterpret_cast<const SpaceLink *>(snode));
   ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
   ED_node_tree_start(region, snode, static_cast<bNodeTree *>(value.data), nullptr, nullptr);
+}
+
+static PointerRNA rna_SpaceNodeEditor_filter_material_get(PointerRNA *ptr)
+{
+  SpaceNode *snode = ptr->data_as<SpaceNode>();
+  if (snode->shaderfrom != SNODE_SHADER_FILTER || snode->id == nullptr ||
+      GS(snode->id->name) != ID_MA)
+  {
+    return {};
+  }
+  return RNA_id_pointer_create(snode->id);
+}
+
+static void rna_SpaceNodeEditor_filter_material_set(PointerRNA *ptr,
+                                                    const PointerRNA value,
+                                                    ReportList * /*reports*/)
+{
+  SpaceNode *snode = ptr->data_as<SpaceNode>();
+  Material *material = static_cast<Material *>(value.data);
+  if (material != nullptr && material->eevee_domain != MA_EEVEE_DOMAIN_FILTER) {
+    return;
+  }
+
+  bNodeTree *node_tree = material ? material->nodetree : nullptr;
+  ID *id = material ? &material->id : nullptr;
+
+  ScrArea *area = BKE_screen_find_area_from_space(reinterpret_cast<const bScreen *>(ptr->owner_id),
+                                                  reinterpret_cast<const SpaceLink *>(snode));
+  ARegion *region = area ? BKE_area_find_region_type(area, RGN_TYPE_WINDOW) : nullptr;
+
+  STRNCPY_UTF8(snode->tree_idname, "ShaderNodeTree");
+  snode->shaderfrom = SNODE_SHADER_FILTER;
+  ED_node_tree_start(region, snode, node_tree, id, nullptr);
+}
+
+static bool rna_SpaceNodeEditor_filter_material_poll(PointerRNA * /*ptr*/,
+                                                     const PointerRNA value)
+{
+  Material *material = static_cast<Material *>(value.data);
+  return material == nullptr ||
+         (material->eevee_domain == MA_EEVEE_DOMAIN_FILTER && material->nodetree != nullptr);
 }
 
 static bool rna_SpaceNodeEditor_selected_node_group_poll(PointerRNA *space_node_pointer,
@@ -4538,6 +4608,11 @@ static void rna_def_space_outliner(BlenderRNA *brna)
        ICON_ORPHAN_DATA,
        "Unused Data",
        "Display data that is unused and/or will be lost when the file is reloaded"},
+      {SO_EEVEE_PERFORMANCE,
+       "EEVEE_PERFORMANCE",
+       ICON_RENDER_RESULT,
+       "Eevee Performance",
+       "Display Eevee performance profiler results as a hierarchical tree"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -4742,6 +4817,12 @@ static void rna_def_space_outliner(BlenderRNA *brna)
   prop = RNA_def_property(srna, "use_filter_object_armature", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "filter", SO_FILTER_NO_OB_ARMATURE);
   RNA_def_property_ui_text(prop, "Show Armatures", "Show armature objects");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_OUTLINER, nullptr);
+
+  prop = RNA_def_property(srna, "use_filter_bone_flag", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "filter", SO_FILTER_NO_BONE_FLAG);
+  RNA_def_property_ui_text(
+      prop, "Show flagged pose-bones", "Show bones with \"Hide in Outliner\" enabled");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_OUTLINER, nullptr);
 
   prop = RNA_def_property(srna, "use_filter_object_empty", PROP_BOOLEAN, PROP_NONE);
@@ -5180,6 +5261,26 @@ static void rna_def_space_view3d_shading(BlenderRNA *brna)
   RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 
+  static const EnumPropertyItem stencil_preview_source_items[] = {
+      {V3D_STENCIL_PREVIEW_SNAPSHOT,
+       "SNAPSHOT",
+       0,
+       "Material Snapshot",
+       "Show the current-frame user stencil values available to the Stencil Value shader node"},
+      {V3D_STENCIL_PREVIEW_FINAL,
+       "FINAL",
+       0,
+       "Final Stencil",
+       "Show the native user stencil values after surface and Forward rendering"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "stencil_preview_source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_preview_source");
+  RNA_def_property_enum_items(prop, stencil_preview_source_items);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Stencil Source", "Which stage's user stencil values to preview");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D | NS_VIEW3D_SHADING, nullptr);
+
   prop = RNA_def_property(srna, "use_compositor", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "use_compositor");
   RNA_def_property_enum_items(prop, use_compositor_items);
@@ -5309,6 +5410,29 @@ static void rna_def_space_view3d_overlay(BlenderRNA *brna)
                            "Display viewport performance timings:\n"
                            " \u2022 Evaluation: Time to evaluate the dependency graph.\n"
                            " \u2022 Synchronization: Time to build the GPU buffers.");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "show_shadow_lod", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "overlay.flag", V3D_OVERLAY_SHOW_SHADOW_LOD);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Shadow LOD",
+      "Visualize the effective shadow level of detail for the last selected shadow-casting light");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  prop = RNA_def_property(srna, "shadow_lod_opacity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_funcs(prop,
+                               "rna_View3DOverlay_shadow_lod_opacity_get",
+                               "rna_View3DOverlay_shadow_lod_opacity_set",
+                               nullptr);
+  RNA_def_property_float_default(prop, 0.7f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01f, 2);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop, "Opacity", "Blend the Shadow LOD colors over the rendered viewport");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 
   /* show camera composition guides */
@@ -8724,6 +8848,11 @@ static void rna_def_space_node(BlenderRNA *brna)
   static const EnumPropertyItem shader_type_items[] = {
       {SNODE_SHADER_OBJECT, "OBJECT", ICON_OBJECT_DATA, "Object", "Edit shader nodes from Object"},
       {SNODE_SHADER_WORLD, "WORLD", ICON_WORLD_DATA, "World", "Edit shader nodes from World"},
+      {SNODE_SHADER_FILTER,
+       "FILTER",
+       ICON_MATERIAL,
+       "Filter",
+       "Edit shader nodes from the scene filter material"},
 #  ifdef WITH_FREESTYLE
       {SNODE_SHADER_LINESTYLE,
        "LINESTYLE",
@@ -8731,6 +8860,7 @@ static void rna_def_space_node(BlenderRNA *brna)
        "Line Style",
        "Edit shader nodes from Line Style"},
 #  endif
+      {SNODE_SHADER_NPR, "NPR", ICON_IMAGE, "NPR", "Edit NPR shader nodes"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8797,6 +8927,18 @@ static void rna_def_space_node(BlenderRNA *brna)
   prop = RNA_def_property(srna, "id", PROP_POINTER, PROP_NONE);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "ID", "Data-block whose nodes are being edited");
+
+  prop = RNA_def_property(srna, "filter_material", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Material");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_SpaceNodeEditor_filter_material_get",
+                                 "rna_SpaceNodeEditor_filter_material_set",
+                                 nullptr,
+                                 "rna_SpaceNodeEditor_filter_material_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_CONTEXT_UPDATE);
+  RNA_def_property_clear_flag(prop, PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Filter Material", "Filter material being edited");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, "rna_SpaceNodeEditor_node_tree_update");
 
   prop = RNA_def_property(srna, "id_from", PROP_POINTER, PROP_NONE);
   RNA_def_property_pointer_sdna(prop, nullptr, "from");

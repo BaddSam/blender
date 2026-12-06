@@ -7,13 +7,18 @@
  */
 
 #define DNA_DEPRECATED_ALLOW
+#define DNA_GENFILE_VERSIONING_MACROS_LEGACY
 
 #include <fmt/format.h>
 
 #include "NOD_geometry_nodes_srna.hh"
+#include "NOD_socket.hh"
 
 #include "DNA_ID.h"
+#include "DNA_genfile.h"
+#include "DNA_light_types.h"
 #include "DNA_brush_types.h"
+#include "DNA_material_types.h"
 #include "DNA_camera_types.h"
 #include "DNA_curve_types.h"
 #include "DNA_mesh_types.h"
@@ -22,6 +27,8 @@
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_view3d_types.h"
 #include "DNA_windowmanager_types.h"
 #include "DNA_xr_types.h"
 
@@ -466,6 +473,125 @@ static void versioning_replace_legacy_compositor_switch_node(bNodeTree *node_tre
   }
 }
 
+static bNodeSocket &version_ensure_outline_control_float_input(bNodeTree &ntree,
+                                                               bNode &node,
+                                                               const UString identifier,
+                                                               const float value,
+                                                               const float min,
+                                                               const float max)
+{
+  if (bNodeSocket *input = bke::node_find_socket(node, SOCK_IN, identifier)) {
+    return *input;
+  }
+
+  bNodeSocket &input = version_node_add_socket(
+      ntree, node, SOCK_IN, "NodeSocketFloat", identifier.c_str());
+  bNodeSocketValueFloat *default_value = input.default_value_typed<bNodeSocketValueFloat>();
+  default_value->value = value;
+  default_value->min = min;
+  default_value->max = max;
+  return input;
+}
+
+static void version_replace_outline_control_width_variation(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_OUTLINE_CONTROL &&
+          !STREQ(node.idname, "ShaderNodeOutlineControl"))
+      {
+        continue;
+      }
+
+      if (bNodeSocket *width_variation_input = bke::node_find_socket(
+              node, SOCK_IN, "Width Variation"_ustr))
+      {
+        bke::node_remove_socket(*ntree, node, *width_variation_input);
+      }
+
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Depth Threshold Range"_ustr, 0.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Depth Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Normal Threshold Range"_ustr, 0.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "Normal Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+      version_ensure_outline_control_float_input(
+          *ntree, node, "ID Edge Width"_ustr, 1.0f, 0.0f, 1.0f);
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_npr_image_sample_offset_socket_identifier(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy != SH_NODE_NPR_IMAGE_SAMPLE &&
+          !STREQ(node.idname, "ShaderNodeNPR_ImageSample"))
+      {
+        continue;
+      }
+
+      for (bNodeSocket &socket : node.inputs) {
+        if (STREQ(socket.identifier, "Offset")) {
+          version_node_socket_identifier_set(socket, "Vector");
+        }
+      }
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
+static void version_scene_time_shader_nodes(Main *bmain)
+{
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+
+    bool has_scene_time_node = false;
+    for (bNode &node : ntree->nodes) {
+      const bool is_legacy_scene_time =
+          node.type_legacy == SH_NODE_NPR_SCENE_TIME ||
+          STR_ELEM(node.idname, "ShaderNodeSceneTime", "Undefined[ShaderNodeSceneTime]");
+      const bool is_scene_time = node.type_legacy == GEO_NODE_INPUT_SCENE_TIME ||
+                                 STREQ(node.idname, "GeometryNodeInputSceneTime");
+      if (is_legacy_scene_time) {
+        STRNCPY(node.idname, "GeometryNodeInputSceneTime");
+        node.type_legacy = GEO_NODE_INPUT_SCENE_TIME;
+        has_scene_time_node = true;
+      }
+      else if (is_scene_time) {
+        has_scene_time_node = true;
+      }
+    }
+
+    if (!has_scene_time_node) {
+      continue;
+    }
+
+    /* The legacy shader node may have no registered type after the custom node is removed. */
+    bke::node_tree_set_type(*ntree);
+    for (bNode &node : ntree->nodes) {
+      if (node.type_legacy == GEO_NODE_INPUT_SCENE_TIME &&
+          STREQ(node.idname, "GeometryNodeInputSceneTime"))
+      {
+        node_verify_sockets(bmain, ntree, &node, false);
+      }
+    }
+  }
+  FOREACH_NODETREE_END;
+}
+
 void do_versions_after_linking_502(FileData *fd, Main *bmain)
 {
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 2)) {
@@ -498,7 +624,12 @@ void do_versions_after_linking_502(FileData *fd, Main *bmain)
     version_node_socket_index_animdata(bmain, NTREE_SHADER, SH_NODE_BSDF_PRINCIPLED, 5, 1, 31);
   }
 
-  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 44)) {
+  /* Official 44/45 files already have valid camera-space paths. Only the NPR fork reused
+   * those subversions before importing this migration; its files contain use_outline. */
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 44) ||
+      (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 46) &&
+       DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "use_outline")))
+  {
     /* We have to remove the invalid motion paths. Re-baking into clip space on file load would be
      * very expensive. */
     for (Object &object : bmain->objects) {
@@ -517,6 +648,46 @@ void do_versions_after_linking_502(FileData *fd, Main *bmain)
         object.pose->avs.path_bakeflag &= ~MOTIONPATH_BAKE_HAS_PATHS;
       }
     }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 47)) {
+    version_scene_time_shader_nodes(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 50) ||
+      !DNA_struct_member_exists(fd->filesdna, "LightShaderParameter", "float", "range_max"))
+  {
+    for (Light &light : bmain->lights) {
+      for (LightShaderParameter &parameter : light.shader_parameters) {
+        parameter.range_min = 0.0f;
+        parameter.range_max = 1.0f;
+        parameter.use_hard_limits = 0;
+        parameter.subtype = 0;
+        parameter.description[0] = '\0';
+      }
+    }
+    FOREACH_NODETREE_BEGIN (bmain, node_tree, id) {
+      for (bNode &node : node_tree->nodes) {
+        if (node.type_legacy != SH_NODE_NPR_LIGHT_INFO || !node.storage) {
+          continue;
+        }
+        auto &storage = *static_cast<NodeShaderLightInfo *>(node.storage);
+        storage.has_legacy_layout = 1;
+        /* Basic sockets were unavailable in legacy Parameter mode. Keep their dormant wires,
+         * but do not unexpectedly activate them when both groups become visible. */
+        if (node.custom1 == 1) {
+          for (bNodeLink &link : node_tree->links) {
+            if (link.fromnode == &node && link.fromsock &&
+                ELEM(StringRef(link.fromsock->identifier), "Color", "Power", "Type", "Position",
+                     "Direction", "Radius", "Spot Size", "Sun Angle", "Visible"))
+            {
+              link.flag |= NODE_LINK_MUTED;
+            }
+          }
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   /**
@@ -545,8 +716,136 @@ static void version_solid_color_width_height_defaults(Main &bmain)
   }
 }
 
-void blo_do_versions_502(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+void blo_do_versions_502(FileData *fd, Library * /*lib*/, Main *bmain)
 {
+  if (DNA_struct_member_exists(fd->filesdna, "RaytraceEEVEE", "int", "denoise_backend")) {
+    /* Nuru stores percentages in this field; native Eevee stores a downscale divisor.
+     * Identify the foreign layout, not the file version shared by unrelated Blender forks.
+     * The native grid cannot represent 75%; choose 50% without raising the saved ray budget. */
+    for (Scene &scene : bmain->scenes) {
+      int &scale = scene.eevee.ray_tracing_options.resolution_scale;
+      switch (scale) {
+        case 100:
+          scale = 1;
+          break;
+        case 75:
+        case 50:
+          scale = 2;
+          break;
+        case 25:
+          scale = 4;
+          break;
+      }
+    }
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "RaytraceEEVEE", "int", "gi_spatial_samples")) {
+    /* Preserve the earlier port's fixed ray budget. New scenes use Nuru's 16-sample default. */
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.ray_tracing_options.gi_spatial_samples = RAYTRACE_EEVEE_GI_SPATIAL_8;
+    }
+  }
+
+  /* Presence checking also covers files from the parallel NPR feature branches. Keep the old
+   * ray-tracing method, enable flag and indirect intensity exactly as saved. */
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_features")) {
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.hardware_raytracing_features = defaults.hardware_raytracing_features;
+      scene.eevee.ray_tracing_reflection_bounces = defaults.ray_tracing_reflection_bounces;
+      scene.eevee.ray_tracing_refraction_bounces = defaults.ray_tracing_refraction_bounces;
+      scene.eevee.hardware_raytracing_shadow_samples = defaults.hardware_raytracing_shadow_samples;
+      scene.eevee.hardware_raytracing_shadow_color_intensity =
+          defaults.hardware_raytracing_shadow_color_intensity;
+      scene.eevee.hardware_raytracing_shadow_transparency =
+          defaults.hardware_raytracing_shadow_transparency;
+    }
+  }
+
+  if (!DNA_struct_member_exists(
+          fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_secondary_gi_samples"))
+  {
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.hardware_raytracing_secondary_gi_samples =
+          defaults.hardware_raytracing_secondary_gi_samples;
+      scene.eevee.hardware_raytracing_features &= ~RAYTRACE_EEVEE_HARDWARE_SECONDARY_GI;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 0)) {
+    if (DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "use_outline")) {
+      /* Official 5.3 assigned the old NPR outline and outliner bits new meanings. */
+      const auto migrate_shading = [](View3DShading &shading) {
+        if (shading.render_pass == (1 << 22)) {
+          shading.render_pass = EEVEE_RENDER_PASS_OUTLINE;
+        }
+      };
+      for (Scene &scene : bmain->scenes) {
+        migrate_shading(scene.display.shading);
+        for (ViewLayer &view_layer : scene.view_layers) {
+          if (int(view_layer.eevee.render_passes) & (1 << 22)) {
+            view_layer.eevee.render_passes = eViewLayerEEVEEPassType(
+                (int(view_layer.eevee.render_passes) & ~(1 << 22)) | EEVEE_RENDER_PASS_OUTLINE);
+          }
+          if (int(view_layer.eevee.render_passes) & (1 << 23)) {
+            view_layer.eevee.render_passes = eViewLayerEEVEEPassType(
+                (int(view_layer.eevee.render_passes) & ~(1 << 23)) | EEVEE_RENDER_PASS_PRE_FX);
+          }
+        }
+      }
+      for (wmWindowManager &wm : bmain->wm) {
+        migrate_shading(wm.xr.session_settings.shading);
+      }
+      for (bScreen &screen : bmain->screens) {
+        for (ScrArea &area : screen.areabase) {
+          for (SpaceLink &space : area.spacedata) {
+            if (space.spacetype == SPACE_VIEW3D) {
+              View3D &view = reinterpret_cast<View3D &>(space);
+              migrate_shading(view.shading);
+            }
+            else if (space.spacetype == SPACE_OUTLINER) {
+              SpaceOutliner &outliner = reinterpret_cast<SpaceOutliner &>(space);
+              if (outliner.filter & (1 << 21)) {
+                outliner.filter = eSpaceOutliner_Filter(
+                    (outliner.filter & ~(1 << 21)) | SO_FILTER_NO_POSE_BONES);
+              }
+            }
+          }
+        }
+      }
+    }
+    /* The NPR fork used shader node codes later allocated by official 5.3.
+     * Match stable idnames, not colliding numeric codes, including linked node groups. */
+    FOREACH_NODETREE_BEGIN (bmain, node_tree, id) {
+      for (bNode &node : node_tree->nodes) {
+        if (STREQ(node.idname, "ShaderNodeLightInfo")) {
+          STRNCPY(node.idname, "ShaderNodeNPRLightInfo");
+          node.type_legacy = SH_NODE_NPR_LIGHT_INFO;
+        }
+        else if (STREQ(node.idname, "ShaderNodeNPR_Input")) {
+          node.type_legacy = SH_NODE_NPR_INPUT;
+        }
+        else if (STREQ(node.idname, "ShaderNodeNPR_Output")) {
+          node.type_legacy = SH_NODE_NPR_OUTPUT;
+        }
+        else if (STREQ(node.idname, "ShaderNodeNPR_Refraction")) {
+          node.type_legacy = SH_NODE_NPR_REFRACTION;
+        }
+        else if (STREQ(node.idname, "ShaderNodeNPR_ImageSample")) {
+          node.type_legacy = SH_NODE_NPR_IMAGE_SAMPLE;
+        }
+        else if (STREQ(node.idname, "ShaderNodeInputAOV")) {
+          node.type_legacy = SH_NODE_INPUT_AOV;
+        }
+        else if (STREQ(node.idname, "ShaderNodeRenderTexture")) {
+          node.type_legacy = SH_NODE_RENDER_TEXTURE;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 1)) {
     for (Scene &scene : bmain->scenes) {
       scene.r.mode |= R_SAVE_OUTPUT;
@@ -891,13 +1190,178 @@ void blo_do_versions_502(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
   }
 
   /* Fix the fact that previously, making a linked data local and/or clearing a liboverride would
-   * not properly flag some sub-data like modifiers or constraints as local. */
-  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 43)) {
+   * not properly flag some sub-data like modifiers or constraints as local. The official and NPR
+   * branches both used subversion 43, so run both migrations under a new merged subversion. */
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 45)) {
     for (ID &id : MainAllIDsIterator{*bmain}) {
       if (!ID_IS_LINKED(&id) && !ID_IS_OVERRIDE_LIBRARY(&id)) {
         BKE_lib_override_flag_subdata_local(id);
       }
     }
+    version_replace_outline_control_width_variation(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 46)) {
+    version_npr_image_sample_offset_socket_identifier(bmain);
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 48) ||
+      !DNA_struct_exists(fd->filesdna, "NodeShaderLightInfo"))
+  {
+    FOREACH_NODETREE_BEGIN (bmain, node_tree, id) {
+      for (bNode &node : node_tree->nodes) {
+        if (STREQ(node.idname, "ShaderNodeNPRLightInfo") && !node.storage) {
+          node.storage = MEM_new<NodeShaderLightInfo>(__func__);
+          node.custom1 = 0;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  /* DLSS first shipped on a branch: main's 502.50 files do not contain these
+   * fields, while DLSS 502.49 files already contain user settings. File version
+   * alone cannot distinguish them. Initialize only absent data, once before linking. */
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "float", "dlss5_intensity")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.dlss5_intensity = 1.0f;
+      scene.eevee.dlss5_local_tone_strength = 1.0f;
+      scene.eevee.dlss5_local_structure_strength = 1.0f;
+      scene.eevee.dlss5_skin_structure_strength = -1.0f;
+      scene.eevee.dlss5_mode = SCE_EEVEE_DLSS5_OFF;
+      scene.eevee.dlss5_use_auto_mask = false;
+      scene.eevee.dlss5_ui_correction = false;
+      scene.eevee.dlss5_render_scale = 1;
+    }
+  }
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "dlss5_style")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.dlss5_style = 2;
+    }
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "float", "dlss_sr_render_percentage")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.dlss_sr_viewport_percentage = 80.0f;
+      scene.eevee.dlss_sr_render_percentage = 80.0f;
+    }
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "dlss5_mask_aov[64]")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.dlss_sr_viewport_quality = SCE_EEVEE_DLSS_SR_OFF;
+      scene.eevee.dlss_sr_render_quality = SCE_EEVEE_DLSS_SR_OFF;
+      scene.eevee.dlss5_mask_aov[0] = '\0';
+      scene.eevee.dlss5_mask_invert = false;
+      scene.eevee.dlss5_mask_aov_output = false;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 52) ||
+      !DNA_struct_member_exists(
+          fd->filesdna, "Material", "char", "outline_shell_cull_method"))
+  {
+    for (Material &material : bmain->materials) {
+      material.outline_shell_render_method = MA_OUTLINE_SHELL_DEFERRED;
+      material.outline_shell_cull_method = MA_SURFACE_CULL_FRONT;
+      material.outline_shell_ztest_mode = MA_ZTEST_LESS_EQUAL;
+      material.outline_shell_depth_write = true;
+      material.outline_shell_flag = 0;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 54) ||
+      !DNA_struct_member_exists(
+          fd->filesdna, "Material", "float", "outline_shell_alpha_threshold"))
+  {
+    for (Material &material : bmain->materials) {
+      material.outline_shell_transparency_method = MA_OUTLINE_SHELL_DITHERED;
+      material.outline_shell_alpha_threshold = 0.5f;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 55)) {
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (!STREQ(node.idname, "EeveeFilterGraphNodeFilterMaterial") || !node.storage) {
+          continue;
+        }
+        auto &data = *static_cast<NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+        const float scale = data.resolution_scale;
+        data.resolution_scale = scale <= 0.07f ? 0.0625f :
+                                scale <= 0.14f ? 0.125f :
+                                scale <= 0.30f ? 0.25f :
+                                scale <= 0.75f ? 0.5f :
+                                                 1.0f;
+        data.resolution_basis = 0;
+        data.resolution_input = data.items_num ? data.items[0].identifier : 0;
+        data.resolution_width = data.resolution_height = 256;
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 56)) {
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (STREQ(node.idname, "NodeCombineBundle") && node.storage) {
+          auto &storage = *static_cast<NodeCombineBundle *>(node.storage);
+          for (int i = 0; i < storage.items_num; i++) {
+            storage.items[i].vector_socket_dimensions = 3;
+          }
+        }
+        if (STREQ(node.idname, "NodeSeparateBundle") && node.storage) {
+          auto &storage = *static_cast<NodeSeparateBundle *>(node.storage);
+          for (int i = 0; i < storage.items_num; i++) {
+            storage.items[i].vector_socket_dimensions = 3;
+          }
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 32)) {
+    /* Replace the old selected Result in place so all links keep their original meaning. */
+    static const char *output_names[] = {"Is Outline Shell",
+                                         "Is Shadow Pass",
+                                         "Is Render Texture Capture",
+                                         "Is Probe Capture",
+                                         "Is Image Render",
+                                         "Is Color Bake",
+                                         "Is Viewport",
+                                         "Is Depth Prepass",
+                                         "Is Deferred",
+                                         "Is Forward",
+                                         "Is NPR Evaluation",
+                                         "Is Filter Pass",
+                                         "Is World",
+                                         "Is Vertex Evaluation",
+                                         "Is Fragment Evaluation",
+                                         "Is Volume Evaluation",
+                                         "Is Sphere Probe Capture",
+                                         "Is Planar Probe Capture",
+                                         "Is Irradiance Capture",
+                                         "Is Pre-FX Render",
+                                         "Is Playback",
+                                         "Is Navigating"};
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (!STREQ(node.idname, "ShaderNodeDrawInfo")) {
+          continue;
+        }
+        for (bNodeSocket &socket : node.outputs) {
+          if (STREQ(socket.identifier, "Result")) {
+            const int query = (node.custom1 >= 0 && node.custom1 <= SHD_DRAW_INFO_NAVIGATING) ?
+                                  node.custom1 :
+                                  SHD_DRAW_INFO_OUTLINE_SHELL;
+            version_node_socket_identifier_set(socket, output_names[query]);
+            STRNCPY_UTF8(socket.name, output_names[query]);
+          }
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   /**

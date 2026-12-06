@@ -52,11 +52,13 @@ struct RuntimeNodeEnumItems;
 
 struct AnimData;
 struct Collection;
+struct CurveMapping;
 struct GeometryNodeAssetTraits;
 struct ID;
 struct Image;
 struct ImBuf;
 struct Material;
+struct PackedFile;
 struct PreviewImage;
 struct Tex;
 struct bGPdata;
@@ -280,6 +282,8 @@ enum eNodeTree_Type : int {
   NTREE_COMPOSIT = 1,
   NTREE_TEXTURE = 2,
   NTREE_GEOMETRY = 3,
+  NTREE_EEVEE_FILTER_GRAPH = 4,
+  NTREE_NPR_LINE = 5,
 };
 
 /** #NodeTree.flag */
@@ -503,6 +507,23 @@ enum eNodeVectorTransform_Space : short {
   SHD_VECT_TRANSFORM_SPACE_LIGHT = 3,
 };
 
+enum {
+  SHD_BASIS_TRANSFORM_DIRECTION_TO = 0,
+  SHD_BASIS_TRANSFORM_DIRECTION_FROM = 1,
+};
+
+enum {
+  SHD_BASIS_TRANSFORM_INPUT_XYZ = 0,
+  SHD_BASIS_TRANSFORM_INPUT_XY = 1,
+  SHD_BASIS_TRANSFORM_INPUT_XZ = 2,
+  SHD_BASIS_TRANSFORM_INPUT_YZ = 3,
+};
+
+enum {
+  SHD_BASIS_TRANSFORM_FALLBACK_PASS_THROUGH = 0,
+  SHD_BASIS_TRANSFORM_FALLBACK_ZERO = 1,
+};
+
 /** #NodeShaderAttribute.type */
 enum eNodeShader_AttributeType : short {
   SHD_ATTRIBUTE_GEOMETRY = 0,
@@ -650,6 +671,19 @@ enum eNodeImage_Extension : short {
   SHD_IMAGE_EXTENSION_EXTEND = 1,
   SHD_IMAGE_EXTENSION_CLIP = 2,
   SHD_IMAGE_EXTENSION_MIRROR = 3,
+};
+
+/* Image to Closure texture interpretation. */
+enum {
+  IMA_IMAGE_TO_CLOSURE_TEXTURE_2D = 0,
+  IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP = 1,
+  IMA_IMAGE_TO_CLOSURE_TEXTURE_CUBE_STRIP = 2,
+};
+
+/* Image to Closure 3D LUT strip size mode. */
+enum {
+  IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO = 0,
+  IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL = 1,
 };
 
 /* image texture */
@@ -827,6 +861,122 @@ enum NodeBooleanMathOperation {
 enum NodeShaderMixMode : int8_t {
   NODE_MIX_MODE_UNIFORM = 0,
   NODE_MIX_MODE_NON_UNIFORM = 1,
+};
+
+enum NodeShaderImageSampleOffsetType {
+  SHD_IMG_SAMPLE_OFFSET_VIEW = 0,
+  SHD_IMG_SAMPLE_OFFSET_PIXEL = 1,
+  SHD_IMG_SAMPLE_OFFSET_UV = 2,
+};
+
+enum NodeShaderCurvatureRadiusType {
+  SHD_CURVATURE_RADIUS_PIXEL = 0,
+  SHD_CURVATURE_RADIUS_VIEW = 1,
+};
+
+enum NodeShaderSceneSource {
+  SHD_SCENE_SOURCE_COLOR = 0,
+  SHD_SCENE_SOURCE_DEPTH = 1,
+  SHD_SCENE_SOURCE_NORMAL = 2,
+  SHD_SCENE_SOURCE_SHADOW = 3,
+  SHD_SCENE_SOURCE_POSITION = 4,
+};
+
+enum NodeShaderInfoShadowMode {
+  SHD_SHADER_INFO_SHADOW_STABLE = 0,
+  SHD_SHADER_INFO_SHADOW_TEMPORAL = 1,
+  SHD_SHADER_INFO_SHADOW_SOFT_FILTERED = 2,
+  SHD_SHADER_INFO_SHADOW_HARD = 3,
+  SHD_SHADER_INFO_SHADOW_PCF = 4,
+  SHD_SHADER_INFO_SHADOW_PCSS = 5,
+  SHD_SHADER_INFO_SHADOW_VSM = 6,
+  SHD_SHADER_INFO_SHADOW_VSSM = 7,
+  SHD_SHADER_INFO_SHADOW_MSM = 8,
+  SHD_SHADER_INFO_SHADOW_CHS = 9,
+};
+
+enum NodeShaderInfoFlag {
+  SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW = 1 << 0,
+};
+
+enum NodePrincipledNPRDiffuseMapping {
+  SHD_PRINCIPLED_NPR_DIFFUSE_SIMPLE = 0,
+  SHD_PRINCIPLED_NPR_DIFFUSE_RAMP = 1,
+  SHD_PRINCIPLED_NPR_DIFFUSE_DRIVEN_RAMP = 2,
+};
+
+enum NodePrincipledNPRSpecularMapping {
+  SHD_PRINCIPLED_NPR_SPECULAR_SIMPLE = 0,
+  SHD_PRINCIPLED_NPR_SPECULAR_RAMP = 1,
+};
+
+enum NodePrincipledNPRCoordinateRange {
+  SHD_PRINCIPLED_NPR_RANGE_FRONT = 0,
+  SHD_PRINCIPLED_NPR_RANGE_FULL = 1,
+};
+
+enum NodePrincipledNPRColorApplication {
+  SHD_PRINCIPLED_NPR_COLOR_MULTIPLY = 0,
+  SHD_PRINCIPLED_NPR_COLOR_REPLACE = 1,
+};
+
+enum NodePrincipledNPRMappingStage {
+  SHD_PRINCIPLED_NPR_MAPPING_PER_LIGHT = 0,
+  SHD_PRINCIPLED_NPR_MAPPING_COMBINED = 1,
+  SHD_PRINCIPLED_NPR_MAPPING_TOTAL_LIGHTING = 2,
+  SHD_PRINCIPLED_NPR_MAPPING_MAX_LIGHTING = 3,
+};
+
+enum NodePrincipledNPRDrivenInterpolation {
+  SHD_PRINCIPLED_NPR_INTERP_CONSTANT = 0,
+  SHD_PRINCIPLED_NPR_INTERP_LINEAR = 1,
+  SHD_PRINCIPLED_NPR_INTERP_EASE = 2,
+};
+
+enum NodePrincipledNPRShadowMode {
+  SHD_PRINCIPLED_NPR_SHADOW_NONE = 0,
+  SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY = 1,
+  SHD_PRINCIPLED_NPR_SHADOW_ALL = 2,
+  SHD_PRINCIPLED_NPR_SHADOW_SELF_ONLY = 3,
+};
+
+enum NodePrincipledNPRLightCombine {
+  SHD_PRINCIPLED_NPR_LIGHT_ADD = 0,
+  SHD_PRINCIPLED_NPR_LIGHT_STRONGEST = 1,
+};
+
+enum NodePrincipledNPRRimMode {
+  SHD_PRINCIPLED_NPR_RIM_FRESNEL = 0,
+  SHD_PRINCIPLED_NPR_RIM_DEPTH = 1,
+};
+
+enum NodePrincipledNPRHighlightLightShape {
+  SHD_PRINCIPLED_NPR_HIGHLIGHT_INTEGRATED = 0,
+  SHD_PRINCIPLED_NPR_HIGHLIGHT_DIRECTION = 1,
+};
+
+#define SHD_PRINCIPLED_NPR_LIGHTGROUP_MAX 9999
+#define SHD_PRINCIPLED_NPR_MAX_RAMP_POINTS 32
+
+enum NodeParallaxMode {
+  SHD_PARALLAX_PLANE_OFFSET = 0,
+  SHD_PARALLAX_STEEP = 1,
+  SHD_PARALLAX_OCCLUSION = 2,
+  SHD_PARALLAX_RELIEF = 3,
+  SHD_PARALLAX_SECANT_RELIEF = 4,
+};
+
+/** #bNode.custom1 of the Tessellation Control node. */
+enum NodeShaderTessellationMode {
+  SHD_TESSELLATION_FIXED = 0,
+  SHD_TESSELLATION_DISTANCE = 1,
+  SHD_TESSELLATION_SCREEN_EDGE = 2,
+};
+
+/** #bNode.custom2 of the Tessellation Control node. */
+enum NodeShaderTessellationNormal {
+  SHD_TESSELLATION_NORMAL_BUMP = 0,
+  SHD_TESSELLATION_NORMAL_GEOMETRY = 1,
 };
 
 enum NodeCompareMode : int8_t {
@@ -1167,6 +1317,173 @@ enum NodeShaderOutputTarget {
   SHD_OUTPUT_ALL = 0,
   SHD_OUTPUT_EEVEE = 1,
   SHD_OUTPUT_CYCLES = 2,
+};
+
+/* Water ripples node mode. */
+enum {
+  NODE_WATER_RIPPLES_DROPS = 0,
+  NODE_WATER_RIPPLES_RIPPLES = 1,
+  NODE_WATER_RIPPLES_FLOW = 2,
+  NODE_WATER_RIPPLES_CAUSTIC = 3,
+};
+
+/* Hexagon node coords. */
+enum {
+  SHD_HEXAGON_COORDS_XY = 0,
+  SHD_HEXAGON_COORDS_HEX = 1,
+};
+
+/* Hexagon node value mode. */
+enum {
+  SHD_HEXAGON_VALUE_HEX = 0,
+  SHD_HEXAGON_VALUE_SDF = 1,
+  SHD_HEXAGON_VALUE_DOT = 2,
+};
+
+enum NodeSdfPrimitiveMode {
+  SHD_SDF_2D_CIRCLE = 0,
+  SHD_SDF_2D_RECTANGLE = 1,
+  SHD_SDF_2D_RHOMBUS = 2,
+  SHD_SDF_2D_TRIANGLE = 3,
+  SHD_SDF_2D_LINE = 4,
+  SHD_SDF_2D_STAR = 5,
+  SHD_SDF_2D_HEXAGON = 6,
+  SHD_SDF_3D_SPHERE = 7,
+  SHD_SDF_3D_BOX = 8,
+  SHD_SDF_3D_TORUS = 9,
+  SHD_SDF_3D_CONE = 10,
+  SHD_SDF_3D_POINT_CYLINDER = 11,
+  SHD_SDF_3D_CAPSULE = 12,
+  SHD_SDF_3D_OCTAHEDRON = 13,
+  SHD_SDF_3D_HEX_PRISM = 14,
+  SHD_SDF_2D_PIE = 15,
+  SHD_SDF_2D_ARC = 16,
+  SHD_SDF_2D_BEZIER = 17,
+  SHD_SDF_2D_UNEVEN_CAPSULE = 18,
+  SHD_SDF_2D_POINT_TRIANGLE = 19,
+  SHD_SDF_2D_TRAPEZOID = 20,
+  SHD_SDF_2D_VESICA = 21,
+  SHD_SDF_2D_CROSS = 22,
+  SHD_SDF_2D_ROUNDX = 23,
+  SHD_SDF_2D_HORSESHOE = 24,
+  SHD_SDF_2D_PARABOLA = 25,
+  SHD_SDF_2D_ELLIPSE = 26,
+  SHD_SDF_2D_ISOSCELES = 27,
+  SHD_SDF_2D_ROUND_JOINT = 28,
+  SHD_SDF_2D_FLAT_JOINT = 29,
+  SHD_SDF_2D_PENTAGON = 30,
+  SHD_SDF_2D_PARABOLA_SEGMENT = 31,
+  SHD_SDF_2D_MOON = 32,
+  SHD_SDF_2D_QUAD = 33,
+  SHD_SDF_3D_PLANE = 34,
+  SHD_SDF_3D_SOLID_ANGLE = 35,
+  SHD_SDF_3D_PYRAMID = 36,
+  SHD_SDF_3D_POINT_CONE = 37,
+  SHD_SDF_2D_HEART = 38,
+  SHD_SDF_3D_CYLINDER = 39,
+  SHD_SDF_3D_HEX_PRISM_INCIRCLE = 40,
+  SHD_SDF_2D_CORNER = 41,
+  SHD_SDF_3D_CIRCLE = 42,
+  SHD_SDF_3D_DISC = 43,
+};
+
+enum NodeSdfOpOperation {
+  SHD_SDF_OP_DILATE = 0,
+  SHD_SDF_OP_ONION = 1,
+  SHD_SDF_OP_BLEND = 2,
+  SHD_SDF_OP_ANNULAR = 3,
+  SHD_SDF_OP_FLATTEN = 4,
+  SHD_SDF_OP_INVERT = 5,
+  SHD_SDF_OP_PIPE = 6,
+  SHD_SDF_OP_ENGRAVE = 7,
+  SHD_SDF_OP_GROOVE = 8,
+  SHD_SDF_OP_TONGUE = 9,
+  SHD_SDF_OP_UNION = 10,
+  SHD_SDF_OP_INTERSECT = 11,
+  SHD_SDF_OP_DIFF = 12,
+  SHD_SDF_OP_UNION_SMOOTH = 13,
+  SHD_SDF_OP_INTERSECT_SMOOTH = 14,
+  SHD_SDF_OP_DIFF_SMOOTH = 15,
+  SHD_SDF_OP_UNION_CHAMFER = 16,
+  SHD_SDF_OP_INTERSECT_CHAMFER = 17,
+  SHD_SDF_OP_DIFF_CHAMFER = 18,
+  SHD_SDF_OP_UNION_ROUND = 19,
+  SHD_SDF_OP_INTERSECT_ROUND = 20,
+  SHD_SDF_OP_DIFF_ROUND = 21,
+  SHD_SDF_OP_UNION_COLUMNS = 22,
+  SHD_SDF_OP_INTERSECT_COLUMNS = 23,
+  SHD_SDF_OP_DIFF_COLUMNS = 24,
+  SHD_SDF_OP_UNION_STAIRS = 25,
+  SHD_SDF_OP_INTERSECT_STAIRS = 26,
+  SHD_SDF_OP_DIFF_STAIRS = 27,
+  SHD_SDF_OP_MASK = 28,
+  SHD_SDF_OP_DIVIDE = 29,
+  SHD_SDF_OP_EXCLUSION = 30,
+  SHD_SDF_OP_PULSE = 31,
+};
+
+enum NodeSdfVectorOpOperation {
+  SHD_SDF_VEC_OP_EXTRUDE = 0,
+  SHD_SDF_VEC_OP_REPEAT_INF = 1,
+  SHD_SDF_VEC_OP_REPEAT_FINITE = 2,
+  SHD_SDF_VEC_OP_TWIST = 3,
+  SHD_SDF_VEC_OP_BEND = 4,
+  SHD_SDF_VEC_OP_SWIZZLE = 5,
+  SHD_SDF_VEC_OP_ROTATE = 6,
+  SHD_SDF_VEC_OP_REFLECT = 7,
+  SHD_SDF_VEC_OP_MIRROR = 8,
+  SHD_SDF_VEC_OP_POLAR = 9,
+  SHD_SDF_VEC_OP_MAP_UV = 10,
+  SHD_SDF_VEC_OP_MAP_11 = 11,
+  SHD_SDF_VEC_OP_ROTATE_UV = 12,
+  SHD_SDF_VEC_OP_RND_UV = 13,
+  SHD_SDF_VEC_OP_OCTANT = 14,
+  SHD_SDF_VEC_OP_TILESET = 15,
+  SHD_SDF_VEC_OP_SPIN = 16,
+  SHD_SDF_VEC_OP_GRID = 17,
+  SHD_SDF_VEC_OP_RND_UV_FLIP = 18,
+  SHD_SDF_VEC_OP_SCALE_UV = 19,
+  SHD_SDF_VEC_OP_SWIRL = 20,
+  SHD_SDF_VEC_OP_RADIAL_SHEAR = 21,
+  SHD_SDF_VEC_OP_PINCH_INFLATE = 22,
+  SHD_SDF_VEC_OP_REPEAT_INF_MIRROR = 23,
+  SHD_SDF_VEC_OP_MAP_05 = 24,
+};
+
+enum NodeSdfAxis {
+  SHD_SDF_AXIS_XYZ = 0,
+  SHD_SDF_AXIS_XZY = 1,
+  SHD_SDF_AXIS_YXZ = 2,
+  SHD_SDF_AXIS_YZX = 3,
+  SHD_SDF_AXIS_ZXY = 4,
+  SHD_SDF_AXIS_ZYX = 5,
+};
+
+enum NodeGLSLFunctionSourceMode {
+  SHD_GLSL_FUNCTION_SOURCE_INTERNAL = 0,
+  SHD_GLSL_FUNCTION_SOURCE_EXTERNAL = 1,
+};
+
+enum NodeGLSLFunctionParseStatus {
+  SHD_GLSL_FUNCTION_PARSE_DIRTY = 0,
+  SHD_GLSL_FUNCTION_PARSE_READY = 1,
+  SHD_GLSL_FUNCTION_PARSE_ERROR = 2,
+};
+
+enum NodeGLSLFunctionFlag {
+  SHD_GLSL_FUNCTION_CODE_MODE = 1 << 0,
+  SHD_GLSL_FUNCTION_EDIT_FUNCTION = 1 << 1,
+};
+
+enum NodeGLSLFunctionDefineType {
+  SHD_GLSL_FUNCTION_DEFINE_BOOL = 0,
+  SHD_GLSL_FUNCTION_DEFINE_INT = 1,
+};
+
+enum NodeFilterMaskMode {
+  SHD_FILTER_MASK_SINGLE_OBJECT = 0,
+  SHD_FILTER_MASK_OBJECT_LIST = 1,
+  SHD_FILTER_MASK_COLLECTION = 2,
 };
 
 /* Geometry Nodes */
@@ -2400,7 +2717,9 @@ struct NodeCompositorFileOutputItem {
   /* Apply the render part of the display transform when saving non-linear images. Unused if
    * override_node_format is false or the node is saving multi-layer images. */
   char save_as_render = 0;
-  char _pad[7] = {};
+  /* Override the color space of this layer in multi-layer EXR override mode. */
+  char override_color_space = 0;
+  char _pad[6] = {};
   /* The unique name of the item. It is used as the file name when saving individual files and used
    * as the layer name when saving multi-layer images. */
   char *name = nullptr;
@@ -2606,6 +2925,35 @@ struct NodeConvertColorSpace {
   char to_interop_id[64] = "";
 };
 
+struct NodeCompositorLUT {
+  DNA_DEFINE_CXX_METHODS(NodeCompositorLUT)
+
+  char filepath[1024] = "";
+  char input_color_space[64] = "sRGB";
+  char output_color_space[64] = "sRGB";
+  PackedFile *packed_file = nullptr;
+  char packed_hash[40] = "";
+  char file_info[128] = "";
+  int preset = 0;
+  int interpolation = 0;
+  int direction = 0;
+  int reload_version = 0;
+  int output_matches_input = 1;
+  int image_flags = 0;
+};
+
+enum {
+  CMP_NODE_LUT_SRGB = 0,
+  CMP_NODE_LUT_LINEAR = 1,
+  CMP_NODE_LUT_CUSTOM = 2,
+  CMP_NODE_LUT_RAW = 3,
+};
+
+enum {
+  CMP_NODE_LUT_IMAGE_FLIP_Y = 1 << 0,
+  CMP_NODE_LUT_IMAGE_FLIP_GREEN = 1 << 1,
+};
+
 struct NodeConvertToDisplay {
   DNA_DEFINE_CXX_METHODS(NodeConvertToDisplay)
 
@@ -2670,6 +3018,19 @@ struct NodeTexImage {
   char _pad[4] = {};
 };
 
+struct NodeShaderImageToClosure {
+  DNA_DEFINE_CXX_METHODS(NodeShaderImageToClosure)
+
+  int texture_type = IMA_IMAGE_TO_CLOSURE_TEXTURE_2D;
+  int texture_size_mode = IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO;
+  int interpolation = SHD_INTERP_LINEAR;
+  int extension = SHD_IMAGE_EXTENSION_REPEAT;
+  int texture_width = 16;
+  int texture_height = 16;
+  int texture_depth = 16;
+  char _pad[4] = {};
+};
+
 struct NodeTexChecker {
   DNA_DEFINE_CXX_METHODS(NodeTexChecker)
 
@@ -2693,6 +3054,28 @@ struct NodeTexEnvironment {
   int projection = 0;
   int interpolation = 0;
   char _pad[4] = {};
+};
+
+struct NodeSdfPrimitive {
+  DNA_DEFINE_CXX_METHODS(NodeSdfPrimitive)
+
+  NodeTexBase base;
+  int mode = SHD_SDF_3D_SPHERE;
+  int invert = 0;
+};
+
+struct NodeSdfOp {
+  DNA_DEFINE_CXX_METHODS(NodeSdfOp)
+
+  int operation = SHD_SDF_OP_UNION;
+  int invert = 0;
+};
+
+struct NodeSdfVectorOp {
+  DNA_DEFINE_CXX_METHODS(NodeSdfVectorOp)
+
+  int operation = SHD_SDF_VEC_OP_GRID;
+  int axis = SHD_SDF_AXIS_XYZ;
 };
 
 struct NodeTexGabor {
@@ -2759,6 +3142,39 @@ struct NodeTexMagic {
   char _pad[4] = {};
 };
 
+struct NodeFilterMaskItem {
+  struct Object *object = nullptr;
+};
+
+struct NodeFilterMask {
+  DNA_DEFINE_CXX_METHODS(NodeFilterMask)
+
+  NodeFilterMaskItem *items = nullptr;
+  int items_num = 0;
+  int active_index = 0;
+};
+
+struct NodeShaderLightInfoBinding {
+  NodeShaderLightInfoBinding *next = nullptr, *prev = nullptr;
+  char parameter_identifier[32] = "";
+  char name[64] = "";
+  int socket_identifier = 0;
+  int parameter_type = 1;
+  int available = 0;
+  int _pad = 0;
+};
+
+struct NodeShaderLightInfo {
+  char parameter_name[64] = "";
+  int parameter_type = 1;
+  int _pad = 0;
+  ListBaseT<NodeShaderLightInfoBinding> bindings = {nullptr, nullptr};
+  /* Weak ID link used to distinguish a rename from switching to another Light data-block. */
+  struct Light *source_light = nullptr;
+  int next_socket_identifier = 0;
+  int has_legacy_layout = 0;
+};
+
 struct NodeShaderAttribute {
   DNA_DEFINE_CXX_METHODS(NodeShaderAttribute)
 
@@ -2780,6 +3196,60 @@ struct NodeShaderPrincipled {
 
   char use_subsurface_auto_radius = 0;
   char _pad[3] = {};
+};
+
+/** V2 slots never move. RNA animation paths use the persistent identifier, never a sorted index.
+ */
+struct NodePrincipledNPRRampPoint {
+  DNA_DEFINE_CXX_METHODS(NodePrincipledNPRRampPoint)
+
+  float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float position = 0.0f;
+  float offset = 0.0f;
+  float softness = 1.0f;
+  int identifier = -1;
+  int enabled = 0;
+  int initialized = 0;
+};
+
+struct NodeShaderPrincipledNPR {
+  DNA_DEFINE_CXX_METHODS(NodeShaderPrincipledNPR)
+
+  ColorBand diffuse_ramp;
+  ColorBand specular_ramp;
+
+  int lightgroup_id = 0;
+  int8_t diffuse_mapping = SHD_PRINCIPLED_NPR_DIFFUSE_SIMPLE;
+  int8_t specular_mapping = SHD_PRINCIPLED_NPR_SPECULAR_SIMPLE;
+  int8_t coordinate_range = SHD_PRINCIPLED_NPR_RANGE_FRONT;
+  int8_t color_application = SHD_PRINCIPLED_NPR_COLOR_MULTIPLY;
+  int8_t mapping_stage = SHD_PRINCIPLED_NPR_MAPPING_PER_LIGHT;
+  int8_t light_combine = SHD_PRINCIPLED_NPR_LIGHT_STRONGEST;
+  int8_t shadow_mode = SHD_PRINCIPLED_NPR_SHADOW_ALL;
+  int8_t driven_interpolation = SHD_PRINCIPLED_NPR_INTERP_LINEAR;
+  int8_t driven_stop_count = 2;
+  char _pad[3] = {};
+
+  /** Zero only occurs in files written before the explicit model version existed. */
+  int model_version = 0;
+  int shadow_quality = SHD_SHADER_INFO_SHADOW_TEMPORAL;
+  int shadow_samples = 8;
+  int use_all_lights = 1;
+  int mapping_interpolation = SHD_PRINCIPLED_NPR_INTERP_EASE;
+  int ramp_point_count = 2;
+  int ramp_initialized_count = 2;
+  int next_point_identifier = 0;
+  int active_point_identifier = -1;
+  int driven_initialized_count = 2;
+  /* Keep a literal array size for makesdna. Matches SHD_PRINCIPLED_NPR_MAX_RAMP_POINTS. */
+  NodePrincipledNPRRampPoint ramp_points[32];
+  /** 0: original V2 bias; 1: per-light energy response; 2: unified sum/max lighting. */
+  int energy_response_version = 0;
+  int rim_mode = 0;
+  /** Missing in saved V2 files: retain their integrated emitter response. */
+  int highlight_light_shape = SHD_PRINCIPLED_NPR_HIGHLIGHT_INTEGRATED;
+  /** Zero preserves shadowed highlights in existing files. */
+  int highlight_ignore_shadow = 0;
 };
 
 struct NodeShaderHairPrincipled {
@@ -2909,6 +3379,71 @@ struct NodeShaderScript {
   char *bytecode = nullptr;
 };
 
+struct NodeShaderScriptExpressionVariable {
+  char *name = nullptr;
+  /** #eNodeSocketDatatype. */
+  short socket_type = 0;
+  /** Zero preserves the legacy three-dimensional vector. */
+  char vector_dimensions = 0;
+  char separate_alpha = 0;
+  /** Generated unique identifier for sockets which stays stable when names or order change. */
+  int identifier = 0;
+};
+
+struct NodeShaderScriptExpression {
+  DNA_DEFINE_CXX_METHODS(NodeShaderScriptExpression)
+
+  char expression[512] = "";
+  NodeShaderScriptExpressionVariable *variables = nullptr;
+  /** #eNodeSocketDatatype. */
+  short output_socket_type = SOCK_FLOAT;
+  /** Zero preserves the legacy three-dimensional vector. */
+  short output_vector_dimensions = 0;
+  int variables_num = 0;
+  int active_variable_index = 0;
+  int next_identifier = 0;
+  int _pad2 = 0;
+  int _pad3 = 0;
+
+#ifdef __cplusplus
+  Span<NodeShaderScriptExpressionVariable> variables_span() const;
+  MutableSpan<NodeShaderScriptExpressionVariable> variables_span();
+#endif
+};
+
+struct NodeShaderGLSLDefineValue {
+  DNA_DEFINE_CXX_METHODS(NodeShaderGLSLDefineValue)
+
+  char name[64] = "";
+  /** #NodeGLSLFunctionDefineType. */
+  int type = SHD_GLSL_FUNCTION_DEFINE_BOOL;
+  int value = 0;
+};
+
+struct NodeShaderGLSLFunction {
+  DNA_DEFINE_CXX_METHODS(NodeShaderGLSLFunction)
+
+  int source_mode = SHD_GLSL_FUNCTION_SOURCE_INTERNAL;
+  int parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  int flags = 0;
+  int signature_hash = 0;
+  int meta_hash = 0;
+  int sampler_interpolation = SHD_INTERP_LINEAR;
+  int sampler_extension = SHD_IMAGE_EXTENSION_REPEAT;
+
+  char function_name[64] = "";
+  char edit_function_name[64] = "";
+  char filepath[/*FILE_MAX*/ 1024] = "";
+  int define_values_num = 0;
+  unsigned int edit_source_session_uid = 0;
+  int _pad = 0;
+  uint64_t edit_source_hash = 0;
+  char *packed_source = nullptr;
+  char *edit_source = nullptr;
+  NodeShaderGLSLDefineValue *define_values = nullptr;
+  void *_pad2 = nullptr;
+};
+
 struct NodeShaderTangent {
   DNA_DEFINE_CXX_METHODS(NodeShaderTangent)
 
@@ -2927,11 +3462,51 @@ struct NodeShaderNormalMap {
   char _pad[6];
 };
 
+struct NodeShaderWorldToTangent {
+  DNA_DEFINE_CXX_METHODS(NodeShaderWorldToTangent)
+
+  char uv_map[/*MAX_CUSTOMDATA_LAYER_NAME_NO_PREFIX*/ 64] = "";
+};
+
+struct NodeShaderParallax {
+  DNA_DEFINE_CXX_METHODS(NodeShaderParallax)
+
+  int use_shadow = 0;
+  char uv_map[/*MAX_CUSTOMDATA_LAYER_NAME_NO_PREFIX*/ 64] = "";
+};
+
+struct NodeShaderBasisTransform {
+  DNA_DEFINE_CXX_METHODS(NodeShaderBasisTransform)
+
+  int vector_type = SHD_VECT_TRANSFORM_TYPE_VECTOR;
+  int direction = SHD_BASIS_TRANSFORM_DIRECTION_TO;
+  int basis_input = SHD_BASIS_TRANSFORM_INPUT_XYZ;
+  int fallback = SHD_BASIS_TRANSFORM_FALLBACK_PASS_THROUGH;
+  int orthonormalize = 1;
+};
+
+struct NodeShaderShaderInfo {
+  DNA_DEFINE_CXX_METHODS(NodeShaderShaderInfo)
+
+  int lightgroup_id = 0;
+  int flag = 0;
+};
+
 struct NodeRadialTiling {
   DNA_DEFINE_CXX_METHODS(NodeRadialTiling)
 
   uint8_t normalize = 0;
   char _pad[7] = {};
+};
+
+struct NodeTexHexagon {
+  DNA_DEFINE_CXX_METHODS(NodeTexHexagon)
+
+  NodeTexBase base;
+  int coord_mode = 0;
+  int value_mode = 0;
+  int direction = 0;
+  int use_clamp = 0;
 };
 
 struct NodeShaderUVMap {
@@ -2954,10 +3529,100 @@ struct NodeShaderTexIES {
   char filepath[/*FILE_MAX*/ 1024] = "";
 };
 
+/** Draw Info query values are also used by gpu_shader_material_draw_info.glsl. */
+enum NodeShaderDrawInfoQuery {
+  SHD_DRAW_INFO_OUTLINE_SHELL = 0,
+  SHD_DRAW_INFO_SHADOW_PASS = 1,
+  SHD_DRAW_INFO_RENDER_TEXTURE_CAPTURE = 2,
+  SHD_DRAW_INFO_PROBE_CAPTURE = 3,
+  SHD_DRAW_INFO_IMAGE_RENDER = 4,
+  SHD_DRAW_INFO_COLOR_BAKE = 5,
+  SHD_DRAW_INFO_VIEWPORT = 6,
+  SHD_DRAW_INFO_DEPTH_PREPASS = 7,
+  SHD_DRAW_INFO_DEFERRED = 8,
+  SHD_DRAW_INFO_FORWARD = 9,
+  SHD_DRAW_INFO_NPR_EVALUATION = 10,
+  SHD_DRAW_INFO_FILTER_PASS = 11,
+  SHD_DRAW_INFO_WORLD = 12,
+  SHD_DRAW_INFO_VERTEX_EVALUATION = 13,
+  SHD_DRAW_INFO_FRAGMENT_EVALUATION = 14,
+  SHD_DRAW_INFO_VOLUME_EVALUATION = 15,
+  SHD_DRAW_INFO_SPHERE_PROBE_CAPTURE = 16,
+  SHD_DRAW_INFO_PLANAR_PROBE_CAPTURE = 17,
+  SHD_DRAW_INFO_IRRADIANCE_CAPTURE = 18,
+  SHD_DRAW_INFO_PRE_FX_RENDER = 19,
+  SHD_DRAW_INFO_PLAYBACK = 20,
+  SHD_DRAW_INFO_NAVIGATING = 21,
+};
+
 struct NodeShaderOutputAOV {
   DNA_DEFINE_CXX_METHODS(NodeShaderOutputAOV)
 
   char name[/*MAX_NAME*/ 64] = "";
+};
+
+struct NodeEeveeFilterGraphSocketItem {
+  char *name = nullptr;
+  int identifier = 0;
+  int _pad = 0;
+};
+
+struct NodeShaderFilterGraphInput {
+  DNA_DEFINE_CXX_METHODS(NodeShaderFilterGraphInput)
+
+  NodeEeveeFilterGraphSocketItem *items = nullptr;
+  int items_num = 0;
+  int active_index = 0;
+  int next_identifier = 0;
+  int _pad = 0;
+};
+
+struct NodeShaderFilterOutput {
+  DNA_DEFINE_CXX_METHODS(NodeShaderFilterOutput)
+
+  NodeEeveeFilterGraphSocketItem *items = nullptr;
+  int items_num = 0;
+  int active_index = 0;
+  int next_identifier = 0;
+  int _pad = 0;
+};
+
+struct NodeEeveeFilterGraphFilterMaterial {
+  DNA_DEFINE_CXX_METHODS(NodeEeveeFilterGraphFilterMaterial)
+
+  NodeEeveeFilterGraphSocketItem *items = nullptr;
+  int items_num = 0;
+  int active_index = 0;
+  int next_identifier = 0;
+  float resolution_scale = 1.0f;
+  int resolution_basis = 0; /* 0: stage, 1: input, 2: fixed pixels. */
+  int resolution_input = 0; /* Stable socket item identifier, not its list index. */
+  int resolution_width = 256;
+  int resolution_height = 256;
+};
+
+struct NodeEeveeFilterGraphAOVInput {
+  char name[64] = "";
+};
+
+struct NodeShaderPortal {
+  DNA_DEFINE_CXX_METHODS(NodeShaderPortal)
+
+  char name[/*MAX_NAME*/ 64] = "";
+  int data_type = SOCK_FLOAT;
+};
+
+enum NodeShaderDerivativeOperation {
+  NODE_SHADER_DERIVATIVE_DDX = 0,
+  NODE_SHADER_DERIVATIVE_DDY = 1,
+  NODE_SHADER_DERIVATIVE_DDXY = 2,
+};
+
+struct NodeShaderDerivative {
+  DNA_DEFINE_CXX_METHODS(NodeShaderDerivative)
+
+  int operation = NODE_SHADER_DERIVATIVE_DDX;
+  int data_type = SOCK_FLOAT;
 };
 
 struct NodeSunBeams {
@@ -3365,6 +4030,11 @@ struct NodeGeometryRaycast {
   int8_t data_type = 0;
 };
 
+enum NodeShaderRaycastMode : int16_t {
+  SHD_RAYCAST_SCREEN = 0,
+  SHD_RAYCAST_HARDWARE = 1,
+};
+
 struct NodeShaderRaycast {
   DNA_DEFINE_CXX_METHODS(NodeShaderRaycast)
 
@@ -3575,6 +4245,41 @@ struct NodeGeometryRepeatOutput {
 #ifdef __cplusplus
   Span<NodeRepeatItem> items_span() const;
   MutableSpan<NodeRepeatItem> items_span();
+#endif
+};
+
+struct NodeShaderForeachLightItem {
+  char *name = nullptr;
+  /** #eNodeSocketDatatype. */
+  short socket_type = 0;
+  char _pad[2] = {};
+  /**
+   * Generated unique identifier for sockets which stays the same even when the item order or
+   * names change.
+   */
+  int identifier = 0;
+};
+
+struct NodeShaderForeachLightInput {
+  DNA_DEFINE_CXX_METHODS(NodeShaderForeachLightInput)
+
+  /** bNode.identifier of the corresponding output node. */
+  int32_t output_node_id = 0;
+};
+
+struct NodeShaderForeachLightOutput {
+  DNA_DEFINE_CXX_METHODS(NodeShaderForeachLightOutput)
+
+  NodeShaderForeachLightItem *items = nullptr;
+  int items_num = 0;
+  int active_index = 0;
+  /** Identifier to give to the next foreach-light item. */
+  int next_identifier = 0;
+  int _pad = {};
+
+#ifdef __cplusplus
+  Span<NodeShaderForeachLightItem> items_span() const;
+  MutableSpan<NodeShaderForeachLightItem> items_span();
 #endif
 };
 
@@ -3966,7 +4671,8 @@ struct NodeCombineBundleItem {
   int identifier = 0;
   eNodeSocketDatatype socket_type = {};
   NodeSocketInterfaceStructureType structure_type = NodeSocketInterfaceStructureType::Auto;
-  char _pad[1] = {};
+  /** Zero is the legacy three-dimensional vector. */
+  int8_t vector_socket_dimensions = 0;
 };
 
 struct NodeCombineBundle {
@@ -3985,7 +4691,8 @@ struct NodeSeparateBundleItem {
   int identifier = 0;
   eNodeSocketDatatype socket_type = {};
   NodeSocketInterfaceStructureType structure_type = NodeSocketInterfaceStructureType::Auto;
-  char _pad[1] = {};
+  /** Zero is the legacy three-dimensional vector. */
+  int8_t vector_socket_dimensions = 0;
 };
 
 struct NodeSeparateBundle {
@@ -4026,6 +4733,27 @@ struct NodeGetBundleItem {
   eNodeSocketDatatype socket_type = {};
   NodeSocketInterfaceStructureType structure_type = NodeSocketInterfaceStructureType::Auto;
   char _pad = {};
+};
+
+/** Settings not represented by sockets in a scene-level geometry line graph. */
+struct NodeNPRLine {
+  /** Native Brush Closure pairing; unused by legacy brush nodes. */
+  int output_node_id = 0;
+  int _pad = 0;
+  int mode = 0;
+  int enabled = 1;
+  int item_count = 1;
+  int exclude_count = 1;
+  int material_count = 1;
+  int visible_overrides = 0;
+  int hidden_overrides = 0;
+  int curve_flags = 0;
+  int uv_selection = 0;
+  int wrap_u = 0;
+  int wrap_v = 0;
+  int texture_filter = 1;
+  CurveMapping *width_curve = nullptr;
+  CurveMapping *opacity_curve = nullptr;
 };
 
 struct NodeStoreBundleItem {

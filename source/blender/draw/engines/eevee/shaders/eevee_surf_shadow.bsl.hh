@@ -34,6 +34,11 @@ struct SurfShadow {
             read)]] const uint (&render_map_buf)[SHADOW_RENDER_MAP_SIZE];
 
   [[image(SHADOW_ATLAS_IMG_SLOT, read_write, UINT_32)]] uimage2DArrayAtomic shadow_atlas_img;
+  [[image(SHADOW_CASTER_ATLAS_IMG_SLOT,
+          read_write,
+          UINT_32)]] uimage2DArrayAtomic shadow_caster_atlas_img;
+
+  [[push_constant]] const int shadow_caster_id_pass;
 };
 
 [[fragment]] [[texture_atomic]]
@@ -112,7 +117,11 @@ void surf_shadow([[resource_table]] KernelGlobals &kg,
     float random_threshold = random::pcg_4d(float4(sd.P, noise_offset)).x;
 
     float transparency = average(sd.transmittance);
-    if (transparency > random_threshold) {
+    bool discard_surface = transparency > random_threshold;
+#ifdef MAT_OUTLINE_SHELL
+    discard_surface = discard_surface || transparency >= 1.0f;
+#endif
+    if (discard_surface) {
       gpu_discard_fragment();
       return;
     }
@@ -137,7 +146,15 @@ void surf_shadow([[resource_table]] KernelGlobals &kg,
    * This is equivalent of calling `next_after`, but without the safety. */
   u_depth += 2;
 
-  if (uni.uniform_buf.shadow.use_debug_cost) {
+  if (srt.shadow_caster_id_pass != 0) {
+    /* The first draw has completed its full-precision depth reduction. Only a fragment
+     * at that exact depth may own the texel. Exact ties use a deterministic instance ID. */
+    if (u_depth == imageLoad(srt.shadow_atlas_img, out_texel).r) {
+      draw::ID id = {interp.resource_id_raw};
+      imageAtomicMin(srt.shadow_caster_atlas_img, out_texel, id.resource_id<64>());
+    }
+  }
+  else if (uni.uniform_buf.shadow.use_debug_cost) {
     imageAtomicAdd(srt.shadow_atlas_img, out_texel, 1u);
   }
   else {

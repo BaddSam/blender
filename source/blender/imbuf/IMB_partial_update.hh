@@ -98,6 +98,9 @@ struct Changes {
 /** Flush updates in an image buffer, must be called before #IMB_partial_update_collect. */
 void IMB_partial_update_flush(ImBuf *ibuf);
 
+/** Current buffer content revision without consuming another consumer's changes. */
+imbuf::ChangesetID IMB_partial_update_revision(ImBuf *ibuf);
+
 /** Current global changeset ID. */
 imbuf::ChangesetID IMB_partial_update_changeset_id_current();
 

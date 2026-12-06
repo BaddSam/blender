@@ -308,6 +308,28 @@ class RENDER_PT_eevee_motion_blur_curve(RenderButtonsPanel, Panel):
         row.operator("render.shutter_curve_preset", icon='NOCURVE', text="").shape = 'MAX'
 
 
+class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
+    bl_label = "Bake"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        scene = context.scene
+        bake = scene.render.bake
+
+        layout.operator("object.bake", text="Bake Color", icon='RENDER_STILL').type = 'EMIT'
+
+        col = layout.column(align=True)
+        col.prop(bake, "target", text="Target")
+        col.prop(bake, "use_clear", text="Clear Target")
+        col.prop(bake, "margin")
+        col.prop(bake, "margin_type")
+
+
 class RENDER_PT_eevee_depth_of_field(RenderButtonsPanel, Panel):
     bl_label = "Depth of Field"
     bl_options = {'DEFAULT_CLOSED'}
@@ -428,7 +450,46 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
         col = layout.column()
         col.prop(props, "ray_tracing_method", text="Method")
 
-        options = context.scene.eevee.ray_tracing_options
+        options = props.ray_tracing_options
+        if props.ray_tracing_method in {'SCREEN', 'PROBE', 'HARDWARE'}:
+            shadows = col.column()
+            if props.ray_tracing_method != 'HARDWARE':
+                if not props.is_hardware_raytracing_supported:
+                    col.label(text="Hardware shadows require NVIDIA RTX and Vulkan", icon='INFO')
+                shadows.active = props.is_hardware_raytracing_supported
+                shadows.prop(options, "use_hardware_shadows")
+                show_settings = options.use_hardware_shadows
+            else:
+                if not props.is_hardware_raytracing_supported:
+                    shadows.label(text="Requires Windows NVIDIA RTX / Vulkan", icon='INFO')
+                shadows.prop(props, "use_hardware_raytracing_shadows")
+                show_settings = True
+            if show_settings:
+                sub = shadows.column(align=True)
+                sub.active = props.ray_tracing_method != 'HARDWARE' or props.use_hardware_raytracing_shadows
+                sub.prop(props, "hardware_raytracing_shadow_samples")
+                sub.prop(props, "hardware_raytracing_shadow_color_intensity")
+                sub.prop(props, "hardware_raytracing_shadow_transparency")
+
+        if props.ray_tracing_method == 'HARDWARE':
+            col.prop(props, "use_hardware_raytracing_reflections")
+            sub = col.column()
+            sub.active = props.use_hardware_raytracing_reflections
+            sub.prop(props, "ray_tracing_reflection_bounces")
+            col.prop(props, "use_hardware_raytracing_refractions")
+            sub = col.column()
+            sub.active = props.use_hardware_raytracing_refractions
+            sub.prop(props, "ray_tracing_refraction_bounces")
+            col.prop(props, "use_hardware_raytracing_gi")
+            sub = col.column()
+            sub.active = props.use_hardware_raytracing_gi
+            sub.prop(props.ray_tracing_options, "gi_spatial_samples")
+            sub = col.column()
+            sub.active = props.use_hardware_raytracing_reflections or props.use_hardware_raytracing_refractions
+            sub.prop(props, "use_hardware_raytracing_secondary_gi")
+            rays = sub.column()
+            rays.active = props.use_hardware_raytracing_secondary_gi
+            rays.prop(props, "hardware_raytracing_secondary_gi_samples")
 
         col.prop(options, "resolution_scale")
 
@@ -546,6 +607,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
 
         col = layout.column(align=True)
 
+        if scene.eevee.ray_tracing_method == 'HARDWARE':
+            col.label(text="Hardware rays: OpenImageDenoise (GPU)")
+
         row = col.row()
         row.active = props.use_denoise
         row.prop(props, "denoise_spatial")
@@ -569,7 +633,7 @@ class RENDER_PT_eevee_light_paths(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw(self, context):
-        pass
+        self.layout.prop(context.scene.eevee, "npr_forward_refraction_mode")
 
 
 class RENDER_PT_eevee_clamping(RenderButtonsPanel, Panel):
@@ -725,6 +789,82 @@ class RENDER_PT_eevee_sampling_viewport(RenderButtonsPanel, Panel):
         # Add SSS sample count here.
 
 
+class RENDER_PT_eevee_dlss5(RenderButtonsPanel, Panel):
+    bl_label = "DLSS5"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        import gpu
+
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        props = context.scene.eevee
+        runtime_backend = gpu.platform.backend_type_get()
+        pref_backend = context.preferences.system.gpu_backend
+        is_vulkan = runtime_backend == 'VULKAN'
+
+        row = layout.row()
+        row.label(
+            text="GPU Backend: %s" % runtime_backend,
+            icon='INFO' if is_vulkan else 'ERROR',
+        )
+
+        if not is_vulkan:
+            warn = layout.column(align=True)
+            warn.label(text="DLSSNR 未运行，需要 Vulkan 并重启", icon='ERROR')
+            if pref_backend != 'VULKAN':
+                warn.label(text="偏好设置 → 系统 → GPU Backend 设为 Vulkan 后重启")
+            else:
+                warn.label(text="偏好已是 Vulkan，请完全退出后重启当前进程")
+
+        sr = layout.column(align=True)
+        sr.enabled = is_vulkan
+        sr.prop(props, "dlss_sr_viewport_quality")
+        if props.dlss_sr_viewport_quality == 'CUSTOM':
+            sr.prop(props, "dlss_sr_viewport_percentage", slider=True)
+        sr.prop(props, "dlss_sr_render_quality")
+        if props.dlss_sr_render_quality == 'CUSTOM':
+            sr.prop(props, "dlss_sr_render_percentage", slider=True)
+        layout.label(text="Viewport SR: " + props.dlss_sr_viewport_status)
+        layout.label(text="Render SR: " + props.dlss_sr_render_status)
+        layout.separator()
+        layout.prop(props, "dlss5_mode")
+        layout.label(text="Viewport NR: " + props.dlss5_viewport_status)
+        layout.label(text="Render NR: " + props.dlss5_render_status)
+
+        enabled = (props.dlss5_mode == 'DLSSNR') and is_vulkan
+        col = layout.column(align=True)
+        col.active = enabled
+        col.enabled = is_vulkan
+        col.prop(props, "dlss5_intensity")
+        col.prop(props, "dlss5_style")
+        col.prop(props, "dlss5_local_tone_strength")
+        col.prop(props, "dlss5_local_structure_strength")
+        col.prop(props, "dlss5_skin_structure_strength")
+        col.prop(props, "dlss5_use_auto_mask")
+        col.prop(props, "dlss5_ui_correction")
+        col = layout.column(align=True)
+        col.active = is_vulkan
+        col.prop(props, "dlss5_mask_aov")
+        if props.dlss5_mask_aov:
+            col.prop(props, "dlss5_mask_invert")
+            col.prop(props, "dlss5_mask_aov_output")
+            aov = context.view_layer.aovs.get(props.dlss5_mask_aov)
+            if aov is None or aov.type != 'VALUE' or not aov.is_valid:
+                col.label(text="遮罩 AOV 缺失或无效：NR 将旁路", icon='ERROR')
+            elif not props.dlss5_mask_aov_output:
+                col.label(text="SR 时遮罩重采样输出；启用精确输出将使用原生渲染")
+        if enabled:
+            layout.label(text="NR 在 SR／Film 之后增强；遮罩不关闭 SR")
+
+
 class RENDER_PT_eevee_sampling_render(RenderButtonsPanel, Panel):
     bl_label = "Render"
     bl_parent_id = "RENDER_PT_eevee_sampling"
@@ -769,6 +909,45 @@ class RENDER_PT_eevee_sampling_advanced(RenderButtonsPanel, Panel):
 
         col = layout.column()
         col.prop(props, "light_threshold")
+
+
+class RENDER_PT_eevee_geometry_lines(RenderButtonsPanel, Panel):
+    bl_label = "Geometry Lines"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.eevee, "use_geometry_lines", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.template_ID(context.scene.eevee, "geometry_line_tree", new="scene.npr_line_tree_new")
+        layout.label(text="Edit the scene in a Geometry Lines node editor.")
+
+
+class RENDER_PT_eevee_outline(RenderButtonsPanel, Panel):
+    bl_label = "Outline"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "use_outline", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        col = layout.column()
+        col.active = context.scene.eevee.use_outline
+        col.prop(context.scene.eevee, "outline_viewport_resolution")
+        col.prop(context.scene.eevee, "outline_surface_identity")
+        col.label(text="Uses Outline Control nodes and the Outline render pass.")
 
 
 class RENDER_PT_eevee_film(RenderButtonsPanel, Panel):
@@ -1179,6 +1358,16 @@ class RENDER_PT_simplify_greasepencil(RenderButtonsPanel, Panel, GreasePencilSim
     bl_options = {'DEFAULT_CLOSED'}
 
 
+class RENDER_PT_eevee_stencil_surface(RenderButtonsPanel, Panel):
+    bl_label = "Stencil Writer Surface"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        self.layout.use_property_split = True
+        self.layout.prop(context.scene.eevee, "stencil_surface_resolution", text="Resolution")
+
+
 class RENDER_PT_hydra_debug(RenderButtonsPanel, Panel):
     bl_label = "Hydra Debug"
     bl_options = {'DEFAULT_CLOSED'}
@@ -1202,6 +1391,7 @@ classes = (
     RENDER_PT_context,
     RENDER_PT_eevee_sampling,
     RENDER_PT_eevee_sampling_viewport,
+    RENDER_PT_eevee_dlss5,
     RENDER_PT_eevee_sampling_render,
     RENDER_PT_eevee_sampling_shadows,
     RENDER_PT_eevee_sampling_advanced,
@@ -1218,6 +1408,7 @@ classes = (
     RENDER_PT_eevee_volumes,
     RENDER_PT_eevee_volumes_range,
     RENDER_PT_eevee_hair,
+    RENDER_PT_eevee_stencil_surface,
     RENDER_PT_simplify,
     RENDER_PT_simplify_viewport,
     RENDER_PT_simplify_render,
@@ -1225,6 +1416,9 @@ classes = (
     RENDER_PT_eevee_depth_of_field,
     RENDER_PT_eevee_motion_blur,
     RENDER_PT_eevee_motion_blur_curve,
+    RENDER_PT_eevee_bake,
+    RENDER_PT_eevee_geometry_lines,
+    RENDER_PT_eevee_outline,
     RENDER_PT_eevee_film,
     RENDER_PT_eevee_performance,
     RENDER_PT_eevee_performance_memory,

@@ -13,6 +13,18 @@
 /* Attenuation cutoff needs to be the same in the shadow loop and the light eval loop. */
 #define LIGHT_ATTENUATION_THRESHOLD 1e-6f
 
+/* Legacy GLSL cannot directly access BSL-lowered anonymous unions. */
+LightAreaData light_area_data_get(LightData light) { return light.area; }
+LightLocalData light_local_data_get(LightData light) { return light.local; }
+LightSunData light_sun_data_get(LightData light) { return light.sun; }
+
+void light_sun_direction_set(LightData &light, float3 direction)
+{
+  LightSunData sun = light.sun;
+  sun.direction = direction;
+  light.sun = sun;
+}
+
 /* ---------------------------------------------------------------------- */
 /** \name Light Functions
  * \{ */
@@ -80,6 +92,14 @@ float light_influence_attenuation(float dist, float inv_sqr_influence)
   return square(fac);
 }
 
+float light_influence_cutoff(float dist, float inv_sqr_influence)
+{
+  if (inv_sqr_influence <= 0.0f) {
+    return 0.0f;
+  }
+  return float(square(dist) * inv_sqr_influence < 1.0f);
+}
+
 float light_spot_attenuation(LightData light, float3 L)
 {
   LightSpotData spot = light.spot;
@@ -130,6 +150,11 @@ float light_attenuation_facing(
    * or biasing of surfaces without light bleeding. */
   float dist = sin_solid_angle + (is_transmission ? -sin_light_angle : sin_light_angle);
   return saturate((dist + 0.1f) * 10.0f);
+}
+
+LightVector light_vector_get(LightData light, const bool is_directional, float3 P)
+{
+  return LightVector::get(light, is_directional, P);
 }
 
 float light_attenuation_surface(LightData light, const bool is_directional, LightVector lv)

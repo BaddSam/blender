@@ -57,6 +57,7 @@ enum GPUNodeLinkType {
   GPU_NODE_LINK_IMAGE_SKY,
   GPU_NODE_LINK_OUTPUT,
   GPU_NODE_LINK_UNIFORM,
+  GPU_NODE_LINK_FUNCTION_CALL,
   GPU_NODE_LINK_DIFFERENTIATE_FLOAT_FN,
   GPU_NODE_LINK_SHADING_DATA,
   GPU_NODE_LINK_KERNEL_GLOBALS,
@@ -68,9 +69,15 @@ enum GPUNodeTag {
   GPU_NODE_TAG_VOLUME = (1 << 1),
   GPU_NODE_TAG_DISPLACEMENT = (1 << 2),
   GPU_NODE_TAG_THICKNESS = (1 << 3),
-  GPU_NODE_TAG_AOV = (1 << 4),
-  GPU_NODE_TAG_FUNCTION = (1 << 5),
-  GPU_NODE_TAG_COMPOSITOR = (1 << 6),
+  GPU_NODE_TAG_DEPTH_OFFSET = (1 << 4),
+  GPU_NODE_TAG_AOV = (1 << 5),
+  GPU_NODE_TAG_FUNCTION = (1 << 6),
+  GPU_NODE_TAG_COMPOSITOR = (1 << 7),
+  GPU_NODE_TAG_NPR = (1 << 8),
+  GPU_NODE_TAG_FILTER = (1 << 9),
+  GPU_NODE_TAG_OUTLINE = (1 << 10),
+  GPU_NODE_TAG_LIGHT_SHADER = (1 << 11),
+  GPU_NODE_TAG_TESSELLATION = (1 << 12),
 };
 
 ENUM_OPERATORS(GPUNodeTag)
@@ -78,7 +85,12 @@ ENUM_OPERATORS(GPUNodeTag)
 struct GPUNode {
   GPUNode *next, *prev;
 
-  const char *name;
+  char name[128];
+  /* Material-local generated source key used by custom GPU nodes. */
+  char dependency_name[128];
+  eGPUCustomNodeDependencyFlag dependency_flags;
+  bool use_static_function;
+  const char *raycast_attribute_name;
 
   /* Internal flag to mark nodes during pruning */
   GPUNodeTag tag;
@@ -89,11 +101,13 @@ struct GPUNode {
   /* Zones. */
   int zone_index;
   bool is_zone_end;
+  bool skip_call;
 };
 
 using GPUNodeLinkData = std::variant<const float *, const int *, const bool *>;
 
 struct GPUNodeLink {
+  uint32_t uniform_source_index = 0;
   GPUNodeStack *socket = nullptr;
 
   GPUNodeLinkType link_type = GPU_NODE_LINK_NONE;
@@ -119,6 +133,8 @@ struct GPUNodeLink {
       const char *function_name;
       float filter_width;
     } differentiate_float;
+    /* GPU_NODE_LINK_FUNCTION_CALL */
+    char *function_call;
   };
 };
 
@@ -146,6 +162,7 @@ bool gpu_constant_to_bool(const GPUInputConstantData &data);
 struct GPUInput {
   GPUInput *next = nullptr;
   GPUInput *prev = nullptr;
+  uint32_t uniform_source_index = 0;
 
   GPUNode *node = nullptr;
   GPUType type = GPU_NONE; /* data-type. */
@@ -167,7 +184,7 @@ struct GPUInput {
     /* GPU_SOURCE_LAYER_ATTR */
     GPULayerAttr *layer_attr;
     /* GPU_SOURCE_FUNCTION_CALL */
-    char function_call[64];
+    char *function_call;
   };
 
   /* True for Zone Items. */
@@ -182,10 +199,30 @@ struct GPUNodeGraphOutputLink {
   GPUNodeLink *outlink;
 };
 
+enum GPUNodeGraphFunctionLinkMode {
+  GPU_NODE_GRAPH_FUNCTION_LEGACY = 0,
+  GPU_NODE_GRAPH_FUNCTION_MULTI_IO,
+};
+
+struct GPUNodeGraphFunctionOutput {
+  GPUType type;
+  GPUNodeLink *outlink;
+};
+
 struct GPUNodeGraphFunctionLink {
   GPUNodeGraphFunctionLink *next, *prev;
   char name[16];
+  char dependency_name[128];
+  GPUType return_type;
   GPUNodeLink *outlink;
+  /* Closure scopes must propagate their reservoirs; scalar bump callbacks must not. */
+  bool preserve_shading_state;
+
+  GPUNodeGraphFunctionLinkMode mode;
+  GPUType *input_types;
+  int input_types_len;
+  GPUNodeGraphFunctionOutput *outputs;
+  int outputs_len;
 };
 
 struct GPUNodeGraph {
@@ -197,8 +234,17 @@ struct GPUNodeGraph {
   GPUNodeLink *outlink_volume;
   GPUNodeLink *outlink_displacement;
   GPUNodeLink *outlink_thickness;
+  GPUNodeLink *outlink_depth_offset;
+  GPUNodeLink *outlink_tessellation;
+  GPUNodeLink *outlink_npr;
+  GPUNodeLink *outlink_filter;
+  GPUNodeLink *outlink_light_shader;
+  /* List of GPUNodeGraphOutputLink */
+  ListBaseT<GPUNodeGraphOutputLink> outlink_filters;
   /* List of GPUNodeGraphOutputLink */
   ListBaseT<GPUNodeGraphOutputLink> outlink_aovs;
+  /* List of GPUNodeGraphOutputLink */
+  ListBaseT<GPUNodeGraphOutputLink> outlink_outlines;
   /* List of GPUNodeGraphFunctionLink */
   ListBaseT<GPUNodeGraphFunctionLink> material_functions;
   /* List of GPUNodeGraphOutputLink */
@@ -218,6 +264,7 @@ struct GPUNodeGraph {
 /* Node Graph */
 
 void gpu_nodes_tag(GPUNodeGraph *graph, GPUNodeLink *link_start, GPUNodeTag tag);
+void gpu_node_link_discard(GPUNodeLink *link);
 void gpu_node_graph_prune_unused(GPUNodeGraph *graph);
 void gpu_node_graph_finalize_uniform_attrs(GPUNodeGraph *graph);
 

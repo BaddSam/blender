@@ -28,7 +28,8 @@ enum ePassStorageType : uint32_t {
   PASS_STORAGE_COLOR,
   PASS_STORAGE_VALUE,
   PASS_STORAGE_CRYPTOMATTE,
-  PASS_STORAGE_DENOISING_DEPTH
+  PASS_STORAGE_DENOISING_DEPTH,
+  PASS_STORAGE_DEPTH
 };
 
 enum PassCategory : uint32_t {
@@ -39,6 +40,8 @@ enum PassCategory : uint32_t {
   PASS_CATEGORY_AOV = 1u << 4,
   PASS_CATEGORY_CRYPTOMATTE = 1u << 5,
   PASS_CATEGORY_DENOISE = 1u << 6,
+  PASS_CATEGORY_NATIVE_POSTFX = 1u << 7,
+  PASS_CATEGORY_PRE_FX = 1u << 8,
 };
 #ifndef GPU_SHADER
 ENUM_OPERATORS(PassCategory)
@@ -112,6 +115,11 @@ struct FilmData {
   int aov_color_len;
   int aov_value_id;
   int aov_value_len;
+  /** Start and number of generated native camera post-FX outputs. */
+  int native_postfx_color_id;
+  int native_postfx_color_len;
+  int native_postfx_value_id;
+  int native_postfx_value_len;
   /** Start of cryptomatte per layer (-1 if pass is not enabled). */
   int cryptomatte_object_id;
   int cryptomatte_asset_id;
@@ -134,7 +142,12 @@ struct FilmData {
   int samples_len;
   /** Sum of the weights of all samples in the sample table. */
   float samples_weight_total;
-  int _pad0;
+  /** Pre-camera-FX color in color_accum_img, or -1 when disabled/aliased. */
+  int pre_fx_id;
+  /** Fractional SR input/output mapping, excluding overscan. Zero when SR is inactive. */
+  float2 sr_render_ratio;
+  bool32_t sr_active;
+  int _pad_sr;
   struct FilmSample samples[FILM_PRECOMP_SAMPLE_MAX];
 };
 

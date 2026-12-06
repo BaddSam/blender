@@ -11,6 +11,7 @@ set(INC
   ../../compositor/derived_resources
   ../../compositor/utilities
   ../../makesrna
+  ../../nodes
   ../../nodes/geometry/include
   ../../sequencer
   ../asset
@@ -40,6 +41,7 @@ set(SRC
   node_gizmo.cc
   node_group.cc
   node_ops.cc
+  node_portal.cc
   node_relationships.cc
   node_select.cc
   node_shader_preview.cc

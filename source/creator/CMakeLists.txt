@@ -1695,7 +1695,7 @@ elseif(WIN32)
   unset(SNDFILE_DLL)
 
   windows_install_shared_manifest(
-    FILES ${LIBDIR}/shaderc/bin/shaderc_shared.dll
+    FILES "${SHADERC_RUNTIME_DIR}/shaderc_shared.dll"
     ALL
   )
 
@@ -2291,6 +2291,28 @@ endif()
 
 # -----------------------------------------------------------------------------
 # Post-install script
+
+if(WIN32)
+  set(DLSS5_RUNTIME_DIR "$ENV{DLSS5_RUNTIME_DIR}" CACHE PATH
+    "Directory containing the optional DLSSNR runtime binaries")
+  if(DLSS5_RUNTIME_DIR)
+    foreach(_dlss5_file nvngx_dlssnr.dll nvngx.dll)
+      if(NOT EXISTS "${DLSS5_RUNTIME_DIR}/${_dlss5_file}")
+        message(FATAL_ERROR "Missing DLSS5 runtime file: ${DLSS5_RUNTIME_DIR}/${_dlss5_file}")
+      endif()
+      install(FILES "${DLSS5_RUNTIME_DIR}/${_dlss5_file}" DESTINATION "dlss5")
+    endforeach()
+    unset(_dlss5_file)
+  endif()
+  set(DLSS_SR_RUNTIME_DIR "$ENV{DLSS_SR_RUNTIME_DIR}" CACHE PATH
+    "Directory containing the optional official DLSS Super Resolution runtime")
+  if(DLSS_SR_RUNTIME_DIR)
+    if(NOT EXISTS "${DLSS_SR_RUNTIME_DIR}/nvngx_dlss.dll")
+      message(FATAL_ERROR "Missing DLSS SR runtime: ${DLSS_SR_RUNTIME_DIR}/nvngx_dlss.dll")
+    endif()
+    install(FILES "${DLSS_SR_RUNTIME_DIR}/nvngx_dlss.dll" DESTINATION "dlss5")
+  endif()
+endif()
 
 if(POSTINSTALL_SCRIPT)
   install(SCRIPT ${POSTINSTALL_SCRIPT})

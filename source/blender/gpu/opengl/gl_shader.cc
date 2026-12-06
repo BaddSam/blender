@@ -1263,7 +1263,6 @@ GLuint GLShader::create_shader_stage(GLenum gl_stage,
   std::string concat_source = fmt::to_string(fmt::join(sources, ""));
 
   std::string full_name = this->name_get() + "_" + stage_name_get(gl_stage);
-
   dump_source_to_disk(this->name_get(), full_name, ".glsl", concat_source);
   if (!this->skip_preprocessor) {
     concat_source = run_preprocessor(concat_source, G.debug & G_DEBUG_GPU_SHADER_NO_DCE);
@@ -1284,22 +1283,25 @@ GLuint GLShader::create_shader_stage(GLenum gl_stage,
   GLint status;
   glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
   if (!status || (G.debug & G_DEBUG_GPU)) {
-    char log[5000] = "";
-    glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+    GLint log_length = 0;
+    glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &log_length);
+    std::vector<char> log_buffer(size_t(std::max(1, log_length)), '\0');
+    char *log = log_buffer.data();
+    glGetShaderInfoLog(shader, GLint(log_buffer.size()), nullptr, log);
     if (log[0] != '\0') {
       GLLogParser parser;
       switch (gl_stage) {
         case GL_VERTEX_SHADER:
-          this->print_log(sources, log, "VertShader", !status, &parser);
+          this->print_log(sources, log, "VertShader", !status, &parser, concat_source);
           break;
         case GL_GEOMETRY_SHADER:
-          this->print_log(sources, log, "GeomShader", !status, &parser);
+          this->print_log(sources, log, "GeomShader", !status, &parser, concat_source);
           break;
         case GL_FRAGMENT_SHADER:
-          this->print_log(sources, log, "FragShader", !status, &parser);
+          this->print_log(sources, log, "FragShader", !status, &parser, concat_source);
           break;
         case GL_COMPUTE_SHADER:
-          this->print_log(sources, log, "ComputeShader", !status, &parser);
+          this->print_log(sources, log, "ComputeShader", !status, &parser, concat_source);
           break;
       }
     }
@@ -1371,6 +1373,9 @@ bool GLShader::finalize(const shader::ShaderCreateInfo *info)
   }
 
   if (is_codegen_only_) {
+#if BLI_SUBPROCESS_SUPPORT
+    codegen_info_ = std::make_unique<shader::ShaderCreateInfo>(*info);
+#endif
     return true;
   }
 
@@ -1869,6 +1874,10 @@ Shader *GLSubprocessShaderCompiler::compile_shader(const shader::ShaderCreateInf
 {
   const_cast<ShaderCreateInfo *>(&info)->finalize();
   GLShader *shader = static_cast<GLShader *>(compile(info, true));
+  if (!shader) {
+    return nullptr;
+  }
+  const auto codegen_info = std::move(shader->codegen_info_);
   GLSourcesBaked sources = shader->get_sources();
 
   size_t required_size = sources.size();
@@ -1889,7 +1898,7 @@ Shader *GLSubprocessShaderCompiler::compile_shader(const shader::ShaderCreateInf
   const shader::SpecializationConstants &constants = GPU_shader_get_default_constant_state(shader);
 
   if (!worker->load_program_binary(shader->program_cache_.lookup(constants.values)->program_id) ||
-      !shader->post_finalize(&info))
+      !shader->post_finalize(codegen_info.get()))
   {
     /* Compilation failed, try to compile it locally. */
     delete shader;

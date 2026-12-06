@@ -5,6 +5,7 @@
 #pragma once
 
 #include "draw_view.bsl.hh"
+#include "draw_model.bsl.hh"
 #include "eevee_closure.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
 #include "eevee_gbuffer_read.bsl.hh"
@@ -30,12 +31,14 @@ struct Combine {
   [[specialization_constant(false)]] bool use_albedo_roughness_weighting;
   [[specialization_constant(false)]] bool use_radiance_feedback;
   [[specialization_constant(true)]] bool use_split_radiance;
+  [[specialization_constant(false)]] bool use_shared_indirect;
 
   /* Inputs. */
   [[sampler(2)]] usampler2DArray direct_radiance_txs;
   [[sampler(4)]] sampler2D indirect_radiance_1_tx;
   [[sampler(5)]] sampler2D indirect_radiance_2_tx;
   [[sampler(6)]] sampler2D indirect_radiance_3_tx;
+  [[sampler(9)]] sampler2D shared_indirect_tx;
 
   [[image(5, read_write, SFLOAT_16_16_16_16)]] image2D radiance_feedback_img;
 
@@ -86,6 +89,7 @@ struct CombineFragOut {
 void combine_frag([[resource_table]] Combine &srt,
                   [[resource_table]] RenderPassOutput &render_passes,
                   [[resource_table]] const draw::View &views,
+                  [[resource_table]] const draw::Infos &infos,
                   [[resource_table]] const Uniform &uni,
                   [[resource_table]] const HiZ &hiz,
                   [[resource_table]] const ::gbuffer::Reader &reader,
@@ -99,17 +103,34 @@ void combine_frag([[resource_table]] Combine &srt,
   const uchar closure_count = gbuf.header.closure_len();
   const uint3 bin_indices = gbuf.header.bin_index_per_layer();
 
+  /* NPR: World environment exclusion — drop ray-traced/probe indirect GI for excluded objects.
+   * The deferred light eval already skips the non-ray-traced probe path; this also covers the
+   * ray-traced indirect that is merged here from `indirect_radiance_*`. */
+  bool world_environment_disabled = false;
+  if (gbuf.header.use_object_id()) {
+    world_environment_disabled = world_environment_disabled_get(
+        infos.get(reader.read_object_id(texel)));
+  }
+
   float sum_weight = 0.0f;
-  float3 diffuse_color =
-      render_passes.load_color(texel, uni.uniform_buf.render_pass.diffuse_color_id).rgb;
-  float3 diffuse_direct =
-      render_passes.load_color(texel, uni.uniform_buf.render_pass.diffuse_light_id).rgb;
+  float3 diffuse_color = float3(0.0f);
+  float3 diffuse_direct = float3(0.0f);
   float3 diffuse_indirect = float3(0.0f);
-  float3 specular_color =
-      render_passes.load_color(texel, uni.uniform_buf.render_pass.specular_color_id).rgb;
-  float3 specular_direct =
-      render_passes.load_color(texel, uni.uniform_buf.render_pass.specular_light_id).rgb;
+  float3 specular_color = float3(0.0f);
+  float3 specular_direct = float3(0.0f);
   float3 specular_indirect = float3(0.0f);
+  /* Only a hybrid material with lighting nodes has written these values for this surface.
+   * At other pixels the shared render-pass images can still contain a previous layer. */
+  if (gbuf.header.has_hybrid_light_passes()) {
+    diffuse_color =
+        render_passes.load_color(texel, uni.uniform_buf.render_pass.diffuse_color_id).rgb;
+    diffuse_direct =
+        render_passes.load_color(texel, uni.uniform_buf.render_pass.diffuse_light_id).rgb;
+    specular_color =
+        render_passes.load_color(texel, uni.uniform_buf.render_pass.specular_color_id).rgb;
+    specular_direct =
+        render_passes.load_color(texel, uni.uniform_buf.render_pass.specular_light_id).rgb;
+  }
   float3 out_direct = diffuse_direct + specular_direct;
   float3 out_indirect = float3(0.0f);
   float3 average_normal = float3(0.0f);
@@ -130,6 +151,19 @@ void combine_frag([[resource_table]] Combine &srt,
 
         if (srt.use_split_radiance) {
           closure_indirect_light = srt.load_radiance_indirect(texel, layer_index);
+        }
+        if (world_environment_disabled) {
+          closure_indirect_light = float3(0.0f);
+        }
+        closure_indirect_light *= cl.npr.indirect_weight;
+        float3 shaded_direct = closure_direct_light * cl.color + cl.npr.additive;
+        float3 shaded_indirect = closure_indirect_light * cl.color;
+        if (cl.npr.diffusion.w > 0.0f && reduce_max(cl.npr.diffusion.xyz) > 0.0f) {
+          shaded_direct = reader.read_npr_radiance(texel, GBUF_DIFFUSION_DIRECT_LAYER + layer_index);
+          shaded_indirect = reader.read_npr_radiance(texel, GBUF_DIFFUSION_INDIRECT_LAYER + layer_index);
+          if (world_environment_disabled) {
+            shaded_indirect = float3(0.0f);
+          }
         }
 
         float closure_weight = reduce_add(cl.color);
@@ -161,8 +195,8 @@ void combine_frag([[resource_table]] Combine &srt,
           case CLOSURE_BSDF_OREN_NAYAR_ID:
           case CLOSURE_BSDF_SHEEN_ID:
             diffuse_color += cl.color;
-            diffuse_direct += closure_direct_light * cl.color;
-            diffuse_indirect += closure_indirect_light * cl.color;
+            diffuse_direct += shaded_direct;
+            diffuse_indirect += shaded_indirect;
             if (srt.render_passes_denoising_diffuse_albedo_enabled &&
                 !srt.use_albedo_roughness_weighting)
             {
@@ -173,8 +207,8 @@ void combine_frag([[resource_table]] Combine &srt,
           case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
           case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
             specular_color += cl.color;
-            specular_direct += closure_direct_light * cl.color;
-            specular_indirect += closure_indirect_light * cl.color;
+            specular_direct += shaded_direct;
+            specular_indirect += shaded_indirect;
             if (srt.render_passes_denoising_specular_albedo_enabled &&
                 !srt.use_albedo_roughness_weighting)
             {
@@ -194,11 +228,27 @@ void combine_frag([[resource_table]] Combine &srt,
           cl.color *= cl.color;
         }
 
-        out_direct += closure_direct_light * cl.color;
-        out_indirect += closure_indirect_light * cl.color;
+        if (cl.npr.diffusion.w > 0.0f && reduce_max(cl.npr.diffusion.xyz) > 0.0f) {
+          out_direct += shaded_direct;
+          out_indirect += shaded_indirect;
+        }
+        else {
+          out_direct += closure_direct_light * cl.color + cl.npr.additive;
+          out_indirect += closure_indirect_light * cl.color;
+        }
       }
     }
   }
+
+  /* Rim is an art-directed surface contribution, neither emission nor scattered illumination. */
+  if (srt.use_shared_indirect) {
+    /* Already colored in Nuru's ray-grid accumulation pass. Do not apply closure color twice.
+     * Per-closure textures remain available to existing light-pass and NPR consumers. */
+    out_indirect = world_environment_disabled ? float3(0.0f) :
+                      texelFetch(srt.shared_indirect_tx, texel, 0).rgb;
+  }
+
+  out_direct += reader.read_npr_rim(gbuf.header, texel);
 
   if (srt.use_radiance_feedback) {
     /* Output unmodified radiance for indirect lighting. */

@@ -7,10 +7,13 @@
  */
 
 #include <cfloat>
+#include <climits>
 #include <cstdlib>
 
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
+#include "DNA_node_types.h"
+#include "DNA_scene_types.h"
 
 #include "BLI_math_rotation_c.hh"
 
@@ -18,6 +21,8 @@
 
 #include "BKE_customdata.hh"
 #include "BKE_image.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_tree_update.hh"
 
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
@@ -54,6 +59,21 @@ const EnumPropertyItem rna_enum_ramp_blend_items[] = {
     {MA_RAMP_SAT, "SATURATION", 0, "Saturation", ""},
     {MA_RAMP_COLOR, "COLOR", 0, "Color", ""},
     {MA_RAMP_VAL, "VALUE", 0, "Value", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+enum {
+  MA_SHADER_COMPILE_NOT_COMPILED = 0,
+  MA_SHADER_COMPILE_QUEUED = 1,
+  MA_SHADER_COMPILE_COMPILED = 2,
+  MA_SHADER_COMPILE_FAILED = 3,
+};
+
+const EnumPropertyItem rna_enum_material_shader_compile_status_items[] = {
+    {MA_SHADER_COMPILE_NOT_COMPILED, "NOT_COMPILED", 0, "Not Compiled", ""},
+    {MA_SHADER_COMPILE_QUEUED, "QUEUED", 0, "Queued", ""},
+    {MA_SHADER_COMPILE_COMPILED, "COMPILED", 0, "Compiled", ""},
+    {MA_SHADER_COMPILE_FAILED, "FAILED", 0, "Failed", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -96,6 +116,8 @@ const EnumPropertyItem rna_enum_ramp_blend_items[] = {
 #  include "ED_image.hh"
 #  include "ED_node.hh"
 #  include "ED_screen.hh"
+
+#  include "GPU_material.hh"
 
 /* Stroke and Fill - Alpha Visibility Threshold */
 #  define GPENCIL_ALPHA_OPACITY_THRESH 0.001f
@@ -152,6 +174,117 @@ static void rna_Material_draw_update(Main * /*bmain*/, Scene * /*scene*/, Pointe
 
   DEG_id_tag_update(&ma->id, ID_RECALC_SHADING);
   WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, ma);
+}
+
+static GPUMaterial *rna_Material_latest_compiled_gpu_material(Material *ma)
+{
+  GPUMaterial *latest_gpumat = nullptr;
+  uint64_t latest_timestamp = 0;
+
+  for (LinkData &link : ma->gpumaterial) {
+    GPUMaterial *gpumat = static_cast<GPUMaterial *>(link.data);
+    if (gpumat == nullptr || GPU_material_status(gpumat) != GPU_MAT_SUCCESS) {
+      continue;
+    }
+
+    const uint64_t timestamp = GPU_material_compilation_timestamp(gpumat);
+    if (timestamp >= latest_timestamp) {
+      latest_timestamp = timestamp;
+      latest_gpumat = gpumat;
+    }
+  }
+
+  return latest_gpumat;
+}
+
+static int rna_Material_shader_compile_status_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  bool has_compiled = false;
+  bool has_failed = false;
+
+  for (LinkData &link : ma->gpumaterial) {
+    GPUMaterial *gpumat = static_cast<GPUMaterial *>(link.data);
+    if (gpumat == nullptr) {
+      continue;
+    }
+
+    switch (GPU_material_status(gpumat)) {
+      case GPU_MAT_QUEUED:
+        return MA_SHADER_COMPILE_QUEUED;
+      case GPU_MAT_SUCCESS:
+        has_compiled = true;
+        break;
+      case GPU_MAT_FAILED:
+        has_failed = true;
+        break;
+    }
+  }
+
+  if (has_failed) {
+    return MA_SHADER_COMPILE_FAILED;
+  }
+  if (has_compiled) {
+    return MA_SHADER_COMPILE_COMPILED;
+  }
+  return MA_SHADER_COMPILE_NOT_COMPILED;
+}
+
+static float rna_Material_shader_compile_time_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  GPUMaterial *gpumat = rna_Material_latest_compiled_gpu_material(ma);
+  return gpumat ? float(GPU_material_compilation_time(gpumat)) : 0.0f;
+}
+
+static int rna_Material_shader_compile_timestamp_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  GPUMaterial *gpumat = rna_Material_latest_compiled_gpu_material(ma);
+  if (gpumat == nullptr) {
+    return 0;
+  }
+
+  const uint64_t timestamp = GPU_material_compilation_timestamp(gpumat);
+  return timestamp > uint64_t(INT_MAX) ? INT_MAX : int(timestamp);
+}
+
+static void rna_Material_eevee_domain_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+
+  DEG_id_tag_update(&ma->id, ID_RECALC_SHADING);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, ma);
+  WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  if (bmain == nullptr || ma->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+    return;
+  }
+
+  for (Scene *scene = bmain->scenes.first(); scene != nullptr;
+       scene = static_cast<Scene *>(scene->id.next))
+  {
+    bool changed = false;
+    bNodeTree *filter_graph = scene->eevee.filter_graph;
+    if (filter_graph != nullptr && filter_graph->type == NTREE_EEVEE_FILTER_GRAPH) {
+      for (bNode *node = static_cast<bNode *>(filter_graph->nodes.first()); node != nullptr;
+           node = node->next)
+      {
+        if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL || node->id != &ma->id) {
+          continue;
+        }
+        id_us_min(&ma->id);
+        node->id = nullptr;
+        BKE_ntree_update_tag_node_property(filter_graph, node);
+        changed = true;
+      }
+    }
+    if (changed) {
+      DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
+      WM_main_add_notifier(NC_SCENE | ND_NODES, scene);
+      WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, scene);
+    }
+  }
 }
 
 static void rna_Material_texpaint_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
@@ -260,6 +393,33 @@ static void rna_Material_render_method_set(PointerRNA *ptr, int new_render_metho
       break;
   }
 }
+
+static int rna_Material_surface_cull_method_get(PointerRNA *ptr)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  return BKE_material_surface_cull_method_get(material);
+}
+
+static void rna_Material_surface_cull_method_set(PointerRNA *ptr, int new_value)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  material->surface_cull_method = char(new_value);
+  SET_FLAG_FROM_TEST(material->blend_flag, new_value == MA_SURFACE_CULL_BACK, MA_BL_CULL_BACKFACE);
+}
+
+static bool rna_Material_use_backface_culling_get(PointerRNA *ptr)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  return BKE_material_surface_cull_method_get(material) == MA_SURFACE_CULL_BACK;
+}
+
+static void rna_Material_use_backface_culling_set(PointerRNA *ptr, bool new_value)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  material->surface_cull_method = new_value ? MA_SURFACE_CULL_BACK : MA_SURFACE_CULL_NONE;
+  SET_FLAG_FROM_TEST(material->blend_flag, new_value, MA_BL_CULL_BACKFACE);
+}
+
 static void rna_Material_transparent_shadow_set(PointerRNA *ptr, bool new_value)
 {
   Material *material = id_cast<Material *>(ptr->owner_id);
@@ -1138,6 +1298,153 @@ void RNA_def_material(BlenderRNA *brna)
        "known as forward rendering."},
       {0, nullptr, 0, nullptr, nullptr},
   };
+  static const EnumPropertyItem prop_eevee_outline_shell_render_method_items[] = {
+      {MA_OUTLINE_SHELL_DEFERRED,
+       "DEFERRED",
+       0,
+       "Deferred",
+       "Draw the additional surface with the deferred pass, writing Cryptomatte and the "
+       "Emission render pass like the Dithered surface render method"},
+      {MA_OUTLINE_SHELL_FORWARD,
+       "FORWARD",
+       0,
+       "Forward",
+       "Draw the additional surface after deferred lighting, without Cryptomatte or the "
+       "Emission render pass"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_outline_shell_transparency_items[] = {
+      {MA_OUTLINE_SHELL_DITHERED, "DITHERED", 0, "Dithered", "Stochastic alpha coverage"},
+      {MA_OUTLINE_SHELL_CLIP, "CLIP", 0, "Clip", "Discard alpha below the threshold"},
+      {MA_OUTLINE_SHELL_BLENDED,
+       "BLENDED",
+       0,
+       "Blended",
+       "Sorted alpha blending, without shell depth or velocity output"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_eevee_surface_cull_method_items[] = {
+      {MA_SURFACE_CULL_NONE, "NONE", 0, "None", "Render both front and back faces"},
+      {MA_SURFACE_CULL_BACK, "BACK", 0, "Back", "Hide back-facing faces"},
+      {MA_SURFACE_CULL_FRONT, "FRONT", 0, "Front", "Hide front-facing faces"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_eevee_stencil_test_items[] = {
+      {MA_STENCIL_ALWAYS, "ALWAYS", 0, "Always", "Always pass the stencil test"},
+      {MA_STENCIL_NEVER, "NEVER", 0, "Never", "Never pass the stencil test"},
+      {MA_STENCIL_EQUAL,
+       "EQUAL",
+       0,
+       "Equal",
+       "Pass when the masked stencil value equals the masked reference value"},
+      {MA_STENCIL_NOT_EQUAL,
+       "NOT_EQUAL",
+       0,
+       "Not Equal",
+       "Pass when the masked stencil value differs from the masked reference value"},
+      {MA_STENCIL_LESS,
+       "LESS",
+       0,
+       "Less",
+       "Pass when the masked stencil value is less than the masked reference value"},
+      {MA_STENCIL_LESS_EQUAL,
+       "LESS_EQUAL",
+       0,
+       "Less Equal",
+       "Pass when the masked stencil value is less than or equal to the masked reference value"},
+      {MA_STENCIL_GREATER,
+       "GREATER",
+       0,
+       "Greater",
+       "Pass when the masked stencil value is greater than the masked reference value"},
+      {MA_STENCIL_GREATER_EQUAL,
+       "GREATER_EQUAL",
+       0,
+       "Greater Equal",
+       "Pass when the masked stencil value is greater than or equal to the masked reference value"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem prop_eevee_stencil_op_items[] = {
+      {MA_STENCIL_OP_KEEP, "KEEP", 0, "Keep", "Keep the current stencil value"},
+      {MA_STENCIL_OP_ZERO, "ZERO", 0, "Zero", "Write zero to the masked stencil bits"},
+      {MA_STENCIL_OP_REPLACE,
+       "REPLACE",
+       0,
+       "Replace",
+       "Replace the masked stencil bits with the reference value"},
+      {MA_STENCIL_OP_INCREMENT_CLAMP,
+       "INCREMENT_CLAMP",
+       0,
+       "Increment Clamp",
+       "Increment the masked stencil value and clamp to its maximum"},
+      {MA_STENCIL_OP_DECREMENT_CLAMP,
+       "DECREMENT_CLAMP",
+       0,
+       "Decrement Clamp",
+       "Decrement the masked stencil value and clamp to zero"},
+      {MA_STENCIL_OP_INVERT,
+       "INVERT",
+       0,
+       "Invert",
+       "Invert the masked stencil bits"},
+      {MA_STENCIL_OP_INCREMENT_WRAP,
+       "INCREMENT_WRAP",
+       0,
+       "Increment Wrap",
+       "Increment the masked stencil value and wrap at its maximum"},
+      {MA_STENCIL_OP_DECREMENT_WRAP,
+       "DECREMENT_WRAP",
+       0,
+       "Decrement Wrap",
+       "Decrement the masked stencil value and wrap at zero"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem prop_eevee_ztest_mode_items[] = {
+      {MA_ZTEST_LESS, "LESS", 0, "Less", "Pass when the material depth is less than the stored depth"},
+      {MA_ZTEST_GREATER,
+       "GREATER",
+       0,
+       "Greater",
+       "Pass when the material depth is greater than the stored depth"},
+      {MA_ZTEST_LESS_EQUAL,
+       "LESS_EQUAL",
+       0,
+       "Less Equal",
+       "Pass when the material depth is less than or equal to the stored depth"},
+      {MA_ZTEST_GREATER_EQUAL,
+       "GREATER_EQUAL",
+       0,
+       "Greater Equal",
+       "Pass when the material depth is greater than or equal to the stored depth"},
+      {MA_ZTEST_EQUAL,
+       "EQUAL",
+       0,
+       "Equal",
+       "Pass when the material depth equals the stored depth"},
+      {MA_ZTEST_NOT_EQUAL,
+       "NOT_EQUAL",
+       0,
+       "Not Equal",
+       "Pass when the material depth does not equal the stored depth"},
+      {MA_ZTEST_ALWAYS, "ALWAYS", 0, "Always", "Always pass the depth test"},
+      {MA_ZTEST_NEVER, "NEVER", 0, "Never", "Never pass the depth test"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem prop_eevee_domain_items[] = {
+      {MA_EEVEE_DOMAIN_SURFACE,
+       "SURFACE",
+       0,
+       "Surface",
+       "Render the material on scene geometry as a regular Eevee surface material"},
+      {MA_EEVEE_DOMAIN_FILTER,
+       "FILTER",
+       0,
+       "Filter",
+       "Use the material as an Eevee fullscreen filter material"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
 
   static const EnumPropertyItem prop_displacement_method_items[] = {
       {MA_DISPLACEMENT_BUMP,
@@ -1173,6 +1480,12 @@ void RNA_def_material(BlenderRNA *brna)
   /* Setter function for forward compatibility. */
   RNA_def_property_enum_funcs(prop, nullptr, "rna_Material_render_method_set", nullptr);
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "eevee_domain", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "eevee_domain");
+  RNA_def_property_enum_items(prop, prop_eevee_domain_items);
+  RNA_def_property_ui_text(prop, "Eevee Domain", "How Eevee should interpret this material");
+  RNA_def_property_update(prop, 0, "rna_Material_eevee_domain_update");
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);
@@ -1219,8 +1532,103 @@ void RNA_def_material(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
 #  endif
 
+  prop = RNA_def_property(srna, "surface_cull_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, prop_eevee_surface_cull_method_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_Material_surface_cull_method_get", "rna_Material_surface_cull_method_set", nullptr);
+  RNA_def_property_ui_text(prop, "Face Culling", "Control which face orientation is hidden");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "ztest_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "ztest_mode");
+  RNA_def_property_enum_items(prop, prop_eevee_ztest_mode_items);
+  RNA_def_property_ui_text(
+      prop,
+      "ZTest Mode",
+      "Depth test mode used by Eevee surface rendering. NEVER skips every "
+      "fragment, including stencil writes, so stencil writers should keep the "
+      "default LESS_EQUAL and disable Color/Depth Write instead");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_color_write", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "color_write", 1);
+  RNA_def_property_ui_text(
+      prop, "Color Write", "Write Eevee material surface color output");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_depth_write", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "depth_write", 1);
+  RNA_def_property_ui_text(
+      prop, "Depth Write", "Write Eevee material surface depth output");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "outline_shell_transparency_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, prop_outline_shell_transparency_items);
+  RNA_def_property_ui_text(prop, "Outline Shell Transparency", "How the shell Alpha is rendered");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "outline_shell_alpha_threshold", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Outline Shell Alpha Threshold", "Minimum nonzero alpha to keep");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "outline_shell_render_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "outline_shell_render_method");
+  RNA_def_property_enum_items(prop, prop_eevee_outline_shell_render_method_items);
+  RNA_def_property_ui_text(prop,
+                           "Outline Shell Render Method",
+                           "Pipeline used to draw the additional surface output");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "outline_shell_cull_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "outline_shell_cull_method");
+  RNA_def_property_enum_items(prop, prop_eevee_surface_cull_method_items);
+  RNA_def_property_ui_text(
+      prop, "Outline Shell Face Culling", "Control which face orientation is hidden");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "outline_shell_ztest_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "outline_shell_ztest_mode");
+  RNA_def_property_enum_items(prop, prop_eevee_ztest_mode_items);
+  RNA_def_property_ui_text(
+      prop, "Outline Shell ZTest Mode", "Depth test mode used by the additional surface");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_outline_shell_depth_write", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "outline_shell_depth_write", 1);
+  RNA_def_property_ui_text(
+      prop, "Outline Shell Depth Write", "Write depth for the additional surface");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_outline_shell_self_occlusion", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "outline_shell_flag", MA_OUTLINE_SHELL_SELF_OCCLUSION);
+  RNA_def_property_ui_text(prop,
+                           "Outline Shell Self Occlusion",
+                           "Hide shell fragments behind this object's nearest body surface, "
+                           "independently of body transparency (uses an additional depth pass)");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_outline_shell_shadow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "outline_shell_flag", MA_OUTLINE_SHELL_CAST_SHADOW);
+  RNA_def_property_ui_text(prop,
+                           "Outline Shell Cast Shadow",
+                           "Draw the additional surface in shadow passes");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "depth_offset_affect_lighting", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "depth_offset_affect_lighting", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Depth Offset Affects Lighting",
+      "Let Material Output > Depth Offset also affect lighting-related depth reconstruction "
+      "instead of only affecting depth testing");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
   prop = RNA_def_property(srna, "use_backface_culling", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "blend_flag", MA_BL_CULL_BACKFACE);
+  RNA_def_property_boolean_funcs(
+      prop, "rna_Material_use_backface_culling_get", "rna_Material_use_backface_culling_set");
   RNA_def_property_ui_text(
       prop, "Backface Culling", "Use back face culling to hide the back side of faces");
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
@@ -1239,6 +1647,104 @@ void RNA_def_material(BlenderRNA *brna)
       "Light Probe Volume Backface Culling",
       "Consider material single sided for light probe volume capture. "
       "Additionally helps rejecting probes inside the object to avoid light leaks.");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  static const EnumPropertyItem stencil_mode_items[] = {
+      {MA_STENCIL_STANDARD, "STANDARD", 0, "Standard", "Use the existing surface stencil pass"},
+      {MA_STENCIL_EARLY_MARKER,
+       "EARLY_MARKER",
+       0,
+       "Early Marker",
+       "Write stencil before opaque shading, then render the surface normally"},
+      {MA_STENCIL_MARKER_ONLY,
+       "MARKER_ONLY",
+       0,
+       "Marker Only",
+       "Only draw the early stencil marker; disabling stencil keeps the surface hidden"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "stencil_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_mode");
+  RNA_def_property_enum_items(prop, stencil_mode_items);
+  RNA_def_property_ui_text(prop, "Stencil Mode", "When this material contributes user stencil");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "use_stencil", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "stencil_enabled", 1);
+  RNA_def_property_ui_text(prop, "Stencil", "Enable Eevee material stencil test and write state");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_order", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "stencil_order");
+  RNA_def_property_range(prop, -100, 100);
+  RNA_def_property_ui_text(
+      prop,
+      "Stencil Order",
+      "Order within the selected stencil stage; lower values execute first. "
+      "Standard and early stages have fixed positions in the pipeline. "
+      "Stencil Value reads the completed snapshot and needs no order. "
+      "Equal orders do not define a winner for overlapping writes");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_reference", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "stencil_reference");
+  RNA_def_property_range(prop, 0, 15);
+  RNA_def_property_ui_text(prop, "Stencil Reference", "User stencil reference value in the range 0 to 15");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_read_mask", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "stencil_read_mask");
+  RNA_def_property_range(prop, 0, 15);
+  RNA_def_property_ui_text(prop,
+                           "Stencil Read Mask",
+                           "User stencil bit mask used when comparing, in the range 0 to 15");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_read_mask_bits", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_bitset_array_sdna(prop, nullptr, "stencil_read_mask", 1 << 0, 4);
+  RNA_def_property_ui_text(prop, "Stencil Read Mask Bits", "User stencil bits used when comparing");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_write_mask", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "stencil_write_mask");
+  RNA_def_property_range(prop, 0, 15);
+  RNA_def_property_ui_text(prop,
+                           "Stencil Write Mask",
+                           "User stencil bit mask used when replacing, in the range 0 to 15");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_write_mask_bits", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_bitset_array_sdna(prop, nullptr, "stencil_write_mask", 1 << 0, 4);
+  RNA_def_property_ui_text(prop, "Stencil Write Mask Bits", "User stencil bits used when writing");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_test", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_test");
+  RNA_def_property_enum_items(prop, prop_eevee_stencil_test_items);
+  RNA_def_property_ui_text(prop, "Stencil Test", "Comparison used by the material stencil test");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_pass_op", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_pass_op");
+  RNA_def_property_enum_items(prop, prop_eevee_stencil_op_items);
+  RNA_def_property_ui_text(
+      prop, "Stencil Pass", "Operation applied to user stencil bits when the draw passes");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_fail_op", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_fail_op");
+  RNA_def_property_enum_items(prop, prop_eevee_stencil_op_items);
+  RNA_def_property_ui_text(
+      prop, "Stencil Fail", "Operation applied to user stencil bits when the stencil test fails");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "stencil_zfail_op", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "stencil_zfail_op");
+  RNA_def_property_enum_items(prop, prop_eevee_stencil_op_items);
+  RNA_def_property_ui_text(prop,
+                           "Stencil ZFail",
+                           "Operation applied to user stencil bits when the stencil test passes "
+                           "but the depth test fails");
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
 
   prop = RNA_def_property(srna, "use_transparent_shadow", PROP_BOOLEAN, PROP_NONE);
@@ -1339,6 +1845,25 @@ void RNA_def_material(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Pass Index", "Index number for the \"Material Index\" render pass");
   RNA_def_property_update(prop, NC_OBJECT, "rna_Material_update");
+
+  prop = RNA_def_property(srna, "shader_compile_status", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_material_shader_compile_status_items);
+  RNA_def_property_enum_funcs(prop, "rna_Material_shader_compile_status_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Shader Compile Status", "Current GPU shader compilation status");
+
+  prop = RNA_def_property(srna, "shader_compile_time", PROP_FLOAT, PROP_TIME_ABSOLUTE);
+  RNA_def_property_float_funcs(prop, "rna_Material_shader_compile_time_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_range(prop, 0.0f, FLT_MAX, 0.001f, 3);
+  RNA_def_property_ui_text(
+      prop, "Shader Compile Time", "GPU shader compilation wall time in seconds");
+
+  prop = RNA_def_property(srna, "shader_compile_timestamp", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop, "rna_Material_shader_compile_timestamp_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_flag(prop, PROP_HIDDEN);
+  RNA_def_property_ui_text(prop, "Shader Compile Timestamp", "Latest GPU shader compilation count");
 
   /* nodetree */
   prop = RNA_def_property(srna, "node_tree", PROP_POINTER, PROP_NONE);

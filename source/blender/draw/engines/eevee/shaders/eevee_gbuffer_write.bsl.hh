@@ -46,9 +46,11 @@ using Header = gbuffer::Header;
 ClosurePacking pack_closure(const PackParameters &srt, ClosureUndetermined cl)
 {
   ClosurePacking cl_packed;
-  cl_packed.mode = gbuffer::closure_type_to_mode(cl.type, gbuffer::color_is_grayscale(cl.color));
+  cl_packed.mode = gbuffer::closure_type_to_mode(
+      cl.type, gbuffer::color_is_grayscale(cl.color) && !closure_is_anisotropic(cl) &&
+                   !closure_is_npr_reflection(cl));
 
-  if (cl.weight() <= CLOSURE_WEIGHT_CUTOFF) {
+  if (closure_is_empty(cl)) {
     cl_packed.mode = GBUF_NONE;
   }
   /* Common to all configs. */
@@ -185,7 +187,7 @@ struct Packer {
   /* Packed GBuffer data in layer indexing. */
   [[capacity(gbuffer_layer_max)]] ClosurePacking closures[GBUFFER_LAYER_MAX];
   /* Additional info to be stored inside the normal stack. */
-  float additional_info;
+  float2 additional_info;
   /* Header containing which closures are encoded and which normals are used. */
   Header header;
 
@@ -329,7 +331,7 @@ struct Packer {
     }
 
     if (this->header.has_additional_data()) {
-      data.additional_info = float2(this->additional_info);
+      data.additional_info = this->additional_info;
       set_flag_from_test(used_layers, true, ADDITIONAL_DATA);
     }
 
@@ -354,17 +356,21 @@ struct InputClosures {
  * - surface_N     : packed surface normal.
  * - thickness     : object thickness, packed in additional information if a closure needs it.
  * - use_object_id : if surface uses a dedicated object id layer. Should only be on if needed.
+ * - use_surface_depth: true if the additional-data layer stores the original surface depth.
  */
 Packed pack(const PackParameters &srt,
             InputClosures cl_data,
             float3 Ng,
             packed_float3 surface_N,
             Thickness thickness,
-            bool use_object_id)
+            bool use_object_id,
+            bool use_surface_depth = false,
+            float surface_depth = 0.0f)
 {
   Packer packer;
   packer.header = Header::zero();
   packer.header.use_object_id_set(use_object_id);
+  packer.header.use_surface_depth_set(use_surface_depth);
 
   for (int i = 0; i < 3 /* GBUFFER_LAYER_MAX */; i++) [[unroll]] {
     if (srt.gbuffer_layer_max > i) [[static_branch]] {
@@ -379,7 +385,7 @@ Packed pack(const PackParameters &srt,
   }
 
   if (packer.header.has_additional_data()) {
-    packer.additional_info = gbuffer::AdditionalInfo::pack(thickness).x;
+    packer.additional_info = gbuffer::AdditionalInfo::pack(thickness, surface_depth);
   }
 
   /* ---- Switch from Bin to Layer order. ---- */

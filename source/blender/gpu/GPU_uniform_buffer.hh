@@ -22,6 +22,7 @@
 namespace blender {
 
 struct GPUInput;
+struct GPUMaterial;
 
 namespace gpu {
 class UniformBuf;
@@ -34,7 +35,9 @@ gpu::UniformBuf *GPU_uniformbuf_create_ex(size_t size, const void *data, const c
  * \param inputs: ListBaseT<LinkData>
  * \return nullptr if failed to create or if `inputs` is empty.
  */
-gpu::UniformBuf *GPU_uniformbuf_create_from_list(ListBaseT<LinkData> *inputs, const char *name);
+gpu::UniformBuf *GPU_uniformbuf_create_from_list(ListBaseT<LinkData> *inputs,
+                                                 const char *name,
+                                                 GPUMaterial *material = nullptr);
 
 /* Sort input list in order to ensure minimum padding. */
 void GPU_uniformbuf_inputs_sort(ListBaseT<LinkData> *inputs);
@@ -60,6 +63,7 @@ void GPU_uniformbuf_clear_to_zero(gpu::UniformBuf *ubo);
 #define GPU_ATTRIBUTE_UBO_BLOCK_NAME "unf_attrs"
 #define GPU_LAYER_ATTRIBUTE_UBO_BLOCK_NAME "drw_layer_attrs"
 constexpr static int GPU_NODE_TREE_UBO_SLOT = 0;
+constexpr static int GPU_ATTRIBUTE_UBO_SLOT = 8;
 
 #define GPU_UBO_FREE_SAFE(ubo) \
   do { \

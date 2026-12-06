@@ -41,6 +41,7 @@ extern "C" {
 #define SHADER_SOURCE(filename_underscore, filename, filepath) \
   extern char datatoc_##filename_underscore[];
 #include "glsl_compositor_source_list.h"
+/* Keep the registered source tables recompiling when draw-side generated source lists change. */
 #include "glsl_draw_source_list.h"
 #include "glsl_eevee_source_list.h"
 #include "glsl_gpencil_source_list.h"
@@ -424,10 +425,20 @@ struct GPUSource {
     using namespace shader;
     /* Auto dependency injection for debug capabilities. */
     if (flag_is_set(builtins, BuiltinBits::USE_PRINTF)) {
-      dependencies.append_non_duplicates(dict.lookup("gpu_shader_print_lib.glsl"));
+      GPUSource *printf_source = dict.lookup_default("gpu_shader_print_lib.glsl", nullptr);
+      if (printf_source == nullptr) {
+        print_error(source, 0, "Auto dependency not found : gpu_shader_print_lib.glsl");
+        return 1;
+      }
+      dependencies.append_non_duplicates(printf_source);
     }
     if (flag_is_set(builtins, BuiltinBits::USE_DEBUG_DRAW)) {
-      dependencies.append_non_duplicates(dict.lookup("draw_debug_draw.bsl.hh"));
+      GPUSource *debug_draw_source = dict.lookup_default("draw_debug_draw.bsl.hh", nullptr);
+      if (debug_draw_source == nullptr) {
+        print_error(source, 0, "Auto dependency not found : draw_debug_draw_lib.glsl");
+        return 1;
+      }
+      dependencies.append_non_duplicates(debug_draw_source);
     }
 
     for (auto dependency_name : dependencies_names) {
@@ -481,7 +492,7 @@ struct GPUSource {
       /* Linear lookup since we won't have more than a few per shaders.
        * Also avoid the complexity of a Map in info creation. */
       for (const shader::GeneratedSource &generated_src : generated_sources) {
-        if (generated_src.filename == this->filename) {
+        if (StringRefNull(generated_src.filename) == this->filename) {
           gen_src = &generated_src;
           break;
         }
@@ -502,6 +513,10 @@ struct GPUSource {
     if (!flag_is_set(this->builtins, shader::BuiltinBits::RUNTIME_GENERATED)) {
       included.append(this->source);
       for (const auto &dependency : this->dependencies) {
+        if (dependency == nullptr) {
+          std::cerr << "Null dependency in shader source : " << this->filename << std::endl;
+          return;
+        }
         /* WATCH: Recursive. */
         dependency->source_get(result, included, generated_sources, dict, *this);
       }
@@ -513,7 +528,7 @@ struct GPUSource {
     if (gen_src) {
       included.append(gen_src->content);
       /* Include dependencies before the generated file. */
-      for (const auto &dependency_name : gen_src->dependencies) {
+      for (const StringRefNull dependency_name : gen_src->dependencies) {
         BLI_assert_msg(dependency_name != this->filename, "Recursive include");
 
         GPUSource *dependency_source = dict.lookup_default(dependency_name, nullptr);
@@ -575,6 +590,7 @@ namespace shader {
 
 #include "glsl_compositor_metadata_list.hh"
 #include "glsl_draw_metadata_list.hh"
+/* Generated metadata for all GPU shader sources, including material node functions. */
 #include "glsl_eevee_metadata_list.hh"
 #include "glsl_gpencil_metadata_list.hh"
 #include "glsl_gpu_metadata_list.hh"
@@ -766,9 +782,14 @@ Vector<StringRefNull> gpu_shader_dependency_get_resolved_source(
     const StringRefNull shader_name)
 {
   Vector<StringRefNull> result;
+  if (g_sources == nullptr) {
+    std::cerr << "Error source registry is not initialized : " << shader_source_name << std::endl;
+    return result;
+  }
   GPUSource *src = g_sources->lookup_default(shader_source_name, nullptr);
   if (src == nullptr) {
     std::cerr << "Error source not found : " << shader_source_name << std::endl;
+    return result;
   }
   CLOG_TRACE(&LOG, "Resolved Source Tree (Mermaid flowchart) %s", shader_name.c_str());
   if (CLOG_CHECK(&LOG, CLG_LEVEL_TRACE)) {
@@ -783,9 +804,14 @@ Vector<StringRefNull> gpu_shader_dependency_get_resolved_source(
 
 StringRefNull gpu_shader_dependency_get_source(const StringRefNull shader_source_name)
 {
+  if (g_sources == nullptr) {
+    std::cerr << "Error source registry is not initialized : " << shader_source_name << std::endl;
+    return "";
+  }
   GPUSource *src = g_sources->lookup_default(shader_source_name, nullptr);
   if (src == nullptr) {
     std::cerr << "Error source not found : " << shader_source_name << std::endl;
+    return "";
   }
   return src->source;
 }

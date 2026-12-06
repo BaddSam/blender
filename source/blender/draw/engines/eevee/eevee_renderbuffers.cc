@@ -23,7 +23,7 @@ namespace blender::eevee {
 
 void RenderBuffers::init()
 {
-  const eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
+  const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
 
   data.color_len = 0;
   data.value_len = 0;
@@ -49,11 +49,13 @@ void RenderBuffers::init()
   data.specular_color_id = pass_index_get(EEVEE_RENDER_PASS_SPECULAR_COLOR,
                                           EEVEE_RENDER_PASS_SPECULAR_LIGHT);
   data.volume_light_id = pass_index_get(EEVEE_RENDER_PASS_VOLUME_LIGHT);
-  data.emission_id = pass_index_get(EEVEE_RENDER_PASS_EMIT);
+  emission_pass_id_ = pass_index_get(EEVEE_RENDER_PASS_EMIT);
+  data.emission_id = emission_pass_id_;
   data.environment_id = pass_index_get(EEVEE_RENDER_PASS_ENVIRONMENT);
   data.shadow_id = pass_index_get(EEVEE_RENDER_PASS_SHADOW);
   data.ambient_occlusion_id = pass_index_get(EEVEE_RENDER_PASS_AO);
   data.transparent_id = pass_index_get(EEVEE_RENDER_PASS_TRANSPARENT);
+  data.outline_id = pass_index_get(EEVEE_RENDER_PASS_OUTLINE);
   data.denoising_depth_id = (enabled_passes & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? 0 : -1;
   data.denoising_normal_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_NORMAL);
   data.denoising_roughness_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_ROUGHNESS);
@@ -61,11 +63,12 @@ void RenderBuffers::init()
   data.denoising_specular_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
 
   data.aovs = inst_.film.aovs_info;
+  data.line_aov_marker_info = int4(-1, 0, 0, 0);
 }
 
-void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format)
+int RenderBuffers::acquire(int2 extent)
 {
-  const eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
+  const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
 
   extent_ = extent;
 
@@ -78,7 +81,13 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
                                            GPU_TEXTURE_USAGE_ATTACHMENT;
 
   /* Depth and combined are always needed. */
-  depth_tx.acquire_2d(extent, depth_format, usage_attachment_read);
+  /* Texture usage must include views from the first allocation: ensure_2d does not compare usage.
+   */
+  int created = depth_tx.ensure_2d(
+      depth_format, extent, usage_attachment_read | GPU_TEXTURE_USAGE_FORMAT_VIEW);
+  /* TODO(fclem): depth_tx should ideally be a texture from pool but we need stencil_view
+   * which is currently unsupported by pool textures. */
+  // depth_tx.acquire(extent, depth_format);
   combined_tx.acquire_2d(extent, color_format);
 
   eGPUTextureUsage usage_attachment_read_write = GPU_TEXTURE_USAGE_ATTACHMENT |
@@ -87,16 +96,31 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
 
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
+  const bool use_prepass_normal = inst_.pipelines.has_raycast || inst_.outline.enabled() ||
+                                  inst_.lights.needs_front_light_shader() ||
+                                  inst_.pipelines.deferred.uses_hardware_shadow_prepass();
   if (inst_.pipelines.has_raycast) {
-    raycast_depth_tx.acquire_2d(extent, raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    raycast_depth_tx.acquire_2d(extent, depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(extent, object_id_format, usage_attachment_read);
-    prepass_normal_tx.acquire_2d(extent, prepass_normal_format, usage_attachment_read);
   }
   else {
     /* Still acquire them, since the passes can't conditionally bind textures. */
-    raycast_depth_tx.acquire_2d(int2(1), raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    raycast_depth_tx.acquire_2d(int2(1), depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(int2(1), object_id_format, GPU_TEXTURE_USAGE_SHADER_READ);
+  }
+  if (use_prepass_normal) {
+    prepass_normal_tx.acquire_2d(extent, prepass_normal_format, usage_attachment_read);
+  }
+  else {
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
+  }
+  if (inst_.raytracing.use_hardware_shadows()) {
+    const bool needed = inst_.pipelines.needs_hardware_receiver_data();
+    hwrt_receiver_id_tx.acquire_2d(needed ? extent : int2(1),
+                                    inst_.pipelines.has_hardware_receiver_depth ?
+                                        gpu::TextureFormat::UINT_32_32 : gpu::TextureFormat::UINT_32,
+                                    usage_attachment_read);
+    hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
   }
 
   const bool do_motion_vectors_swizzle = vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;
@@ -105,17 +129,43 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
     GPU_texture_swizzle_set(vector_tx, "rgrg");
   }
 
-  int color_len = data.color_len + data.aovs.color_len;
-  int value_len = data.value_len + data.aovs.value_len;
+  int color_len = data.color_len + data.aovs.color_len +
+                  inst_.native_postfx_outputs.color_len_get();
+  int value_len = data.value_len + data.aovs.value_len +
+                  inst_.native_postfx_outputs.value_len_get();
+  data.line_aov_marker_info.x = inst_.geometry_lines.uses_aov() ? color_len : -1;
+  for (int i = 0; i < AOV_MAX; i++) {
+    int &marker = data.line_aov_marker_layers[i / 4][i % 4];
+    marker = -1;
+    if (i < data.aovs.color_len + data.aovs.value_len &&
+        inst_.geometry_lines.uses_aov(data.aovs.hash[i / 4][i % 4], i >= data.aovs.color_len))
+    {
+      marker = color_len;
+      color_len += 2;
+    }
+  }
 
-  rp_color_tx.acquire_2d_array((color_len > 0) ? extent : int2(1),
-                               math::max(1, color_len),
-                               color_format,
-                               usage_attachment_read_write);
-  rp_value_tx.acquire_2d_array((value_len > 0) ? extent : int2(1),
-                               math::max(1, value_len),
-                               float_format,
-                               usage_attachment_read_write);
+  data.emission_id = emission_pass_id_;
+  if (data.emission_id < 0 && inst_.pipelines.needs_npr_emission) {
+    data.emission_id = color_len++;
+  }
+
+  created += rp_color_tx.ensure_2d_array(color_format,
+                                         (color_len > 0) ? extent : int2(1),
+                                         math::max(1, color_len),
+                                         usage_attachment_read_write);
+  created += rp_value_tx.ensure_2d_array(float_format,
+                                         (value_len > 0) ? extent : int2(1),
+                                         math::max(1, value_len),
+                                         usage_attachment_read_write);
+  if (data.line_aov_marker_info.x >= 0) {
+    /* Only requested by a live brush AOV field. Zero is an unwritten marker,
+     * independent of the AOV's numerical value. Clear every sample. */
+    rp_color_tx.clear(float4(0));
+  }
+  /* acquire() follows the main-view uniform upload; publish the current optional
+   * marker layout before any Deferred surface shader writes an AOV. */
+  inst_.uniform_data.data.push_update();
 
   const gpu::TextureFormat cryptomatte_format = gpu::TextureFormat::SFLOAT_32_32_32_32;
   cryptomatte_tx.acquire_2d(pass_extent(EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT |
@@ -123,12 +173,32 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
                                         EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL),
                             cryptomatte_format,
                             GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+
+  const eGPUTextureUsage outline_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_SHADER_WRITE;
+  const bool use_outline_buffers = inst_.scene->eevee.use_outline != 0;
+  const int2 outline_extent = use_outline_buffers ? extent : int2(1);
+  outline_color_tx.acquire_2d(
+      outline_extent, gpu::TextureFormat::SFLOAT_16_16_16_16, outline_usage);
+  /* Keep source data in one image binding: the optional third layer holds source and receiver
+   * instance IDs. This also works on backends limited to the existing eight image slots. */
+  outline_info_tx.acquire_2d_array(
+      outline_extent,
+      use_outline_buffers && inst_.scene->eevee.outline_surface_identity == 1 ? 3 : 2,
+      gpu::TextureFormat::UINT_32_32_32_32,
+      outline_usage);
+  outline_color_tx.clear(float4(0.0f));
+  outline_info_tx.clear(uint4(0u));
+  return created;
 }
 
 void RenderBuffers::release()
 {
-  depth_tx.release();
+  /* Persistent depth owns stencil views and is reused by the next acquire(). */
   combined_tx.release();
+  stencil_value_tx.release();
+  stencil_surface_value_tx.release();
+  stencil_surface_depth_tx.release();
 
   const bool do_motion_vectors_swizzle = vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;
   if (do_motion_vectors_swizzle) {
@@ -138,17 +208,20 @@ void RenderBuffers::release()
   vector_tx.release();
   raycast_depth_tx.release();
   object_id_tx.release();
+  hwrt_receiver_id_tx.release();
   prepass_normal_tx.release();
 
   cryptomatte_tx.release();
-
-  rp_color_tx.release();
-  rp_value_tx.release();
+  outline_color_tx.release();
+  outline_info_tx.release();
 }
 
 gpu::TextureFormat RenderBuffers::vector_tx_format()
 {
-  const eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
+  if (inst_.is_dlss_guide_render) {
+    return gpu::TextureFormat::SFLOAT_16_16;
+  }
+  const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
   bool do_full_vector_render_pass = ((enabled_passes & EEVEE_RENDER_PASS_VECTOR) ||
                                      inst_.motion_blur.postfx_enabled()) &&
                                     !inst_.is_viewport();

@@ -117,7 +117,7 @@ void ResourceBind::execute() const
       GPU_indexbuf_bind_as_ssbo(is_reference ? *index_buf_ref : index_buf, slot);
       break;
     case ResourceBind::Type::TopLevelAS:
-      tlas->bind(slot);
+      (is_reference ? *tlas_ref : tlas)->bind(slot);
       break;
   }
 }
@@ -273,7 +273,15 @@ void DrawIndirect::execute(RecordingState &state) const
   state.front_facing_set(res_id.has_inverted_handedness());
 
   gpu::Batch *gpu_batch = batch->gpu_batch();
-  GPU_batch_draw_indirect(gpu_batch, *indirect_buf, 0);
+  if (is_primitive_expansion()) {
+    GPU_batch_bind_as_resources(gpu_batch, state.shader, state.specialization_constants_get());
+    gpu::Batch *proc_batch = procedural_batch_get(GPUPrimType(expand_prim_type))->gpu_batch();
+    GPU_batch_set_shader(proc_batch, state.shader, state.specialization_constants_get());
+    GPU_batch_draw_indirect(proc_batch, *indirect_buf, indirect_offset);
+    return;
+  }
+  GPU_batch_set_shader(gpu_batch, state.shader, state.specialization_constants_get());
+  GPU_batch_draw_indirect(gpu_batch, *indirect_buf, indirect_offset);
 }
 
 void Dispatch::execute(RecordingState &state) const
@@ -315,7 +323,12 @@ void StateSet::execute(RecordingState &recording_state) const
   bool state_changed = assign_if_different(recording_state.pipeline_state, new_state);
   bool clip_changed = assign_if_different(recording_state.clip_plane_count, clip_plane_count);
 
-  if (!state_changed && !clip_changed) {
+  const GPUStencilTest stencil_test = to_stencil_test(new_state);
+  const GPUStencilOp stencil_op = to_stencil_op(new_state);
+  bool stencil_test_changed = assign_if_different(recording_state.stencil_test, stencil_test);
+  bool stencil_op_changed = assign_if_different(recording_state.stencil_op, stencil_op);
+
+  if (!state_changed && !clip_changed && !stencil_test_changed && !stencil_op_changed) {
     return;
   }
 
@@ -323,8 +336,8 @@ void StateSet::execute(RecordingState &recording_state) const
                 to_blend(new_state),
                 to_face_cull_test(new_state),
                 to_depth_test(new_state),
-                to_stencil_test(new_state),
-                to_stencil_op(new_state),
+                stencil_test,
+                stencil_op,
                 to_provoking_vertex(new_state));
 
   if (new_state & DRW_STATE_CLIP_CONTROL_UNIT_RANGE) {
@@ -368,6 +381,20 @@ void StencilSet::execute() const
   GPU_stencil_write_mask_set(write_mask);
   GPU_stencil_compare_mask_set(compare_mask);
   GPU_stencil_reference_set(reference);
+}
+
+void StencilTestSet::execute(RecordingState &state) const
+{
+  if (assign_if_different(state.stencil_test, test)) {
+    GPU_stencil_test(test);
+  }
+}
+
+void StencilOpSet::execute(RecordingState &state) const
+{
+  if (assign_if_different(state.stencil_op, operation)) {
+    GPU_stencil_operation_set(operation);
+  }
 }
 
 void TextureCopy::execute() const
@@ -603,8 +630,9 @@ std::string DrawMulti::serialize(const std::string &line_prefix) const
 {
   DrawMultiBuf::DrawGroupBuf &groups = multi_draw_buf->group_buf_;
 
-  MutableSpan<DrawPrototype> prototypes(multi_draw_buf->prototype_buf_.data(),
-                                        multi_draw_buf->prototype_count_);
+  Vector<DrawPrototype> prototypes(
+      Span<DrawPrototype>(multi_draw_buf->prototype_buf_.data(), multi_draw_buf->prototype_count_));
+  prototypes.extend(multi_draw_buf->range_prototypes_);
 
   /* This emulates the GPU sorting but without the unstable draw order. */
   std::ranges::sort(prototypes, [](const DrawPrototype &a, const DrawPrototype &b) {
@@ -613,7 +641,7 @@ std::string DrawMulti::serialize(const std::string &line_prefix) const
 
   /* Compute prefix sum to have correct offsets. */
   uint prefix_sum = 0u;
-  for (DrawGroup &group : groups) {
+  for (DrawGroup &group : groups.as_span().take_front(multi_draw_buf->group_count_)) {
     group.start = prefix_sum;
     prefix_sum += group.front_facing_counter + group.back_facing_counter;
   }
@@ -630,7 +658,8 @@ std::string DrawMulti::serialize(const std::string &line_prefix) const
     intptr_t offset = grp.start;
 
     if (grp.back_facing_counter > 0) {
-      for (DrawPrototype &proto : prototypes.slice_safe({offset, grp.back_facing_counter})) {
+      for (const DrawPrototype &proto :
+           prototypes.as_span().slice_safe({offset, grp.back_facing_counter})) {
         BLI_assert(proto.group_id == group_index);
         ResourceID res_id(proto.res_id);
         BLI_assert(res_id.has_inverted_handedness());
@@ -642,7 +671,8 @@ std::string DrawMulti::serialize(const std::string &line_prefix) const
     }
 
     if (grp.front_facing_counter > 0) {
-      for (DrawPrototype &proto : prototypes.slice_safe({offset, grp.front_facing_counter})) {
+      for (const DrawPrototype &proto :
+           prototypes.as_span().slice_safe({offset, grp.front_facing_counter})) {
         BLI_assert(proto.group_id == group_index);
         ResourceID res_id(proto.res_id);
         BLI_assert(!res_id.has_inverted_handedness());
@@ -663,7 +693,8 @@ std::string DrawMulti::serialize(const std::string &line_prefix) const
 
 std::string DrawIndirect::serialize() const
 {
-  return std::string(".draw_indirect()");
+  return is_primitive_expansion() ? std::string(".draw_expand_indirect()") :
+                                    std::string(".draw_indirect()");
 }
 
 std::string Dispatch::serialize() const
@@ -725,6 +756,20 @@ std::string StencilSet::serialize() const
   std::stringstream ss;
   ss << ".stencil_set(write_mask=0b" << std::bitset<8>(write_mask) << ", reference=0b"
      << std::bitset<8>(reference) << ", compare_mask=0b" << std::bitset<8>(compare_mask) << ")";
+  return ss.str();
+}
+
+std::string StencilTestSet::serialize() const
+{
+  return ".stencil_test_set(" + std::to_string(test) + ")";
+}
+
+std::string StencilOpSet::serialize() const
+{
+  std::stringstream ss;
+  ss << ".stencil_op_set(fail=" << GPU_stencil_op_stencil_fail(operation)
+     << ", zfail=" << GPU_stencil_op_depth_fail(operation)
+     << ", pass=" << GPU_stencil_op_depth_pass(operation) << ")";
   return ss.str();
 }
 
@@ -863,16 +908,37 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
   }
 
   group_buf_.push_update();
-  prototype_buf_.push_update();
   /* Allocate enough for the expansion pass. */
   resource_id_buf_.get_or_resize(resource_id_count_ * view_len * (use_custom_ids ? 2 : 1));
   /* Two commands per group (inverted and non-inverted scale). */
   command_buf_.get_or_resize(group_count_ * 2);
 
-  if (prototype_count_ > 0) {
+  uint legacy_len = prototype_count_;
+  uint range_len = range_prototypes_.size();
+  uint legacy_groups = divide_ceil_u(legacy_len, DRW_COMMAND_GROUP_SIZE);
+  if (legacy_groups + range_len > uint(GPU_max_work_group_count(0))) {
+    /* Many short ranges can need extra groups due to padding. Fall back to packed workgroups. */
+    for (const DrawPrototype &range : range_prototypes_) {
+      for (uint i = 0; i < range.instance_len; i++) {
+        DrawPrototype &proto = prototype_buf_.get_or_resize(legacy_len++);
+        proto = {range.group_id, range.res_id + i, range.custom_id, 1};
+      }
+    }
+    range_len = 0;
+    legacy_groups = divide_ceil_u(legacy_len, DRW_COMMAND_GROUP_SIZE);
+  }
+  else if (range_len > 0) {
+    prototype_buf_.get_or_resize(legacy_len + range_len - 1);
+    prototype_buf_.as_span().slice(legacy_len, range_len).copy_from(range_prototypes_);
+  }
+
+  if (legacy_len + range_len > 0) {
+    GPU_storagebuf_usage_size_set(prototype_buf_, (legacy_len + range_len) * sizeof(DrawPrototype));
+    prototype_buf_.push_update();
     gpu::Shader *shader = DRW_shader_draw_command_generate_get();
     GPU_shader_bind(shader);
-    GPU_shader_uniform_1i(shader, "prototype_len", prototype_count_);
+    GPU_shader_uniform_1i(shader, "prototype_len", legacy_len);
+    GPU_shader_uniform_1i(shader, "legacy_groups", legacy_groups);
     GPU_shader_uniform_1i(shader, "visibility_word_per_draw", visibility_word_per_draw);
     GPU_shader_uniform_1i(shader, "view_len", view_len);
     GPU_shader_uniform_1i(shader, "view_shift", log2_ceil_u(view_len));
@@ -882,7 +948,7 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
     GPU_storagebuf_bind(prototype_buf_, GPU_shader_get_ssbo_binding(shader, "prototype_buf"));
     GPU_storagebuf_bind(command_buf_, GPU_shader_get_ssbo_binding(shader, "command_buf"));
     GPU_storagebuf_bind(resource_id_buf_, DRW_RESOURCE_ID_SLOT);
-    GPU_compute_dispatch(shader, divide_ceil_u(prototype_count_, DRW_COMMAND_GROUP_SIZE), 1, 1);
+    GPU_compute_dispatch(shader, legacy_groups + range_len, 1, 1);
     /* TODO(@fclem): Investigate moving the barrier in the bind function. */
     GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
     GPU_storagebuf_sync_as_indirect_buffer(command_buf_);

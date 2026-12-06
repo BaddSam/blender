@@ -30,6 +30,12 @@
 
 namespace blender::gpu {
 
+static void clear_gl_errors()
+{
+  for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {
+  }
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Creation & Deletion
  * \{ */
@@ -70,6 +76,10 @@ bool GLTexture::init_internal()
   const bool is_cubemap = bool(type_ == GPU_TEXTURE_CUBE);
   const int dimensions = (is_cubemap) ? 2 : this->dimensions_count();
 
+  /* Attribute allocation errors to the storage call below. This lets callers reliably fall back
+   * when the driver accepts the proxy check but the real storage allocation runs out of memory. */
+  clear_gl_errors();
+
   switch (dimensions) {
     default:
     case 1:
@@ -81,6 +91,9 @@ bool GLTexture::init_internal()
     case 3:
       glTexStorage3D(target_, mipmaps_, internal_format, w_, h_, d_);
       break;
+  }
+  if (glGetError() != GL_NO_ERROR) {
+    return false;
   }
   this->mip_range_set(0, mipmaps_ - 1);
 
@@ -315,9 +328,19 @@ void GLTexture::update_sub(int mip,
 
   GLContext::state_manager_active_get()->texture_bind_temp(this);
   if (type_ == GPU_TEXTURE_CUBE) {
+    const size_t pixel_size = (clamped_half_buffer || short_buffer) ?
+                                  to_component_len(format_) * sizeof(uint16_t) :
+                                  to_bytesize(format_, type);
+    const size_t face_size = size_t(extent[0]) * size_t(extent[1]) * pixel_size;
     for (int i = 0; i < extent[2]; i++) {
       GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + offset[2] + i;
-      glTexSubImage2D(target, mip, UNPACK2(offset), UNPACK2(extent), gl_format, gl_type, data);
+      glTexSubImage2D(target,
+                      mip,
+                      UNPACK2(offset),
+                      UNPACK2(extent),
+                      gl_format,
+                      gl_type,
+                      POINTER_OFFSET(data, size_t(i) * face_size));
     }
   }
   else if (format_flag_ & GPU_FORMAT_COMPRESSED) {

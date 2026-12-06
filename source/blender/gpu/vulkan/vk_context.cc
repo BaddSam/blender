@@ -168,7 +168,9 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
                                             VkPipelineStageFlags wait_dst_stage_mask,
                                             VkSemaphore wait_semaphore,
                                             VkSemaphore signal_semaphore,
-                                            VkFence signal_fence)
+                                            VkFence signal_fence,
+                                            uint64_t wait_semaphore_value,
+                                            uint64_t signal_semaphore_value)
 {
   if (has_active_framebuffer()) {
     VKFrameBuffer &framebuffer = *active_framebuffer_get();
@@ -177,9 +179,13 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
     }
   }
   VKDevice &device = VKBackend::get().device;
-  push_constants_pool.ensure_uploaded();
+  if (!device.submission_failed()) {
+    push_constants_pool.ensure_uploaded();
+  }
   push_constants_pool.discard();
-  descriptor_set_get().upload_descriptor_sets();
+  if (!device.submission_failed()) {
+    descriptor_set_get().upload_descriptor_sets();
+  }
   TimelineValue timeline = device.render_graph_submit(
       &render_graph_.value().get(),
       discard_pool,
@@ -189,7 +195,9 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
       wait_dst_stage_mask,
       wait_semaphore,
       signal_semaphore,
-      signal_fence);
+      signal_fence,
+      wait_semaphore_value,
+      signal_semaphore_value);
   render_graph_.reset();
   streaming_buffers_.clear();
   if (bool(flags & RenderGraphFlushFlags::RENEW_RENDER_GRAPH)) {
@@ -205,6 +213,24 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
     }
   }
   return timeline;
+}
+
+bool VKContext::external_textures_transfer(Texture *const *textures, const int count, const bool acquire)
+{
+  VKContext &context = *this;
+  const uint32_t queue_family = gpu::VKBackend::get().device.queue_family_get();
+  for (int i = 0; i < count; ++i) {
+    if (textures[i] == nullptr) { return false; }
+    auto &texture = *static_cast<gpu::VKTexture *>(textures[i]);
+    gpu::render_graph::VKSynchronizationNode::CreateInfo info = {};
+    info.vk_image = texture.vk_image_handle();
+    info.vk_image_layout = VK_IMAGE_LAYOUT_GENERAL;
+    info.vk_image_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    info.src_queue_family = acquire ? VK_QUEUE_FAMILY_EXTERNAL : queue_family;
+    info.dst_queue_family = acquire ? queue_family : VK_QUEUE_FAMILY_EXTERNAL;
+    context.render_graph().add_node(info);
+  }
+  return true;
 }
 
 void VKContext::finish()

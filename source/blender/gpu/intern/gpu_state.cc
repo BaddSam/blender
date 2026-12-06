@@ -77,6 +77,11 @@ void GPU_stencil_test(GPUStencilTest test)
   SET_IMMUTABLE_STATE(stencil_test, test);
 }
 
+void GPU_stencil_operation_set(GPUStencilOp operation)
+{
+  SET_IMMUTABLE_STATE(stencil_op, operation);
+}
+
 void GPU_line_smooth(bool enable)
 {
   SET_IMMUTABLE_STATE(line_smooth, enable);
@@ -173,6 +178,11 @@ void GPU_program_point_size(bool enable)
 void GPU_scissor_test(bool enable)
 {
   Context::get()->active_fb->scissor_test_set(enable);
+}
+
+bool GPU_scissor_test_get()
+{
+  return Context::get()->active_fb->scissor_test_get();
 }
 
 void GPU_scissor(int x, int y, int width, int height)

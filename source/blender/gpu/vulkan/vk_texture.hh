@@ -57,6 +57,7 @@ class VKTexture : public Texture {
   VkImageUsageFlags vk_image_usage_ = 0;
   VmaAllocation allocation_ = VK_NULL_HANDLE;
   VmaAllocationInfo allocation_info_ = {};
+  VkDeviceMemory external_memory_ = VK_NULL_HANDLE;
 
   /**
    * Image views are owned by VKTexture. When a specific image view is needed it will be created
@@ -168,6 +169,7 @@ class VKTexture : public Texture {
   bool init_internal() override;
   bool init_internal(VertBuf *vbo) override;
   bool init_internal(gpu::Texture *src, bool use_stencil) override;
+  bool init_internal_external_2D(const GPUExternalTextureHandle &external) override;
   /* Initialize VKTexture with a swapchain image. */
   void init_swapchain(VkImage vk_image, ResourceHandle resource_handle, TextureFormat gpu_format);
 

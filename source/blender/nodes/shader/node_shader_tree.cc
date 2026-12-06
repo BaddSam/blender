@@ -44,6 +44,7 @@
 #include "UI_resources.hh"
 
 #include "NOD_shader.h"
+#include "NOD_shader_nodes_inline.hh"
 
 #include "node_common.h"
 #include "node_exec.hh"
@@ -76,7 +77,20 @@ static void shader_get_from_context(const bContext *C,
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   Object *ob = BKE_view_layer_active_object_get(view_layer);
 
-  if (snode->shaderfrom == SNODE_SHADER_OBJECT) {
+  if (ELEM(snode->shaderfrom, SNODE_SHADER_OBJECT, SNODE_SHADER_NPR)) {
+    bNodeTree *world_nprtree = (scene->world != nullptr) ? npr_tree_get(scene->world->nodetree) :
+                                                           nullptr;
+    if (snode->shaderfrom == SNODE_SHADER_NPR && world_nprtree != nullptr) {
+      const bool is_world_npr_context = snode->from == &scene->world->id ||
+                                        ELEM(snode->id, &scene->world->id, &world_nprtree->id) ||
+                                        snode->nodetree == scene->world->nodetree;
+      if (is_world_npr_context) {
+        *r_from = &scene->world->id;
+        *r_id = &world_nprtree->id;
+        *r_ntree = world_nprtree;
+        return;
+      }
+    }
     if (ob) {
       *r_from = &ob->id;
       if (ob->type == OB_LAMP) {
@@ -88,6 +102,11 @@ static void shader_get_from_context(const bContext *C,
         if (ma) {
           *r_id = &ma->id;
           *r_ntree = ma->nodetree;
+          if (snode->shaderfrom == SNODE_SHADER_NPR) {
+            bNodeTree *nprtree = npr_tree_get_from_mat(ma);
+            *r_id = (nprtree != nullptr) ? &nprtree->id : nullptr;
+            *r_ntree = nprtree;
+          }
         }
       }
     }
@@ -102,11 +121,22 @@ static void shader_get_from_context(const bContext *C,
     }
   }
 #endif
-  else { /* SNODE_SHADER_WORLD */
+  else if (snode->shaderfrom == SNODE_SHADER_WORLD) {
     if (scene->world) {
       *r_from = nullptr;
       *r_id = &scene->world->id;
       *r_ntree = scene->world->nodetree;
+    }
+  }
+  else if (snode->shaderfrom == SNODE_SHADER_FILTER) {
+    if (snode->id != nullptr && GS(snode->id->name) == ID_MA) {
+      Material *ma = reinterpret_cast<Material *>(snode->id);
+      if (ma->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+        *r_from = nullptr;
+        *r_id = &ma->id;
+        *r_ntree = ma->nodetree;
+        return;
+      }
     }
   }
 }
@@ -424,6 +454,9 @@ static bool ntree_shader_implicit_closure_cast(bNodeTree *ntree)
   for (bNodeLink &link : ntree->links.items_mutable()) {
     if ((link.fromsock->type != SOCK_SHADER) && (link.tosock->type == SOCK_SHADER)) {
       bNode *emission_node = bke::node_add_static_node(nullptr, *ntree, SH_NODE_EMISSION);
+      /* Identify implicit color inputs even through Mix/Add. The GPU scope decides whether
+       * this is pre-shaded diffusion input or ordinary emission; authored nodes are unchanged. */
+      emission_node->custom1 = 1;
       bNodeSocket *in_sock = ntree_shader_node_find_input(emission_node, "Color");
       bNodeSocket *out_sock = ntree_shader_node_find_output(emission_node, "Emission");
       bke::node_add_link(*ntree, *link.fromnode, *link.fromsock, *emission_node, *in_sock);
@@ -467,12 +500,20 @@ static void ntree_weight_tree_merge_weight(bNodeTree *ntree,
 static bool ntree_weight_tree_tag_nodes(bNode *fromnode, bNode *tonode, void *userdata)
 {
   int *node_count = static_cast<int *>(userdata);
+  if (tonode->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION &&
+      tonode->runtime->tmp_flag != 0)
+  {
+    /* Stop before tagging its upstream Mix/Add. That branch already has local unit weights. */
+    return false;
+  }
   bool to_node_from_weight_tree = ELEM(tonode->type_legacy,
                                        SH_NODE_ADD_SHADER,
                                        SH_NODE_MIX_SHADER,
                                        SH_NODE_OUTPUT_WORLD,
                                        SH_NODE_OUTPUT_MATERIAL,
                                        SH_NODE_SHADERTORGB);
+  to_node_from_weight_tree |= tonode->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION &&
+                             tonode->runtime->tmp_flag == 0;
   if (tonode->runtime->tmp_flag == -1 && to_node_from_weight_tree) {
     tonode->runtime->tmp_flag = *node_count;
     *node_count += (tonode->type_legacy == SH_NODE_MIX_SHADER) ? 4 : 1;
@@ -492,19 +533,16 @@ static bool ntree_weight_tree_tag_nodes(bNode *fromnode, bNode *tonode, void *us
  * with their respective weights. */
 static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node)
 {
-  bNodeLink *displace_link = nullptr;
-  bNodeSocket *displace_output = ntree_shader_node_find_input(output_node, "Displacement");
-  if (displace_output && displace_output->link) {
-    /* Remove any displacement link to avoid tagging it later on. */
-    displace_link = displace_output->link;
-    displace_output->link = nullptr;
-  }
-  bNodeLink *thickness_link = nullptr;
-  bNodeSocket *thickness_output = ntree_shader_node_find_input(output_node, "Thickness");
-  if (thickness_output && thickness_output->link) {
-    /* Remove any thickness link to avoid tagging it later on. */
-    thickness_link = thickness_output->link;
-    thickness_output->link = nullptr;
+  struct DetachedOutputLink {
+    bNodeSocket *socket;
+    bNodeLink *link;
+  };
+  Vector<DetachedOutputLink> detached_output_links;
+  for (bNodeSocket &socket : output_node->inputs) {
+    if (socket.link && socket.type != SOCK_SHADER) {
+      detached_output_links.append({&socket, socket.link});
+      socket.link = nullptr;
+    }
   }
   /* Init tmp flag. */
   for (bNode &node : ntree->nodes) {
@@ -523,6 +561,7 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
 
       switch (node.type_legacy) {
         case SH_NODE_SHADERTORGB:
+        case SH_NODE_NPR_SURFACE_DIFFUSION:
         case SH_NODE_OUTPUT_LIGHT:
         case SH_NODE_OUTPUT_WORLD:
         case SH_NODE_OUTPUT_MATERIAL: {
@@ -622,6 +661,7 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
 
         switch (node.type_legacy) {
           case SH_NODE_SHADERTORGB:
+          case SH_NODE_NPR_SURFACE_DIFFUSION:
           case SH_NODE_OUTPUT_LIGHT:
           case SH_NODE_OUTPUT_WORLD:
           case SH_NODE_OUTPUT_MATERIAL:
@@ -654,6 +694,17 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
         }
 
         if (sock.link) {
+          if (ELEM(node.type_legacy,
+                   SH_NODE_SHADERTORGB,
+                   SH_NODE_NPR_SURFACE_DIFFUSION,
+                   SH_NODE_OUTPUT_LIGHT,
+                   SH_NODE_OUTPUT_WORLD,
+                   SH_NODE_OUTPUT_MATERIAL) &&
+              sock.type != SOCK_SHADER)
+          {
+            continue;
+          }
+
           bNodeSocket *fromsock;
           bNode *fromnode = sock.link->fromnode;
 
@@ -692,6 +743,8 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
             case SH_NODE_EEVEE_SPECULAR:
             case SH_NODE_EMISSION:
             case SH_NODE_HOLDOUT:
+            case SH_NODE_PRINCIPLED_NPR:
+            case SH_NODE_NPR_SURFACE_DIFFUSION:
             case SH_NODE_LIGHT_ACCUMULATION:
             case SH_NODE_SUBSURFACE_SCATTERING:
             case SH_NODE_VOLUME_ABSORPTION:
@@ -699,7 +752,7 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
             case SH_NODE_VOLUME_SCATTER:
             case SH_NODE_VOLUME_COEFFICIENTS:
               fromsock = ntree_shader_node_find_input(fromnode, "Weight");
-              if (fromsock->link) {
+              if (fromsock != nullptr && fromsock->link) {
                 ntree_weight_tree_merge_weight(ntree, fromnode, fromsock, &tonode, &tosock);
               }
               break;
@@ -715,20 +768,12 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
       }
     }
   }
-  /* Restore displacement & thickness link. */
-  if (displace_link) {
+  for (DetachedOutputLink detached : detached_output_links) {
     bke::node_add_link(*ntree,
-                       *displace_link->fromnode,
-                       *displace_link->fromsock,
+                       *detached.link->fromnode,
+                       *detached.link->fromsock,
                        *output_node,
-                       *displace_output);
-  }
-  if (thickness_link) {
-    bke::node_add_link(*ntree,
-                       *thickness_link->fromnode,
-                       *thickness_link->fromsock,
-                       *output_node,
-                       *thickness_output);
+                       *detached.socket);
   }
   BKE_ntree_update_without_main(*ntree);
 }
@@ -756,6 +801,8 @@ static bool closure_node_filter(const bNode *node)
     case SH_NODE_EEVEE_SPECULAR:
     case SH_NODE_EMISSION:
     case SH_NODE_HOLDOUT:
+    case SH_NODE_PRINCIPLED_NPR:
+    case SH_NODE_NPR_SURFACE_DIFFUSION:
     case SH_NODE_SUBSURFACE_SCATTERING:
     case SH_NODE_VOLUME_ABSORPTION:
     case SH_NODE_VOLUME_PRINCIPLED:
@@ -772,7 +819,7 @@ static void ntree_shader_shader_to_rgba_branches(bNodeTree *ntree)
 {
   Vector<bNode *> shader_to_rgba_nodes;
   for (bNode &node : ntree->nodes) {
-    if (node.type_legacy == SH_NODE_SHADERTORGB) {
+    if (ELEM(node.type_legacy, SH_NODE_SHADERTORGB, SH_NODE_NPR_SURFACE_DIFFUSION)) {
       shader_to_rgba_nodes.append(&node);
     }
   }
@@ -787,6 +834,47 @@ static void ntree_shader_shader_to_rgba_branches(bNodeTree *ntree)
 
     ntree_shader_weight_tree_invert(ntree, shader_to_rgba);
   }
+}
+
+static bool npr_diffusion_input_has_shader_to_rgba(bNodeTree *ntree, bNode *diffusion)
+{
+  Set<bNode *> visited;
+  Stack<bNode *> stack;
+  Stack<bNode *> zone_stack;
+  stack.push(diffusion);
+  visited.add(diffusion);
+
+  while (!stack.is_empty() || !zone_stack.is_empty()) {
+    bNode *node = !stack.is_empty() ? stack.pop() : zone_stack.pop();
+
+    if (node != diffusion && node->type_legacy == SH_NODE_SHADERTORGB) {
+      return true;
+    }
+
+    for (bNodeSocket &sock : node->inputs) {
+      bNodeLink *link = sock.link;
+      if (link == nullptr) {
+        continue;
+      }
+      if ((link->flag & NODE_LINK_VALID) == 0) {
+        continue;
+      }
+      if (visited.add(link->fromnode)) {
+        stack.push(link->fromnode);
+      }
+    }
+
+    if (const bke::bNodeZoneType *zone_type = bke::zone_type_by_node_type(node->type_legacy)) {
+      if (zone_type->output_type == node->type_legacy) {
+        if (bNode *zone_input_node = zone_type->get_corresponding_input(*ntree, *node)) {
+          if (visited.add(zone_input_node)) {
+            zone_stack.push(zone_input_node);
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 static void iter_shader_to_rgba_depth_count(bNodeTree *ntree,
@@ -814,7 +902,13 @@ static void iter_shader_to_rgba_depth_count(bNodeTree *ntree,
     }
 
     if (node->type_legacy == SH_NODE_SHADERTORGB) {
-      depth_level++;
+      depth_level += 2;
+      max_depth = std::max(max_depth, depth_level);
+    }
+    else if (node->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION &&
+             npr_diffusion_input_has_shader_to_rgba(ntree, node))
+    {
+      depth_level += 1;
       max_depth = std::max(max_depth, depth_level);
     }
 
@@ -941,7 +1035,9 @@ static bool ntree_branch_node_tag(bNode *fromnode, bNode *tonode, void * /*userd
 /* Avoid adding more node execution when multiple outputs are present. */
 /* NOTE(@fclem): This is also a workaround for the old EEVEE SSS implementation where only the
  * first executed SSS node gets a SSS profile. */
-static void ntree_shader_pruned_unused(bNodeTree *ntree, bNode *output_node)
+static void ntree_shader_pruned_unused(bNodeTree *ntree,
+                                       bNode *output_node,
+                                       bool keep_outline_control = true)
 {
   ntree_shader_disconnect_inactive_mix_branches(ntree);
 
@@ -958,7 +1054,9 @@ static void ntree_shader_pruned_unused(bNodeTree *ntree, bNode *output_node)
   }
 
   for (bNode &node : ntree->nodes) {
-    if (node.type_legacy == SH_NODE_OUTPUT_AOV) {
+    if (node.type_legacy == SH_NODE_OUTPUT_AOV ||
+        (keep_outline_control && node.type_legacy == SH_NODE_OUTLINE_CONTROL))
+    {
       node.runtime->tmp_flag = 1;
       bke::node_chain_iterator_backwards(ntree, &node, ntree_branch_node_tag, nullptr, 0);
     }
@@ -975,6 +1073,156 @@ static void ntree_shader_pruned_unused(bNodeTree *ntree, bNode *output_node)
   if (changed) {
     BKE_ntree_update_without_main(*ntree);
   }
+}
+
+bNodeTree *npr_tree_get(bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return nullptr;
+  }
+  bNode *output = ntreeShaderOutputNode(ntree, SHD_OUTPUT_EEVEE);
+  if (output == nullptr || output->id == nullptr || GS(output->id->name) != ID_NT) {
+    return nullptr;
+  }
+  return reinterpret_cast<bNodeTree *>(output->id);
+}
+
+bNodeTree *npr_tree_get_from_mat(Material *material)
+{
+  if (material == nullptr) {
+    return nullptr;
+  }
+  return npr_tree_get(material->nodetree);
+}
+
+static bNode *ntreeShaderNPROutputNode(bNodeTree *localtree)
+{
+  for (bNode &node : localtree->nodes) {
+    if (node.type_legacy == SH_NODE_NPR_OUTPUT) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
+static bNode *ntreeShaderFilterOutputNode(bNodeTree *localtree)
+{
+  bNode *output = nullptr;
+  for (bNode &node : localtree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_FILTER) {
+      continue;
+    }
+    if (output == nullptr) {
+      output = &node;
+    }
+    else if ((node.flag & NODE_DO_OUTPUT) && !(output->flag & NODE_DO_OUTPUT)) {
+      output = &node;
+    }
+  }
+  return output;
+}
+
+static bNode *ntreeShaderOutlineShellOutputNode(bNodeTree *localtree)
+{
+  bNode *output = nullptr;
+  for (bNode &node : localtree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_OUTLINE_SHELL || node.is_muted()) {
+      continue;
+    }
+    if (output == nullptr) {
+      output = &node;
+    }
+    else if ((node.flag & NODE_DO_OUTPUT) && !(output->flag & NODE_DO_OUTPUT)) {
+      output = &node;
+    }
+  }
+  return output;
+}
+
+static bNode *ntreeShaderEeveeLightShaderOutputNode(bNodeTree *localtree)
+{
+  bNode *output = nullptr;
+  for (bNode &node : localtree->nodes) {
+    if (node.type_legacy != SH_NODE_EEVEE_LIGHT_SHADER_OUTPUT) {
+      continue;
+    }
+    if (output == nullptr) {
+      output = &node;
+    }
+    else if ((node.flag & NODE_DO_OUTPUT) && !(output->flag & NODE_DO_OUTPUT)) {
+      output = &node;
+    }
+  }
+  return output;
+}
+
+static bool gpu_material_uses_filter_domain(GPUMaterial *mat)
+{
+  const Material *material = GPU_material_get_material(mat);
+  return material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
+}
+
+static void ntree_exec_gpu_nodes_of_type(bNodeTreeExec *exec,
+                                         GPUMaterial *mat,
+                                         bNodeTree *tree,
+                                         const short node_type,
+                                         const int *depth = nullptr)
+{
+  for (bNode &node : tree->nodes) {
+    if (node.type_legacy == node_type) {
+      ntreeExecGPUNodes(exec, mat, &node, depth);
+    }
+  }
+}
+
+static void ntree_shader_to_rgba_depth_count_of_type(bNodeTree *tree,
+                                                     const short node_type,
+                                                     int16_t &max_depth)
+{
+  for (bNode &node : tree->nodes) {
+    if (node.type_legacy == node_type) {
+      iter_shader_to_rgba_depth_count(tree, &node, max_depth);
+    }
+  }
+}
+
+bNodeTree *ntreeGPUNPRNodes(bNodeTree *material_tree, GPUMaterial *mat,
+                              nodes::InlineShaderNodeTreeParams &inline_params)
+{
+  bNodeTree *npr_tree = npr_tree_get(material_tree);
+  if (npr_tree == nullptr) {
+    return nullptr;
+  }
+
+  bNodeTree *localtree = bke::node_tree_add_tree(nullptr, "NPRShaderTree Inlined", npr_tree->idname);
+  inline_params.allow_preserving_repeat_zones = true;
+  nodes::inline_shader_node_tree(*npr_tree, *localtree, inline_params);
+
+  bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);
+
+  if (bNode *npr_output = ntreeShaderNPROutputNode(localtree)) {
+    ntreeExecGPUNodes(exec, mat, npr_output);
+  }
+  ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTPUT_AOV);
+  ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);
+
+  ntreeShaderEndExecTree(exec);
+  return localtree;
+}
+
+void ntreeGPULightShaderNodes(bNodeTree *localtree, GPUMaterial *mat)
+{
+  ntree_shader_unlink_script_nodes(localtree);
+  bke::node_tree_runtime::materialize_shader_portals(*localtree);
+  bNode *output = ntreeShaderEeveeLightShaderOutputNode(localtree);
+
+  ntree_shader_pruned_unused(localtree, output);
+
+  bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);
+  if (output != nullptr) {
+    ntreeExecGPUNodes(exec, mat, output);
+  }
+  ntreeShaderEndExecTree(exec);
 }
 
 static void ntree_shader_setup_custom_lighting_zone(bNodeTree *ntree)
@@ -1070,26 +1318,56 @@ static void ntree_shader_setup_custom_lighting_zone(bNodeTree *ntree)
   }
 }
 
-void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat)
+void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
 {
-  bNodeTreeExec *exec;
+  const bool is_filter_material = gpu_material_uses_filter_domain(mat);
+  const bool is_outline_shell = GPU_material_is_outline_shell(mat);
 
   ntree_shader_unlink_script_nodes(localtree);
-  bNode *output = ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
+  bke::node_tree_runtime::materialize_shader_portals(*localtree);
+  bNode *output = is_outline_shell ? ntreeShaderOutlineShellOutputNode(localtree) :
+                  is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
+                                       ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
+
+  /* Prune before implicit casts update the localized tree. Otherwise unreachable GLSL Function
+   * nodes have their declarations rebuilt and sources parsed for every material pass before
+   * being removed. Keep the later prune to also remove branches disconnected by the casts. */
+  ntree_shader_pruned_unused(localtree, output, !is_outline_shell);
 
   /* Tree is valid if it contains no undefined implicit socket type cast. */
-  bool valid_tree = ntree_shader_implicit_closure_cast(localtree);
+  bool valid_tree = is_filter_material ? true : ntree_shader_implicit_closure_cast(localtree);
 
   if (valid_tree) {
-    ntree_shader_pruned_unused(localtree, output);
-    if (output != nullptr) {
+    ntree_shader_pruned_unused(localtree, output, !is_outline_shell);
+    if (!is_filter_material && output != nullptr) {
       ntree_shader_shader_to_rgba_branches(localtree);
-      ntree_shader_weight_tree_invert(localtree, output);
+      if (!is_outline_shell) {
+        ntree_shader_weight_tree_invert(localtree, output);
+      }
       ntree_shader_setup_custom_lighting_zone(localtree);
     }
   }
+}
 
-  exec = ntreeShaderBeginExecTree(localtree);
+void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat, const bool preprocessed)
+{
+  if (!preprocessed) {
+    ntreeGPUMaterialNodesPreprocess(localtree, mat);
+  }
+  const bool is_filter_material = gpu_material_uses_filter_domain(mat);
+  const bool is_outline_shell = GPU_material_is_outline_shell(mat);
+  bNode *output = is_outline_shell ? ntreeShaderOutlineShellOutputNode(localtree) :
+                  is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
+                                       ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
+  bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);
+  if (is_filter_material) {
+    if (output != nullptr) {
+      ntreeExecGPUNodes(exec, mat, output);
+    }
+    ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);
+    ntreeShaderEndExecTree(exec);
+    return;
+  }
   /* Execute nodes ordered by the number of ShaderToRGB nodes found in their path,
    * so all closures can be properly evaluated. */
   int16_t max_depth = 0;
@@ -1099,18 +1377,13 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat)
   if (output != nullptr) {
     iter_shader_to_rgba_depth_count(localtree, output, max_depth);
   }
-  for (bNode &node : localtree->nodes) {
-    if (node.type_legacy == SH_NODE_OUTPUT_AOV) {
-      iter_shader_to_rgba_depth_count(localtree, &node, max_depth);
-    }
-  }
+  ntree_shader_to_rgba_depth_count_of_type(localtree, SH_NODE_OUTPUT_AOV, max_depth);
   for (int depth = max_depth; depth >= 0; depth--) {
     ntreeExecGPUNodes(exec, mat, output, &depth);
-    for (bNode &node : localtree->nodes) {
-      if (node.type_legacy == SH_NODE_OUTPUT_AOV) {
-        ntreeExecGPUNodes(exec, mat, &node, &depth);
-      }
-    }
+    ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTPUT_AOV, &depth);
+  }
+  if (!is_outline_shell) {
+    ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);
   }
   ntreeShaderEndExecTree(exec);
 }

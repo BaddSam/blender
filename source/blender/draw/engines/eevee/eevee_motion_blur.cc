@@ -29,7 +29,8 @@ void MotionBlurModule::init()
 
   /* Disable on viewport outside of animation playback,
    * since it can get distracting while editing the scene. */
-  enabled_ = (scene->r.mode & R_MBLUR) != 0 && (inst_.is_image_render || inst_.is_playback);
+  enabled_ = !inst_.is_dlss_guide_render && (scene->r.mode & R_MBLUR) != 0 &&
+             (inst_.is_image_render || inst_.is_playback);
   if (enabled_) {
     enabled_ = (view_layer->layflag & SCE_LAY_MOTION_BLUR) != 0;
   }
@@ -82,6 +83,13 @@ void MotionBlurModule::init()
   inst_.set_time(time_steps_[1]);
 }
 
+void MotionBlurModule::restore_time()
+{
+  if (enabled_) {
+    RE_engine_frame_set(inst_.render, initial_frame_, initial_subframe_);
+  }
+}
+
 void MotionBlurModule::step()
 {
   if (!enabled_) {
@@ -90,7 +98,7 @@ void MotionBlurModule::step()
 
   if (inst_.sampling.finished()) {
     /* Restore original frame number. This is because the render pipeline expects it. */
-    RE_engine_frame_set(inst_.render, initial_frame_, initial_subframe_);
+    restore_time();
   }
   else if (inst_.sampling.do_render_sync()) {
     /* Time to change motion step. */
@@ -102,6 +110,9 @@ void MotionBlurModule::step()
       inst_.velocity.step_sync(eVelocityStep::STEP_NEXT, time_steps_[step_id_ + 1]);
     }
     inst_.set_time(time_steps_[step_id_]);
+    /* Offline SR has no inter-step motion vectors. Reuse history within one shutter time,
+     * but never reproject samples from a different time with zero motion. */
+    inst_.dlss_sr.invalidate();
   }
 }
 
@@ -140,23 +151,27 @@ void MotionBlurModule::sync()
     return;
   }
 
-  GPUSamplerState no_filter = GPUSamplerState::default_sampler();
-  RenderBuffers &render_buffers = inst_.render_buffers;
+  sync_passes(inst_.render_buffers.vector_tx_format());
+}
 
+void MotionBlurModule::sync_passes(gpu::TextureFormat velocity_format)
+{
+  flatten_format_ = velocity_format;
+
+  GPUSamplerState no_filter = GPUSamplerState::default_sampler();
   motion_blur_ps_.init();
   motion_blur_ps_.bind_resources(inst_.velocity);
   motion_blur_ps_.bind_resources(inst_.sampling);
   {
     /* Create max velocity tiles. */
     PassSimple::Sub &sub = motion_blur_ps_.sub("TilesFlatten");
-    gpu::TextureFormat vector_tx_format = inst_.render_buffers.vector_tx_format();
-    eShaderType shader = vector_tx_format == gpu::TextureFormat::SFLOAT_16_16 ?
+    eShaderType shader = velocity_format == gpu::TextureFormat::SFLOAT_16_16 ?
                              MOTION_BLUR_TILE_FLATTEN_RG :
                              MOTION_BLUR_TILE_FLATTEN_RGBA;
     sub.shader_set(inst_.shaders.static_shader_get(shader));
     sub.bind_ubo("motion_blur_buf", data_);
-    sub.bind_texture("depth_tx", &render_buffers.depth_tx);
-    sub.bind_image("velocity_img", &render_buffers.vector_tx);
+    sub.bind_texture("depth_tx", &depth_tx_);
+    sub.bind_image("velocity_img", &velocity_tx_);
     sub.bind_image("out_tiles_img", &tiles_tx_);
     sub.dispatch(&dispatch_flatten_size_);
     sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
@@ -176,8 +191,8 @@ void MotionBlurModule::sync()
     sub.shader_set(inst_.shaders.static_shader_get(MOTION_BLUR_GATHER));
     sub.bind_ubo("motion_blur_buf", data_);
     sub.bind_ssbo("tile_indirection_buf", tile_indirection_buf_);
-    sub.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
-    sub.bind_texture("velocity_tx", &render_buffers.vector_tx, no_filter);
+    sub.bind_texture("depth_tx", &depth_tx_, no_filter);
+    sub.bind_texture("velocity_tx", &velocity_tx_, no_filter);
     sub.bind_texture("in_color_tx", &input_color_tx_, no_filter);
     sub.bind_image("in_tiles_img", &tiles_tx_);
     sub.bind_image("out_color_img", &output_color_tx_);
@@ -187,15 +202,25 @@ void MotionBlurModule::sync()
   }
 }
 
-void MotionBlurModule::render(View &view, gpu::Texture **input_tx, gpu::Texture **output_tx)
+void MotionBlurModule::render(View &view,
+                              gpu::Texture **input_tx,
+                              gpu::Texture **output_tx,
+                              gpu::Texture *depth_tx,
+                              gpu::Texture *velocity_tx)
 {
   if (!motion_blur_fx_enabled_) {
     return;
   }
 
-  const Texture &depth_tx = inst_.render_buffers.depth_tx;
+  depth_tx_ = (depth_tx != nullptr) ? depth_tx : inst_.render_buffers.depth_tx;
+  velocity_tx_ = (velocity_tx != nullptr) ? velocity_tx : inst_.render_buffers.vector_tx;
 
-  int2 extent = {depth_tx.width(), depth_tx.height()};
+  /* An independent native output may provide RGBA velocity while the viewport scene uses RG. */
+  if (flatten_format_ != GPU_texture_format(velocity_tx_)) {
+    sync_passes(GPU_texture_format(velocity_tx_));
+  }
+
+  int2 extent = {GPU_texture_width(depth_tx_), GPU_texture_height(depth_tx_)};
   int2 tiles_extent = math::divide_ceil(extent, int2(MOTION_BLUR_TILE_SIZE));
 
   if (inst_.is_viewport()) {

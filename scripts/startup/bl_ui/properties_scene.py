@@ -4,10 +4,12 @@
 
 import bpy
 from bpy.types import (
+    Operator,
     Panel,
     UIList,
 )
 
+from bl_ui.generic_ui_list import draw_ui_list
 from rna_prop_ui import PropertyPanel
 from bl_ui.space_properties import PropertiesAnimationMixin
 
@@ -32,6 +34,148 @@ class SceneButtonsPanel:
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
     bl_context = "scene"
+
+
+RENDER_TEXTURE_SLOT_MAX = 4
+
+
+def _enum_item_name(data, property_id, enum_id):
+    try:
+        prop = data.bl_rna.properties[property_id]
+        item = prop.enum_items.get(enum_id)
+        if item is not None:
+            return item.name
+    except Exception:
+        pass
+    return str(enum_id)
+
+
+class SCENE_UL_eevee_render_textures(UIList):
+    def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_propname, _index):
+        render_texture = item
+        if self.layout_type in {'DEFAULT', 'COMPACT'}:
+            row = layout.row(align=True)
+            row.prop(
+                render_texture,
+                "enabled",
+                text="",
+                emboss=False,
+                icon='HIDE_OFF' if render_texture.enabled else 'HIDE_ON',
+            )
+
+            row.label(text=render_texture.name or "Render Texture", icon='TEXTURE')
+            row.prop(render_texture, "source", text="")
+            row.prop(render_texture, "camera", text="", icon='CAMERA_DATA')
+        elif self.layout_type == 'GRID':
+            layout.alignment = 'CENTER'
+            layout.label(text="", icon='TEXTURE')
+
+def draw_eevee_render_textures(layout, context):
+    if context.engine != 'BLENDER_EEVEE':
+        return
+
+    props = context.scene.eevee
+
+    list_col = layout.column()
+    list_col.use_property_split = False
+    list_col.use_property_decorate = False
+
+    draw_ui_list(
+        list_col,
+        context,
+        class_name="SCENE_UL_eevee_render_textures",
+        unique_id="scene_eevee_render_textures",
+        list_path="scene.eevee.render_textures",
+        active_index_path="scene.eevee.active_render_texture_index",
+        max_length=RENDER_TEXTURE_SLOT_MAX,
+    )
+
+    if len(props.render_textures) >= RENDER_TEXTURE_SLOT_MAX:
+        list_col.label(text="Maximum of 4 render textures reached.", icon='INFO')
+
+    active_index = props.active_render_texture_index
+    if active_index < 0 or active_index >= len(props.render_textures):
+        layout.label(text="Add a render texture entry to configure it.", icon='INFO')
+        return
+
+    render_texture = props.render_textures[active_index]
+
+    col = layout.column()
+    col.use_property_split = True
+    col.use_property_decorate = False
+    col.prop(render_texture, "name")
+    col.prop(render_texture, "enabled")
+    col.prop(render_texture, "source")
+    col.prop(render_texture, "camera")
+
+    row = col.row(align=True)
+    row.prop(render_texture, "resolution_x", text="Resolution X")
+    row.prop(render_texture, "resolution_y", text="Y")
+
+    col.prop(render_texture, "update_mode")
+    if render_texture.update_mode == 'MANUAL':
+        row = col.row()
+        row.enabled = render_texture.enabled and render_texture.camera is not None
+        row.operator("scene.eevee_render_texture_update", icon='FILE_REFRESH')
+    col.prop(render_texture, "format")
+    col.prop(render_texture, "use_compositor_output")
+
+
+class SCENE_OT_eevee_render_texture_update(Operator):
+    bl_idname = "scene.eevee_render_texture_update"
+    bl_label = "Update Render Texture"
+    bl_description = "Capture the selected manual Render Texture on the next draw"
+
+    @classmethod
+    def poll(cls, context):
+        return (context.scene is not None and
+                0 <= context.scene.eevee.active_render_texture_index <
+                len(context.scene.eevee.render_textures))
+
+    def execute(self, context):
+        eevee = context.scene.eevee
+        eevee.render_textures.request_update(eevee.active_render_texture_index)
+        return {'FINISHED'}
+
+
+def draw_eevee_filter_graph(layout, context):
+    if context.engine != 'BLENDER_EEVEE':
+        return
+
+    props = context.scene.eevee
+
+    col = layout.column()
+    col.use_property_split = True
+    col.use_property_decorate = False
+    col.template_ID(props, "filter_graph", new="scene.eevee_filter_graph_new")
+
+    if props.filter_graph is None:
+        layout.label(text="No filter graph assigned.", icon='INFO')
+
+
+class SCENE_OT_eevee_filter_graph_new(Operator):
+    bl_idname = "scene.eevee_filter_graph_new"
+    bl_label = "New Filter Graph"
+    bl_description = "Create a new Eevee filter graph and assign it to the scene"
+
+    def execute(self, context):
+        graph = bpy.data.node_groups.new(name="Eevee Filter Graph", type="EeveeFilterGraphNodeTree")
+        graph.use_fake_user = True
+
+        scene_color = graph.nodes.new("EeveeFilterGraphNodeSceneColor")
+        scene_color.location = (-260, 0)
+
+        stage_output = graph.nodes.new("EeveeFilterGraphNodeStageOutput")
+        stage_output.location = (80, 0)
+
+        graph.links.new(scene_color.outputs["Color Image"], stage_output.inputs["Image"])
+        graph.nodes.active = stage_output
+        stage_output.select = True
+
+        context.scene.eevee.filter_graph = graph
+
+        self.report({'INFO'}, f"Created filter graph '{graph.name}'")
+        return {'FINISHED'}
 
 
 class SCENE_PT_context_scene(SceneButtonsPanel, Panel):
@@ -59,6 +203,32 @@ class SCENE_PT_scene(SceneButtonsPanel, Panel):
         layout.prop(scene, "camera")
         layout.prop(scene, "background_set")
         layout.prop(scene, "active_clip", text="Active Clip")
+
+
+class SCENE_PT_eevee_render_textures(SceneButtonsPanel, Panel):
+    bl_label = "Render Textures"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        draw_eevee_render_textures(self.layout, context)
+
+
+class SCENE_PT_eevee_filter_graph(SceneButtonsPanel, Panel):
+    bl_label = "Filter Graph"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        draw_eevee_filter_graph(self.layout, context)
 
 
 class SCENE_PT_unit(SceneButtonsPanel, Panel):
@@ -470,9 +640,14 @@ class SCENE_PT_custom_props(SceneButtonsPanel, PropertyPanel, Panel):
 
 
 classes = (
+    SCENE_OT_eevee_render_texture_update,
     SCENE_UL_keying_set_paths,
+    SCENE_UL_eevee_render_textures,
+    SCENE_OT_eevee_filter_graph_new,
     SCENE_PT_context_scene,
     SCENE_PT_scene,
+    SCENE_PT_eevee_render_textures,
+    SCENE_PT_eevee_filter_graph,
     SCENE_PT_unit,
     SCENE_PT_physics,
     SCENE_PT_simulation,

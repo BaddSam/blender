@@ -582,7 +582,7 @@ template<typename T> constexpr bool value_is_zero_memory(const T &value)
 #define EXPR_NOP(expr) (void)(0 ? ((void)(expr), 1) : 0)
 
 #if defined(_MSC_VER) && !defined(__clang__)
-#  define BLI_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#  define BLI_NO_UNIQUE_ADDRESS
 #elif defined(__has_cpp_attribute)
 #  if __has_cpp_attribute(no_unique_address)
 #    define BLI_NO_UNIQUE_ADDRESS [[no_unique_address]]

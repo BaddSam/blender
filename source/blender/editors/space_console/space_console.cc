@@ -53,6 +53,8 @@ static SpaceLink *console_create(const ScrArea * /*area*/, const Scene * /*scene
 
   sconsole->runtime = MEM_new<SpaceConsole_Runtime>(__func__);
 
+  sconsole->runtime = MEM_new<SpaceConsole_Runtime>(__func__);
+
   /* header */
   region = BKE_area_region_new();
 

@@ -9,7 +9,10 @@
  */
 
 #include "BLI_cache_mutex.hh"
+#include "BLI_session_uid.hh"
 #include "BLI_vector.hh"
+
+#include <memory>
 
 #include "BKE_collection.hh"
 
@@ -43,6 +46,10 @@ enum eViewLayerCopyMethod {
 };
 
 struct ViewLayerRuntime {
+  /* Stable across renames; weak diagnostic consumers expire when this layer is freed. */
+  std::shared_ptr<const SessionUID> shader_diagnostics_context =
+      std::make_shared<const SessionUID>(BLI_session_uid_generate());
+
   Vector<Base *> object_bases_array;
   CacheMutex object_bases_array_mutex;
 
@@ -720,6 +727,18 @@ void BKE_view_layer_verify_aov(RenderEngine *engine, Scene *scene, ViewLayer *vi
  */
 bool BKE_view_layer_has_valid_aov(ViewLayer *view_layer);
 ViewLayer *BKE_view_layer_find_with_aov(Scene *scene, ViewLayerAOV *aov);
+
+ViewLayerNativePostFXOutput *BKE_view_layer_add_native_postfx_output(ViewLayer *view_layer);
+void BKE_view_layer_remove_native_postfx_output(ViewLayer *view_layer,
+                                                ViewLayerNativePostFXOutput *output);
+void BKE_view_layer_set_active_native_postfx_output(ViewLayer *view_layer,
+                                                    ViewLayerNativePostFXOutput *output);
+void BKE_view_layer_verify_native_postfx_outputs(RenderEngine *engine,
+                                                 Scene *scene,
+                                                 ViewLayer *view_layer);
+bool BKE_view_layer_has_valid_native_postfx_output(ViewLayer *view_layer);
+ViewLayer *BKE_view_layer_find_with_native_postfx_output(Scene *scene,
+                                                         ViewLayerNativePostFXOutput *output);
 
 ViewLayerLightgroup *BKE_view_layer_add_lightgroup(ViewLayer *view_layer, const char *name);
 void BKE_view_layer_remove_lightgroup(ViewLayer *view_layer, ViewLayerLightgroup *lightgroup);

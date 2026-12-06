@@ -8,12 +8,16 @@
 
 #pragma once
 
+#include <optional>
+
 #include "BLI_compute_context.hh"
 #include "BLI_enum_flags.hh"
 #include "BLI_vector.hh"
 #include "BLI_vector_set.hh"
 
 #include "BKE_node.hh"
+
+#include "DNA_space_types.h"
 
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
@@ -39,6 +43,9 @@ extern const char *node_context_dir[];
 
 namespace ed::asset {
 struct AssetItemTree;
+}
+namespace asset_system {
+class AssetRepresentation;
 }
 
 /**
@@ -415,6 +422,12 @@ void NODE_OT_select_lasso(wmOperatorType *ot);
 void NODE_OT_select_grouped(wmOperatorType *ot);
 void NODE_OT_select_same_type_step(wmOperatorType *ot);
 void NODE_OT_find_node(wmOperatorType *ot);
+void NODE_OT_jump_to_shader_portal_in(wmOperatorType *ot);
+void NODE_OT_shader_portal_bind(wmOperatorType *ot);
+void NODE_OT_shader_portal_rename(wmOperatorType *ot);
+void NODE_OT_shader_portal_jump_to_output(wmOperatorType *ot);
+void NODE_OT_shader_portal_from_link(wmOperatorType *ot);
+void NODE_OT_shader_portal_to_links(wmOperatorType *ot);
 
 /* `node_view.cc` */
 
@@ -488,6 +501,8 @@ void draw_nodespace_back_pix(const bContext &C,
 
 bNode *add_node(const bContext &C, UString idname, const float2 &location);
 bNode *add_static_node(const bContext &C, int type, const float2 &location);
+std::optional<eAssetImportMethod> node_group_asset_import_method(
+    const asset_system::AssetRepresentation &asset);
 
 void NODE_OT_add_reroute(wmOperatorType *ot);
 void NODE_OT_add_group(wmOperatorType *ot);
@@ -515,6 +530,8 @@ void NODE_OT_group_ungroup(wmOperatorType *ot);
 void NODE_OT_group_separate(wmOperatorType *ot);
 void NODE_OT_group_edit(wmOperatorType *ot);
 void NODE_OT_group_enter_exit(wmOperatorType *ot);
+void NODE_OT_filter_pass_edit_material(wmOperatorType *ot);
+void NODE_OT_filter_graph_return(wmOperatorType *ot);
 
 void NODE_OT_default_group_width_set(wmOperatorType *ot);
 
@@ -568,6 +585,8 @@ float node_link_dim_factor(const View2D &v2d, const bNodeLink &link);
 bool node_link_is_hidden_or_dimmed(const View2D &v2d, const bNodeLink &link);
 
 void remap_node_pairing(bNodeTree &dst_tree, const Map<const bNode *, bNode *> &node_map);
+void remap_shader_portal_pairing(bNodeTree &dst_tree,
+                                 const Map<const bNode *, bNode *> &node_map);
 
 void NODE_OT_duplicate(wmOperatorType *ot);
 void NODE_OT_delete(wmOperatorType *ot);
@@ -596,6 +615,12 @@ void NODE_OT_clipboard_copy(wmOperatorType *ot);
 void NODE_OT_clipboard_paste(wmOperatorType *ot);
 
 void NODE_OT_shader_script_update(wmOperatorType *ot);
+void NODE_OT_glsl_function_refresh(wmOperatorType *ot);
+void NODE_OT_glsl_function_new_text(wmOperatorType *ot);
+void NODE_OT_glsl_function_reset_defaults(wmOperatorType *ot);
+void NODE_OT_glsl_bundle_input(wmOperatorType *ot);
+void NODE_OT_glsl_function_toggle_code_mode(wmOperatorType *ot);
+void NODE_OT_glsl_function_make_internal(wmOperatorType *ot);
 
 void NODE_OT_viewer_border(wmOperatorType *ot);
 void NODE_OT_clear_viewer_border(wmOperatorType *ot);
