@@ -22,3 +22,25 @@ void node_emission(float4 color,
 
   result = closure_eval(kg, sd, emission_data);
 }
+
+[[node]]
+void node_emission_outline_shell(float4 color,
+                                 float alpha,
+                                 float clip,
+                                 float threshold,
+                                 KernelGlobals &kg,
+                                 ShadingData &sd,
+                                 Closure &result)
+{
+  alpha = saturate(alpha);
+  if (clip != 0.0f) {
+    alpha = (alpha > 0.0f && alpha >= threshold) ? 1.0f : 0.0f;
+  }
+  ClosureEmission emission_data;
+  emission_data.emission = max(color.rgb, float3(0.0f)) * alpha;
+  ClosureTransparency transparency_data;
+  transparency_data.transmittance = float3(1.0f - alpha);
+  transparency_data.holdout = 0.0f;
+  result = closure_eval(kg, sd, emission_data);
+  result = closure_eval(kg, sd, transparency_data);
+}

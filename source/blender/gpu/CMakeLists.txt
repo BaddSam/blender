@@ -570,6 +570,7 @@ set(GLSL_SRC
   shaders/gpu_shader_simple.bsl.hh
 
   shaders/common/gpu_shader_attribute_load_lib.glsl
+  shaders/common/gpu_shader_attribute_fetch_lib.glsl
   shaders/common/gpu_shader_attribute_load.bsl.hh
   shaders/common/gpu_shader_bicubic_sampler.bsl.hh
   shaders/common/gpu_shader_debug_gradients.bsl.hh
@@ -603,6 +604,7 @@ set(GLSL_SRC
   shaders/common/gpu_shader_math_vector.bsl.hh
   shaders/common/gpu_shader_math_vector_compare.bsl.hh
   shaders/common/gpu_shader_math_vector_reduce.bsl.hh
+  shaders/common/gpu_shader_hwrt_light_sample.bsl.hh
   shaders/common/gpu_shader_math_vector_safe.bsl.hh
   shaders/common/gpu_shader_offset_indices_lib.glsl
   shaders/common/gpu_shader_print_lib.glsl
@@ -646,6 +648,9 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_compare.bsl.hh
   shaders/material/gpu_shader_material_diffuse.bsl.hh
   shaders/material/gpu_shader_material_displacement.bsl.hh
+  shaders/material/gpu_shader_material_derivative.glsl
+  shaders/material/gpu_shader_material_curvature.glsl
+  shaders/material/gpu_shader_material_light_info.glsl
   shaders/material/gpu_shader_material_eevee_specular.bsl.hh
   shaders/material/gpu_shader_material_emission.bsl.hh
   shaders/material/gpu_shader_material_euler_to_rotation.bsl.hh
@@ -659,6 +664,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_glass.bsl.hh
   shaders/material/gpu_shader_material_glossy.bsl.hh
   shaders/material/gpu_shader_material_hair.bsl.hh
+  shaders/material/gpu_shader_material_glsl_light_access.glsl
   shaders/material/gpu_shader_material_hair_info.bsl.hh
   shaders/material/gpu_shader_material_hash_value.bsl.hh
   shaders/material/gpu_shader_material_holdout.bsl.hh
@@ -671,6 +677,8 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_light_accumulation.bsl.hh
   shaders/material/gpu_shader_material_light_evaluation.bsl.hh
   shaders/material/gpu_shader_material_light_falloff.bsl.hh
+  shaders/material/gpu_shader_material_light_shader_info.glsl
+  shaders/material/gpu_shader_material_light_shader_output.glsl
   shaders/material/gpu_shader_material_light_info.bsl.hh
   shaders/material/gpu_shader_material_light_iter_internal.bsl.hh
   shaders/material/gpu_shader_material_light_path.bsl.hh
@@ -683,15 +691,46 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_noise.bsl.hh
   shaders/material/gpu_shader_material_normal.bsl.hh
   shaders/material/gpu_shader_material_normal_map.bsl.hh
+  shaders/material/gpu_shader_material_npr.glsl
+  shaders/material/gpu_shader_material_outline_control.glsl
+  shaders/material/gpu_shader_material_render_info.glsl
+  shaders/material/gpu_shader_material_draw_info.glsl
+  shaders/material/gpu_shader_material_stencil_value.glsl
+  shaders/material/gpu_shader_material_world_environment.glsl
+  shaders/material/gpu_shader_material_light_probe_color.glsl
+  shaders/material/gpu_shader_material_planar_probe.glsl
+  shaders/material/gpu_shader_material_world_to_tangent.glsl
+  shaders/material/gpu_shader_material_basis_transform.glsl
+  shaders/material/gpu_shader_material_sdf_util.glsl
+  shaders/material/gpu_shader_material_sdf_primitive.glsl
+  shaders/material/gpu_shader_material_sdf_op.glsl
+  shaders/material/gpu_shader_material_sdf_vector_op.glsl
+  shaders/material/gpu_shader_material_shader_info.glsl
+  shaders/material/gpu_shader_material_shader_info_shared.glsl
+  shaders/material/gpu_shader_material_screenspace_info.glsl
+  shaders/material/gpu_shader_material_scene_color.glsl
+  shaders/material/gpu_shader_material_filter_object_mask.glsl
   shaders/material/gpu_shader_material_object_info.bsl.hh
   shaders/material/gpu_shader_material_open_pbr.bsl.hh
+  shaders/material/gpu_shader_material_oklab_colorramp.glsl
+  shaders/material/gpu_shader_material_filter_object_info.glsl
   shaders/material/gpu_shader_material_open_pbr_util.bsl.hh
   shaders/material/gpu_shader_material_output_aov.bsl.hh
   shaders/material/gpu_shader_material_output_material.bsl.hh
   shaders/material/gpu_shader_material_output_world.bsl.hh
+  shaders/material/gpu_shader_material_parallax.glsl
   shaders/material/gpu_shader_material_particle_info.bsl.hh
   shaders/material/gpu_shader_material_point_info.bsl.hh
   shaders/material/gpu_shader_material_principled.bsl.hh
+  shaders/material/gpu_shader_material_principled_shared.glsl
+  shaders/material/gpu_shader_material_principled_npr.glsl
+  shaders/material/gpu_shader_material_npr_surface_diffusion.glsl
+  shaders/material/gpu_shader_material_npr_rim.glsl
+  shaders/material/gpu_shader_material_npr_rim_lib.glsl
+  shaders/material/gpu_shader_material_principled_npr_v2.glsl
+  shaders/material/gpu_shader_material_principled_npr_depth_rim.glsl
+  shaders/material/gpu_shader_material_principled_npr_v2_light.glsl
+  shaders/material/gpu_shader_material_principled_npr_v2_math.glsl
   shaders/material/gpu_shader_material_quaternion_to_rotation.bsl.hh
   shaders/material/gpu_shader_material_radial_tiling.bsl.hh
   shaders/material/gpu_shader_material_radial_tiling_shared.glsl
@@ -717,10 +756,13 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_squeeze.bsl.hh
   shaders/material/gpu_shader_material_subsurface_scattering.bsl.hh
   shaders/material/gpu_shader_material_tangent.bsl.hh
+  shaders/material/gpu_shader_material_twirl.glsl
+  shaders/material/gpu_shader_material_water_ripples.glsl
   shaders/material/gpu_shader_material_tex_brick.bsl.hh
   shaders/material/gpu_shader_material_tex_checker.bsl.hh
   shaders/material/gpu_shader_material_tex_environment.bsl.hh
   shaders/material/gpu_shader_material_tex_gabor.bsl.hh
+  shaders/material/gpu_shader_material_tex_hexagon.glsl
   shaders/material/gpu_shader_material_tex_gradient.bsl.hh
   shaders/material/gpu_shader_material_tex_image.bsl.hh
   shaders/material/gpu_shader_material_tex_magic.bsl.hh

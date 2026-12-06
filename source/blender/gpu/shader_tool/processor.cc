@@ -1250,6 +1250,7 @@ void SourceProcessor::parse_library_functions(Parser &parser)
             case metadata::Type::sampler2D:
             case metadata::Type::sampler3D:
             case metadata::Type::Closure:
+            case metadata::Type::TextureHandle:
             case metadata::Type::KernelGlobals:
             case metadata::Type::ShadingData:
               break;
@@ -1325,7 +1326,9 @@ void SourceProcessor::parse_library_functions_ast(Parser &parser)
           case Type::sampler2DArray:
           case Type::sampler2D:
           case Type::sampler3D:
+          case Type::samplerCube:
           case Type::Closure:
+          case Type::TextureHandle:
           case Type::KernelGlobals:
           case Type::ShadingData:
             return;

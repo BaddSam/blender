@@ -300,6 +300,19 @@ void SourceProcessor::lower_entry_points(Parser &parser)
           replace_word(srt_var, "gl_FragCoord");
         }
       }
+      else if (srt_attr == "bary_coord" && is_entry_point) {
+        if (!is_fragment_func) {
+          report_error(attributes[1], "[[bary_coord]] is only supported in fragment functions.");
+        }
+        else if (!is_const || srt_type != "float3") {
+          report_error(type, "[[bary_coord]] must be declared as `const float3`.");
+        }
+        else {
+          const string condition = parse_condition(attributes);
+          create_info_decl += ".builtins(BuiltinBits::BARYCENTRIC_COORD" + condition + ")\n";
+          replace_word(srt_var, "gpu_BaryCoord");
+        }
+      }
       else if (srt_attr == "point_coord" && is_entry_point) {
         if (!is_fragment_func) {
           report_error(attributes[1], "[[point_coord]] is only supported in fragment functions.");

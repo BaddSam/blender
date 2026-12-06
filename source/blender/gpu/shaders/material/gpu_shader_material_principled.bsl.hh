@@ -166,6 +166,9 @@ void node_bsdf_principled(float4 base_color,
       .color = float3(0.0f), .N = N, .roughness = saturate(diffuse_roughness)};
 
   weight = openpbr_eval_transparency(kg, sd, weight, alpha);
+#ifdef MAT_BAKE_COLOR
+  bake_color_principled_begin(sd, base_color.rgb, float_weight);
+#endif
   weight = openpbr_eval_fuzz(kg, sd, weight, coat, fuzz, N, V);
   weight = openpbr_eval_coat(kg, sd, weight, coat, V);
   weight = openpbr_eval_emission(kg, sd, weight, emission.rgb, emission_strength);
@@ -177,6 +180,9 @@ void node_bsdf_principled(float4 base_color,
   weight = openpbr_eval_subsurface(
       kg, sd, weight, subsurface, thin_wall, N, NV, diffuse_data, oren_nayar_data);
   openpbr_eval_diffuse(kg, sd, weight, base_color.rgb, NV, diffuse_data, oren_nayar_data);
+#ifdef MAT_BAKE_COLOR
+  bake_color_principled_end(sd);
+#endif
 
   /* TODO(fclem): EEVEE implementation leaking. */
   result = CLOSURE_DEFAULT;

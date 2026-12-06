@@ -10,6 +10,7 @@
 void node_output_aov(float4 color,
                      float value,
                      float hash,
+                     float3 material_tag,
                      KernelGlobals &kg,
                      const ShadingData &sd,
                      Closure & /*dummy*/)
@@ -20,5 +21,7 @@ void node_output_aov(float4 color,
              value,
              floatBitsToUint(hash),
              sd.holdout, /* TODO(fclem): This is not supposed to be read. */
-             kg.object_infos_get(sd).flag);
+             kg.object_infos_get(sd).flag,
+             kg.resource_id_get(sd),
+             material_tag);
 }

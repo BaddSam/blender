@@ -247,6 +247,8 @@ enum GPUType {
   GPU_TEX2D,
   GPU_TEX2D_ARRAY,
   GPU_TEX3D,
+  GPU_TEXCUBE,
+  GPU_TEX_HANDLE = 1008,
 
   /* Struct types. */
   GPU_CLOSURE,
@@ -285,7 +287,9 @@ constexpr int gpu_type_element_count(const GPUType type)
     case GPU_TEX2D:
     case GPU_TEX2D_ARRAY:
     case GPU_TEX3D:
+    case GPU_TEXCUBE:
     case GPU_CLOSURE:
+    case GPU_TEX_HANDLE:
     case GPU_ATTR:
     case GPU_KERNEL_GLOBALS:
     case GPU_SHADING_DATA:
@@ -456,7 +460,9 @@ inline GPUNodeStackValue GPU_node_stack_default_value(const GPUType type)
     case GPU_TEX2D:
     case GPU_TEX2D_ARRAY:
     case GPU_TEX3D:
+    case GPU_TEXCUBE:
     case GPU_CLOSURE:
+    case GPU_TEX_HANDLE:
     case GPU_ATTR:
     case GPU_KERNEL_GLOBALS:
     case GPU_SHADING_DATA:

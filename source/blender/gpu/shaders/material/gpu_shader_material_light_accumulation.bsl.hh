@@ -15,6 +15,8 @@ void node_light_accumulation(float4 diffuse_light,
                              float4 transmission_color,
                              float weight,
                              const float light_index,
+                             int active_lobes,
+                             int explicit_color_lobes,
                              KernelGlobals &kg,
                              ShadingData &sd,
                              Closure &result)
@@ -36,5 +38,7 @@ void node_light_accumulation(float4 diffuse_light,
                                transmission_light.rgb,
                                transmission_color.rgb,
                                weight,
+                               active_lobes,
+                               explicit_color_lobes,
                                result);
 }

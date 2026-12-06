@@ -373,6 +373,8 @@ static inline Type to_type(const GPUType type)
     case GPU_TEX2D:
     case GPU_TEX2D_ARRAY:
     case GPU_TEX3D:
+    case GPU_TEXCUBE:
+    case GPU_TEX_HANDLE:
     case GPU_CLOSURE:
     case GPU_ATTR:
     case GPU_KERNEL_GLOBALS:
@@ -462,6 +464,8 @@ static inline std::ostream &operator<<(std::ostream &stream, const GPUType type)
   switch (type) {
     case GPU_CLOSURE:
       return stream << "Closure";
+    case GPU_TEX_HANDLE:
+      return stream << "TextureHandle";
     default:
       return stream << to_type(type);
   }

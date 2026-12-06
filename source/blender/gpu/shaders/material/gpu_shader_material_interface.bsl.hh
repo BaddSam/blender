@@ -125,6 +125,11 @@ struct KernelGlobals {
     return {};
   }
 
+  uint resource_id_get(const ShadingData & /*sd*/)
+  {
+    return 0u;
+  }
+
   ObjectMatrices light_matrices_get(int /*light_index*/)
   {
     return {};
@@ -406,7 +411,12 @@ float node_attribute_light_cutoff_distance_impl(KernelGlobals & /*kg*/, int /*li
 
 /* Scene Time Node. */
 
-void scene_time_uniforms(KernelGlobals & /*kg*/, float & /*seconds*/, float & /*frame*/) {}
+void scene_time_uniforms(KernelGlobals & /*kg*/,
+                         float & /*seconds*/,
+                         float & /*frame*/,
+                         float & /*timeline*/)
+{
+}
 
 /* Shadow Ray-cast Node. */
 
@@ -415,6 +425,7 @@ void node_shadow_raycast_impl(KernelGlobals & /*kg*/,
                               int /*light_index*/,
                               float3 /*position*/,
                               float /*softness*/,
+                              float /*surface_position*/,
                               float4 & /*color*/)
 {
 }
@@ -431,6 +442,8 @@ void node_light_accumulation_impl(KernelGlobals & /*kg*/,
                                   float3 /*transmission_light*/,
                                   float3 /*transmission_color*/,
                                   float /*weight*/,
+                                  int /*active_lobes*/,
+                                  int /*explicit_color_lobes*/,
                                   Closure & /*result*/)
 {
 }
@@ -438,6 +451,7 @@ void node_light_accumulation_impl(KernelGlobals & /*kg*/,
 /* Light Info Node. */
 
 void node_light_info_impl(KernelGlobals & /*kg*/,
+                          const ShadingData & /*sd*/,
                           const int /*light_index*/,
                           float4 & /*color*/,
                           float & /*power*/,
@@ -474,6 +488,19 @@ template void node_light_evaluation_impl<false>(
 
 /* Ray-cast Node. */
 
+void bevel_eval(KernelGlobals & /*kg*/,
+                ShadingData & /*sd*/,
+                float /*radius*/,
+                float3 N,
+                float /*samples*/,
+                float3 &result)
+{
+  result = N;
+}
+
+void bake_color_principled_begin(ShadingData & /*sd*/, float3 /*base_color*/, float /*weight*/) {}
+void bake_color_principled_end(ShadingData & /*sd*/) {}
+
 void raycast_eval(KernelGlobals & /*kg*/,
                   const ShadingData & /*sd*/,
                   float3 /*position*/,
@@ -486,6 +513,30 @@ void raycast_eval(KernelGlobals & /*kg*/,
                   float3 & /*hit_position*/,
                   float3 & /*hit_normal*/)
 {
+}
+
+void hardware_raycast_eval([[resource_table]] KernelGlobals & /*kg*/,
+                           const ShadingData & /*sd*/,
+                           float3 /*position*/,
+                           float3 /*direction*/,
+                           float /*max_distance*/,
+                           bool /*self_only*/,
+                           bool & /*is_hit*/,
+                           bool & /*self_hit*/,
+                           float & /*hit_distance*/,
+                           float3 & /*hit_position*/,
+                           float3 & /*hit_normal*/,
+                           float4 & /*hit_attributes*/)
+{
+}
+
+float4 hardware_raycast_attribute([[resource_table]] KernelGlobals & /*kg*/,
+                                  float4 /*hit*/,
+                                  int /*attribute_id*/,
+                                  int &components)
+{
+  components = 0;
+  return float4(0.0f);
 }
 
 /* Image Texture Node. */
@@ -508,7 +559,9 @@ void output_aov(KernelGlobals & /* kg */,
                 float /*value*/,
                 uint /*hash*/,
                 float /*holdout*/,
-                eObjectInfoFlag /*ob_flag*/)
+                eObjectInfoFlag /*ob_flag*/,
+                uint /*source_resource*/,
+                float3 /*source_material*/)
 {
 }
 

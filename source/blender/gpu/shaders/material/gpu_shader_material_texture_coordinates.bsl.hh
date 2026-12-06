@@ -13,6 +13,14 @@ void node_tex_coord_position(const ShadingData &sd, float3 &out_pos)
 }
 
 [[node]]
+void node_tex_coord_screen([[resource_table]] KernelGlobals &kg,
+                           const ShadingData &sd,
+                           float3 &out_screen)
+{
+  out_screen = coordinate_impl(kg, sd, sd.P, sd.N).screen;
+}
+
+[[node]]
 void node_tex_coord(float4x4 obmatinv,
                     float3 attr_orco,
                     float4 attr_uv,

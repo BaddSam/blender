@@ -254,8 +254,12 @@ static std::string enum_to_string(metadata::Type type_enum)
       return "sampler2D";
     case metadata::Type::sampler3D:
       return "sampler3D";
+    case metadata::Type::samplerCube:
+      return "samplerCube";
     case metadata::Type::Closure:
       return "Closure";
+    case metadata::Type::TextureHandle:
+      return "TextureHandle";
     case metadata::Type::KernelGlobals:
       return "KernelGlobals";
     case metadata::Type::ShadingData:
