@@ -164,39 +164,10 @@ jobs:
       - name: Package Release Asset
         working-directory: blender
         run: |
-          VERSION=$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          header = Path("source/blender/blenkernel/BKE_blender_version.h").read_text()
-          version = int(re.search(r"^#define BLENDER_VERSION\s+(\d+)$", header, re.M).group(1))
-          patch = int(re.search(r"^#define BLENDER_VERSION_PATCH\s+(\d+)$", header, re.M).group(1))
-          print(f"{version // 100}.{version % 100}.{patch}")
-          PY
-          )
-          HASH="${{ steps.vars.outputs.sha_short }}"
-          DATE="${{ steps.vars.outputs.build_date }}"
-          ASSET_NAME="blender-$VERSION-npr-port-linux64-$HASH-$DATE"
-          TAR_FILE="$ASSET_NAME.tar.xz"
-          BUILD_DIR="../build_linux_release/bin"
-          
-          mkdir -p "$ASSET_NAME"
-          cp -r "$BUILD_DIR"/* "$ASSET_NAME/"
-          
-          tar -cvJf "$TAR_FILE" "$ASSET_NAME"
-          tar -tJf "$TAR_FILE" >/dev/null
-          CHECK="$RUNNER_TEMP/npr-linux-package"
-          mkdir -p "$CHECK"
-          tar -xJf "$TAR_FILE" -C "$CHECK"
-          cmp "$BUILD_DIR/blender" "$CHECK/$ASSET_NAME/blender"
-          export NPR_RELEASE_EXPECTED_COMMIT="${{ steps.vars.outputs.sha_full }}"
-          test "$(git rev-parse HEAD)" = "$NPR_RELEASE_EXPECTED_COMMIT"
-          SANDBOX="$RUNNER_TEMP/npr-release-smoke"
-          mkdir -p "$SANDBOX"/{resources,config,scripts,datafiles,extensions,temp}
-          export BLENDER_USER_RESOURCES="$SANDBOX/resources" BLENDER_USER_CONFIG="$SANDBOX/config"
-          export BLENDER_USER_SCRIPTS="$SANDBOX/scripts" BLENDER_USER_DATAFILES="$SANDBOX/datafiles"
-          export BLENDER_USER_EXTENSIONS="$SANDBOX/extensions" TEMP="$SANDBOX/temp" TMP="$SANDBOX/temp" TMPDIR="$SANDBOX/temp"
-          "$CHECK/$ASSET_NAME/blender" --background --factory-startup --disable-autoexec --threads 2 --python-exit-code 1 --python .github/scripts/release_program_smoke.py
+          chmod +x .github/scripts/package_linux_release.sh
+          bash .github/scripts/package_linux_release.sh "../build_linux_release/bin" "."
+          TAR_FILE="$(ls -1 blender-*-npr-port-linux64-*.tar.xz | head -n 1)"
+          test -f "$TAR_FILE"
           echo "TAR_PATH=$TAR_FILE" >> $GITHUB_ENV
 
       - name: Upload Linux Artifact

@@ -1999,6 +1999,7 @@ if(DEFINED TARGETDIR_TEXT)
   )
   list(APPEND BLENDER_TEXT_FILES
     ${CMAKE_BINARY_DIR}/release/text/readme.html
+    ${CMAKE_SOURCE_DIR}/README-MODIFICATIONS.txt
   )
 
   install(
